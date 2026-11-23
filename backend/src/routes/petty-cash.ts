@@ -254,6 +254,9 @@ async function setConfirmation(
   if (!(await checkPermission(c, user2.id, MODULE as string, ACTIONS.UPDATE as string)))
     return c.json({ error: 'Unauthorized' }, 403)
   const id = c.req.param('id')
+  // Hono 4.13 types a param read on a Context with no path as string | undefined; both routes that
+  // call this helper have :id, so this answers only what the router already would.
+  if (!id) return c.json({ error: 'Not found' }, 404)
   const db = getDb(process.env.DATABASE_URL!)
   const [row] = await db
     .update(expenses)

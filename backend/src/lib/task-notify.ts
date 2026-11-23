@@ -5,7 +5,8 @@
  * logged, never thrown.
  */
 
-import { inArray } from 'drizzle-orm'
+import { clinicDate, SMS_TEMPLATE_REGISTRY } from '@denel/utils'
+import { and, eq, inArray, isNull } from 'drizzle-orm'
 import type { getDb } from '../db'
 import { staff, taskAssignments } from '../db/schema'
 import { logError } from './logger'
@@ -27,10 +28,14 @@ export interface NotifyTarget {
   userId: string | null
 }
 
-function formatDue(dueAt: Date | null): string {
+/**
+ * The due date as the task text writes it, e.g. ` (due 5 Nov)`: the clinic's calendar day, whatever
+ * zone the server runs in (batch B1, 3-4). Nothing for a task with no due date. Exported for tests.
+ */
+export function formatDue(dueAt: Date | null): string {
   if (!dueAt) return ''
   try {
-    return ` (due ${dueAt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })})`
+    return ` (due ${clinicDate(dueAt, { year: false })})`
   } catch {
     return ''
   }
@@ -50,6 +55,11 @@ export async function notifyTaskAssignees(
   // Resolve phones/users best-effort: this module promises never to throw, so a
   // read failure here must not bubble up and fail the caller (e.g. the create
   // route, whose task is already committed by this point).
+  //
+  // Only a staff record that is still active and not deleted resolves (audit sec-8): a deactivated,
+  // deleted or offboarded person is texted nothing and — for a task assigned to their staff record —
+  // pushed nothing. (A task a login assigned to itself still reaches the login; whether that login is
+  // suspended is the push sender's rule, lib/push.ts.)
   let staffRows: { id: string; userId: string | null; phone: string | null }[]
   let staffByUserId: { id: string; userId: string | null; phone: string | null }[]
   try {
@@ -57,13 +67,17 @@ export async function notifyTaskAssignees(
       ? await db
           .select({ id: staff.id, userId: staff.userId, phone: staff.phone })
           .from(staff)
-          .where(inArray(staff.id, staffIds))
+          .where(
+            and(inArray(staff.id, staffIds), eq(staff.status, 'active'), isNull(staff.deletedAt))
+          )
       : []
     staffByUserId = userIds.length
       ? await db
           .select({ id: staff.id, userId: staff.userId, phone: staff.phone })
           .from(staff)
-          .where(inArray(staff.userId, userIds))
+          .where(
+            and(inArray(staff.userId, userIds), eq(staff.status, 'active'), isNull(staff.deletedAt))
+          )
       : []
   } catch (err) {
     logError(err, { context: '[task-notify] resolve assignees' })
@@ -75,12 +89,8 @@ export async function notifyTaskAssignees(
     staffByUserId.filter((s) => s.userId).map((s) => [s.userId as string, s])
   )
 
-  const verb = opts.reminder ? 'Reminder' : 'New task'
-  const template = await resolveSmsTemplate(
-    db,
-    opts.reminder ? 'task:reminder' : 'task:new',
-    `${verb}: {title}{due}. Open the app to view.`
-  )
+  const key = opts.reminder ? 'task:reminder' : 'task:new'
+  const template = await resolveSmsTemplate(db, key, SMS_TEMPLATE_REGISTRY[key].defaultText)
   const message = renderSms(template, { title: task.title, due: formatDue(task.dueAt) })
   const smsRecipients: { phone: string; message: string }[] = []
   const pushUserIds: string[] = []

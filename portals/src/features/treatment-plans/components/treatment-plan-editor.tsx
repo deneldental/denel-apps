@@ -34,6 +34,8 @@ type DraftItem = {
 interface TreatmentPlanEditorProps {
   patientId: string
   plan: TreatmentPlan | null // null = new plan
+  /** Is the dialog the editor sits in on screen? (It is closed, and keeps no work, when it is not.) */
+  open: boolean
   onClose: () => void
   onSaved: () => void
 }
@@ -49,6 +51,7 @@ const TEETH = [
 export function TreatmentPlanEditor({
   patientId,
   plan,
+  open,
   onClose,
   onSaved,
 }: TreatmentPlanEditorProps) {
@@ -89,6 +92,7 @@ export function TreatmentPlanEditor({
     )
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose,
   })

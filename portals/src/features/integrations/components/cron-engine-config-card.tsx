@@ -2,6 +2,7 @@ import { formatDistanceToNow } from 'date-fns'
 import { CheckCircle2, Clock, PlayCircle, XCircle, Zap } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { cronRunOutcome } from '@/features/integrations/lib/cron-run-message'
 import { getCronEngineStatus, runCronJobNow, saveCronEngine } from '@/lib/actions/integrations'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { Badge } from '@/shared/components/ui/badge'
@@ -24,6 +25,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/shared/components/ui/table'
+import { useConfirm } from '@/shared/hooks/use-confirm'
 
 const CRON_ENGINE_KEY = ['integrations', 'cron-engine'] as const
 
@@ -47,13 +49,14 @@ export function CronEngineConfigCard() {
 
   const saveMutation = useApiMutation(saveCronEngine, { invalidates: [CRON_ENGINE_KEY] })
   const [running, setRunning] = useState<string | null>(null)
+  const { confirm, confirmDialog } = useConfirm()
   const saving = saveMutation.isPending
 
   async function toggleNodeCron(next: boolean) {
     if (!status) return
     try {
       await saveMutation.mutateAsync({ nodeCronEnabled: next })
-      toast.success(`node-cron ${next ? 'enabled' : 'disabled'}`)
+      toast.success(`Built-in scheduler turned ${next ? 'on' : 'off'}`)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save')
     }
@@ -65,24 +68,35 @@ export function CronEngineConfigCard() {
       await saveMutation.mutateAsync({ qstashEnabled: next })
       toast.success(
         next
-          ? 'QStash enabled — schedules will sync to Upstash'
-          : 'QStash disabled — local schedules left in place'
+          ? 'External scheduler turned on. Its schedules are being set up.'
+          : 'External scheduler turned off. The schedules already set up are left in place.'
       )
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save')
     }
   }
 
-  async function runNow(jobId: string) {
+  // Some jobs send reminders and birthday texts, text staff about lateness or purge audit rows, and
+  // real sending is on: a run asks first, naming the job and what it does (UX-8).
+  async function runNow(jobId: string, description: string) {
+    const sentence = /[.!?]$/.test(description.trim())
+      ? description.trim()
+      : `${description.trim()}.`
+    const confirmed = await confirm({
+      title: `Run ${jobId} now?`,
+      description: `${sentence} This runs it once, immediately; texts and emails go to real people.`,
+      confirmLabel: 'Run now',
+      tone: 'default',
+    })
+    if (!confirmed) return
     setRunning(jobId)
     const res = await runCronJobNow(jobId)
     setRunning(null)
-    if (res.success) {
-      toast.success(`${jobId}: ${res.data?.summary ?? 'ok'}`)
-      query.refetch()
-    } else {
-      toast.error(res.data?.error || res.error || 'Run failed')
-    }
+    const outcome = cronRunOutcome(jobId, res)
+    if (outcome.ok) toast.success(outcome.message)
+    else toast.error(outcome.message)
+    // A job that ran, well or badly, has a new last-run row to show.
+    query.refetch()
   }
 
   return (
@@ -91,18 +105,18 @@ export function CronEngineConfigCard() {
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <Clock className="h-5 w-5" />
-            Cron Engine
+            Scheduled jobs
           </CardTitle>
           <CardDescription>
-            Pick which scheduler(s) fire registered jobs. node-cron runs in-process — good for local
-            dev and single-instance prod. QStash runs externally — good for serverless and
-            multi-instance prod. Both on at once is fine; the Redis lock prevents double-firing.
+            The clinic's timed tasks, such as sending reminders, run on their own schedule. This
+            page shows when each last ran and lets you run one now. Ask your technical contact
+            before changing the two switches below.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           {status?.config.bootError && (
-            <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-              Cron engine failed to start: {status.config.bootError}
+            <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive-text">
+              The scheduler could not start. Tell your technical contact: {status.config.bootError}
             </div>
           )}
           {loading ? (
@@ -112,13 +126,17 @@ export function CronEngineConfigCard() {
               <div className="grid gap-3 md:grid-cols-2">
                 <div className="flex items-start justify-between gap-3 rounded-md border p-3">
                   <div>
-                    <Label className="text-sm font-medium">node-cron (in-process)</Label>
-                    <p className="text-xs text-muted-foreground">
-                      Runs inside this backend process. Restart-resilient only as long as the
-                      process is alive.
+                    <Label htmlFor="cron-built-in" className="text-sm font-medium">
+                      Built-in scheduler
+                    </Label>
+                    <p id="cron-built-in-hint" className="text-xs text-muted-foreground">
+                      Runs the timed tasks from the clinic's own server. Leave it on unless your
+                      technical contact says otherwise.
                     </p>
                   </div>
                   <Switch
+                    id="cron-built-in"
+                    aria-describedby="cron-built-in-hint"
                     checked={status.config.nodeCronEnabled}
                     onCheckedChange={toggleNodeCron}
                     disabled={saving}
@@ -126,12 +144,17 @@ export function CronEngineConfigCard() {
                 </div>
                 <div className="flex items-start justify-between gap-3 rounded-md border p-3">
                   <div>
-                    <Label className="text-sm font-medium">QStash (Upstash)</Label>
-                    <p className="text-xs text-muted-foreground">
-                      Durable external scheduler. Requires Upstash creds + a public base URL.
+                    <Label htmlFor="cron-external" className="text-sm font-medium">
+                      External scheduler
+                    </Label>
+                    <p id="cron-external-hint" className="text-xs text-muted-foreground">
+                      Runs the timed tasks from an outside service (Upstash QStash), for setups with
+                      more than one server. Needs an Upstash account.
                     </p>
                   </div>
                   <Switch
+                    id="cron-external"
+                    aria-describedby="cron-external-hint"
                     checked={status.config.qstashEnabled}
                     onCheckedChange={toggleQStash}
                     disabled={saving}
@@ -140,24 +163,21 @@ export function CronEngineConfigCard() {
               </div>
 
               <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                Internal secret for manual triggers:{' '}
-                <span className="font-mono">
-                  {status.config.internalSecretMasked ?? '(auto-generated on first save)'}
-                </span>
+                Run now uses your own sign-in.
               </div>
             </>
           ) : (
-            <p className="text-sm text-destructive">Could not load cron engine config.</p>
+            <p className="text-sm text-destructive-text">Could not load the scheduler settings.</p>
           )}
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>Registered jobs</CardTitle>
+          <CardTitle>Timed tasks</CardTitle>
           <CardDescription>
-            Every scheduled task in the system. "Run now" fires the job out-of-band — useful for
-            sanity-checking before flipping the engine on in prod.
+            Every timed task in the system, with when it last ran. Run asks first, then does the
+            task once, right now; texts and emails a task sends go to real people.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -183,7 +203,7 @@ export function CronEngineConfigCard() {
                       <p className="text-xs text-muted-foreground">{j.description}</p>
                       {j.lastRun?.summary && <p className="text-xs mt-1">{j.lastRun.summary}</p>}
                       {j.lastRun?.errorMessage && (
-                        <p className="text-xs text-destructive mt-1 break-all">
+                        <p className="text-xs text-destructive-text mt-1 break-all">
                           {errorPreview(j.lastRun.errorMessage)}
                         </p>
                       )}
@@ -233,8 +253,9 @@ export function CronEngineConfigCard() {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => runNow(j.id)}
+                        onClick={() => runNow(j.id, j.description)}
                         disabled={running !== null}
+                        aria-label={running === j.id ? undefined : `Run ${j.id}`}
                       >
                         {running === j.id ? (
                           'Running…'
@@ -282,7 +303,7 @@ export function CronEngineConfigCard() {
               </p>
             ) : status.qstash.error ? (
               <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3">
-                <p className="text-xs font-medium text-destructive">Could not reach QStash</p>
+                <p className="text-xs font-medium text-destructive-text">Could not reach QStash</p>
                 <p className="text-xs mt-1">{status.qstash.error}</p>
               </div>
             ) : (
@@ -310,7 +331,9 @@ export function CronEngineConfigCard() {
                           <TableRow key={s.scheduleId}>
                             <TableCell className="font-mono text-xs">
                               {s.matchedJobId ?? (
-                                <span className="text-destructive">orphan ({s.destination})</span>
+                                <span className="text-destructive-text">
+                                  orphan ({s.destination})
+                                </span>
                               )}
                             </TableCell>
                             <TableCell className="font-mono text-xs">{s.cron}</TableCell>
@@ -374,7 +397,7 @@ export function CronEngineConfigCard() {
                               </TableCell>
                               <TableCell className="text-xs">
                                 {e.error ? (
-                                  <span className="text-destructive">{e.error}</span>
+                                  <span className="text-destructive-text">{e.error}</span>
                                 ) : e.nextDeliveryTime ? (
                                   `retry in ${formatDistanceToNow(new Date(e.nextDeliveryTime))}`
                                 ) : (
@@ -393,6 +416,7 @@ export function CronEngineConfigCard() {
           </CardContent>
         </Card>
       )}
+      {confirmDialog}
     </>
   )
 }

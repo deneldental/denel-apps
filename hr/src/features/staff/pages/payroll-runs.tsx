@@ -471,8 +471,8 @@ function PublishPreviewDialog({
             Publish {target?.name}
           </DialogTitle>
           <DialogDescription>
-            Once published, payslips are visible to staff on the PWA and the run is locked. Review
-            the totals — especially any variance from last month — before confirming.
+            Once published, payslips are visible to staff in the Team app and the run is locked.
+            Review the totals — especially any variance from last month — before confirming.
           </DialogDescription>
         </DialogHeader>
         {target && (

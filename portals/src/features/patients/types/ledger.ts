@@ -10,21 +10,6 @@ export interface InvoiceSegment {
   color: string
 }
 
-export type LedgerEntryKind = 'payment' | 'charge' | 'adjustment' | 'wallet_credit' | 'wallet_debit'
-export type LedgerReferenceSource = 'payment' | 'invoice' | 'wallet_transaction'
-
-export interface LedgerEntry {
-  id: string
-  at: string
-  kind: LedgerEntryKind
-  description: string
-  amount: number
-  balanceAfter: number
-  reference: string | null
-  referenceId: string | null
-  referenceSource: LedgerReferenceSource | null
-}
-
 export interface WalletCreditTransaction {
   id: string
   /** Active/remaining portion of this top-up — what still contributes to the
@@ -84,5 +69,4 @@ export interface PatientLedger {
   completedPayments: CompletedPayment[]
   planTotal: number
   invoices: InvoiceSegment[]
-  ledgerEntries: LedgerEntry[]
 }

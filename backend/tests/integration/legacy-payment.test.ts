@@ -865,7 +865,7 @@ describe.skipIf(noDb)('G03 — a payment split across several methods (sources)'
 
         await expect(
           postRefund(tx, { patientId, amount: 10000, method: 'cash' }, userId)
-        ).rejects.toThrow(/exceeds patient deposit balance/i)
+        ).rejects.toThrow(/exceeds the patient's wallet credit/i)
         expect(await creditOf(tx, patientId)).toBe(5000)
       })
     })

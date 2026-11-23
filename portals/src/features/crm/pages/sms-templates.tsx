@@ -1,9 +1,16 @@
+import {
+  bracedList,
+  placeholdersFor,
+  previewSms,
+  SMS_TEMPLATE_REGISTRY,
+  unsupportedPlaceholders,
+} from '@denel/utils'
 import { Bell, Lock, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api-client'
-import { authClient } from '@/lib/auth-client'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
+import { LoadFailedNotice } from '@/shared/components/load-failed-notice'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import { Card, CardContent } from '@/shared/components/ui/card'
@@ -20,10 +27,12 @@ import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import { Switch } from '@/shared/components/ui/switch'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
 import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { usePermissions } from '@/shared/hooks/use-permissions'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
-import { surfaceApiError } from '@/shared/lib/api-error'
+import { apiErrorMessage, surfaceApiError } from '@/shared/lib/api-error'
+import { itOrThem, typedOutAsItIs } from '@/shared/utils/sms-details-copy'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -38,40 +47,73 @@ type ReminderTemplate = {
   createdAt: string
 }
 
-// ─── Placeholder preview ──────────────────────────────────────────────────────
+// ─── Placeholders ─────────────────────────────────────────────────────────────
+//
+// Each message's sender fills its own placeholders (walk P1-12 / P1-13): the payment text knows the
+// amount, the welcome text the patient's ID, a reminder neither. The registry in @denel/utils says
+// which, per template key; a template with no key has the free-form set. A placeholder the sender
+// cannot fill reaches the patient typed out as it is.
 
-function renderPreview(template: string) {
-  return template
-    .replace(/\{firstName\}/g, 'Jane')
-    .replace(/\{date\}/g, 'Monday, May 5')
-    .replace(/\{time\}/g, '10:00 AM')
-    .replace(/\{clinicName\}/g, 'Denel Dental')
-    .replace(/\{service\}/g, 'crown')
-    .replace(/\{expectedDate\}/g, 'Monday, May 12')
+/** Keys of the texts the system sends itself: each one's sender, so its placeholders, is known. */
+const SYSTEM_TEMPLATE_KEYS: ReadonlySet<string> = new Set(Object.keys(SMS_TEMPLATE_REGISTRY))
+
+/** "You can use:" and the placeholders the template's sender fills. */
+function PlaceholderChips({ templateKey }: { templateKey: string | null }) {
+  return (
+    <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+      <span>You can use:</span>
+      {placeholdersFor(templateKey).map((p) => (
+        <code
+          key={p.token}
+          title={p.label}
+          className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-foreground"
+        >
+          {`{${p.token}}`}
+        </code>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * What the editor says about the details a message cannot fill in:
+ *   - 'refused' — a system template's CHANGED text: not saved (the server refuses it too);
+ *   - 'stored'  — a system template's text as it is stored: it already sends them as typed, but a rename
+ *                 or an Admin-only switch must still save, so it is only a note;
+ *   - 'warning' — a template with no key: wherever it is sent, a warning.
+ */
+function unfillableMessage(names: string[], kind: 'refused' | 'stored' | 'warning'): string {
+  const them = itOrThem(names)
+  const asTyped = typedOutAsItIs(names)
+  const list = bracedList(names)
+  if (kind === 'refused')
+    return `This message cannot fill ${list}: the patient would see ${them} ${asTyped}. Remove ${them}, or use only the details listed under the message.`
+  if (kind === 'stored')
+    return `This message can't fill ${list}: patients see ${them} ${asTyped} today. Remove ${them}, or use only the details listed under the message.`
+  return `${list} ${names.length > 1 ? 'are' : 'is'} not one of the details listed under the message: wherever this template is sent, the patient would see ${them} ${asTyped}.`
 }
 
 // ─── Default / seed templates ─────────────────────────────────────────────────
 
+// Only what a template with no key really is: a text you send yourself. The texts the system
+// sends by itself are its system templates (they carry a key), listed above (review M12).
 const DEFAULT_TEMPLATES: Array<{ name: string; message: string; description: string }> = [
   {
     name: 'New Patient Welcome',
     message:
       'Welcome to {clinicName}, {firstName}! Your Patient ID has been created. We look forward to providing you with excellent dental care. Thank you for choosing us!',
-    description: 'Sent automatically when a new patient is registered.',
-  },
-  {
-    name: 'Appointment Reminder',
-    message:
-      'Hi {firstName}, this is a reminder that you have an appointment at {clinicName} on {date} at {time}. Please arrive 10 minutes early.',
-    description: 'Standard appointment reminder SMS.',
+    description:
+      'A welcome you can send yourself, e.g. from Bulk SMS. To change the text sent on registration, edit Patient — Welcome.',
   },
 ]
 
 function DefaultTemplatesSection({
   existingNames,
+  clinicName,
   onAdd,
 }: {
   existingNames: string[]
+  clinicName: string
   onAdd: (name: string, message: string) => void
 }) {
   const missing = DEFAULT_TEMPLATES.filter((t) => !existingNames.includes(t.name))
@@ -96,7 +138,7 @@ function DefaultTemplatesSection({
               <p className="text-xs text-muted-foreground mt-0.5">{t.description}</p>
             </div>
             <p className="text-xs text-muted-foreground line-clamp-2 leading-relaxed flex-1">
-              {renderPreview(t.message)}
+              {previewSms(null, t.message, { clinicName })}
             </p>
             <Button
               variant="outline"
@@ -119,22 +161,38 @@ function DefaultTemplatesSection({
 export default function SmsTemplatesPage() {
   const [templates, setTemplates] = useState<ReminderTemplate[]>([])
   const [loading, setLoading] = useState(true)
+  // A failed read must not look like an empty library (UX-6): "Create first template" and the
+  // suggested templates would invite adding what may already be there.
+  const [loadFailed, setLoadFailed] = useState(false)
   const { isAdmin } = usePermissions()
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editing, setEditing] = useState<ReminderTemplate | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ReminderTemplate | null>(null)
+  // Why the server refused to delete it (a reminder stage uses it), shown beside the button.
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const [formName, setFormName] = useState('')
   const [formMessage, setFormMessage] = useState('')
   const [formAdminOnly, setFormAdminOnly] = useState(false)
   const [showPreview, setShowPreview] = useState(false)
   const { isSubmitting, submit } = useSubmitGuard()
+  // Previews name the clinic as the messages do: Clinic Info's Short name.
+  const clinicName = useClinicSmsName()
 
   // Fix: wrap in useCallback with empty deps so the effect only fires on mount,
   // not on every render (the old bare function reference caused an infinite loop).
   const load = useCallback(async () => {
     setLoading(true)
-    const res = await api.get<ReminderTemplate[]>('/api/reminder-templates')
-    if (res.success && res.data) setTemplates(res.data as ReminderTemplate[])
+    try {
+      const res = await api.get<ReminderTemplate[]>('/api/reminder-templates')
+      if (res.success && res.data) {
+        setTemplates(res.data as ReminderTemplate[])
+        setLoadFailed(false)
+      } else {
+        setLoadFailed(true)
+      }
+    } catch {
+      setLoadFailed(true)
+    }
     setLoading(false)
   }, [])
 
@@ -160,10 +218,27 @@ export default function SmsTemplatesPage() {
     setDialogOpen(true)
   }
 
+  // The template being edited: a system template's sender is known, so a placeholder it cannot
+  // fill would reach the patient as typed and the text is not saved; a template with no key (or a
+  // key no sender uses) is only warned about.
+  const editorKey = editing?.key ?? null
+  const unfillable = unsupportedPlaceholders(editorKey, formMessage)
+  const isSystemTemplate = editorKey !== null && SYSTEM_TEMPLATE_KEYS.has(editorKey)
+  // Refused only when the text CHANGED, as the server does: a stored text that already uses
+  // something its message can't fill (edited before this screen listed the details) must still
+  // let a rename or an Admin-only switch save (review M3).
+  const textChanged = formMessage.trim() !== (editing?.messageTemplate ?? '').trim()
+  const refusesUnfillable = isSystemTemplate && textChanged
+  const unfillableKind = refusesUnfillable ? 'refused' : isSystemTemplate ? 'stored' : 'warning'
+
   function handleSave() {
     void submit(async () => {
       if (!formName.trim() || !formMessage.trim()) {
         toast.error('Name and message are required')
+        return
+      }
+      if (refusesUnfillable && unfillable.length > 0) {
+        toast.error(`Not saved. ${unfillableMessage(unfillable, 'refused')}`)
         return
       }
       if (editing) {
@@ -202,18 +277,27 @@ export default function SmsTemplatesPage() {
     if (res.success) {
       toast.success('Template deleted')
       void load()
-    } else {
-      surfaceApiError(res, 'Failed to delete template')
+      return
     }
-    setDeleteTarget(null)
+    // The server says why (a reminder stage still uses the template): say it in a message, and
+    // keep the question open with the reason beside the button. Throwing keeps the dialog open.
+    const reason = apiErrorMessage(res, 'Failed to delete template')
+    surfaceApiError(res, 'Failed to delete template')
+    setDeleteError(reason)
+    throw new Error(reason)
   }
 
+  // Only a form that is on screen can lose work. The form keeps its fields after a save or a
+  // discard (and is compared with `editing`, a stale copy by then), so without `dialogOpen` the
+  // browser asked "Leave site?" long after everything was saved (UX-29, register P1-37).
   const isDirty =
-    formName !== (editing?.name ?? '') ||
-    formMessage !== (editing?.messageTemplate ?? '') ||
-    formAdminOnly !== !!editing?.adminOnly
+    dialogOpen &&
+    (formName !== (editing?.name ?? '') ||
+      formMessage !== (editing?.messageTemplate ?? '') ||
+      formAdminOnly !== !!editing?.adminOnly)
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open: dialogOpen,
     isDirty,
     onClose: () => setDialogOpen(false),
   })
@@ -229,17 +313,8 @@ export default function SmsTemplatesPage() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight">SMS Templates</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              One place to edit every SMS the system sends — a change here applies everywhere.
-              Supports{' '}
-              <span className="font-mono text-xs bg-muted px-1 py-0.5 rounded">
-                {'{firstName}'}
-              </span>
-              , <span className="font-mono text-xs bg-muted px-1 py-0.5 rounded">{'{date}'}</span>,{' '}
-              <span className="font-mono text-xs bg-muted px-1 py-0.5 rounded">{'{time}'}</span>,{' '}
-              <span className="font-mono text-xs bg-muted px-1 py-0.5 rounded">
-                {'{clinicName}'}
-              </span>{' '}
-              placeholders.
+              One place to edit every SMS the system sends — a change here applies everywhere. Each
+              template lists the details its message can fill in; write them exactly as listed.
             </p>
           </div>
         </div>
@@ -254,99 +329,132 @@ export default function SmsTemplatesPage() {
       {/* List */}
       {loading ? (
         <p className="text-sm text-muted-foreground py-8 text-center">Loading templates…</p>
-      ) : templates.length === 0 ? (
-        <Card>
-          <CardContent className="py-12 text-center">
-            <Bell className="h-10 w-10 text-muted-foreground/30 mx-auto mb-3" />
-            <p className="font-medium text-muted-foreground">No templates yet</p>
-            <p className="text-sm text-muted-foreground/70 mt-1">
-              Create a template to use when sending patient reminders.
-            </p>
-            {isAdmin && (
-              <Button variant="outline" className="mt-4" onClick={openCreate}>
-                <Plus className="mr-2 h-4 w-4" />
-                Create first template
-              </Button>
-            )}
-          </CardContent>
-        </Card>
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {templates.map((t) => (
-            <div
-              key={t.id}
-              className="rounded-xl border border-border bg-card p-4 flex flex-col gap-3"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="font-semibold text-sm truncate">{t.name}</p>
-                  <div className="mt-1 flex flex-wrap items-center gap-1">
-                    <Badge variant={t.isActive ? 'secondary' : 'outline'} className="text-[10px]">
-                      {t.isActive ? 'Active' : 'Inactive'}
-                    </Badge>
-                    {t.adminOnly && (
-                      <Badge
-                        variant="outline"
-                        className="gap-1 text-[10px] border-amber-500/40 text-amber-700 dark:text-amber-400"
-                        title="Admin only — hidden from other roles everywhere templates are listed or picked"
-                      >
-                        <Lock className="h-2.5 w-2.5" />
-                        Admin only
-                      </Badge>
-                    )}
-                    {t.key && (
-                      <Badge
-                        variant="outline"
-                        className="text-[10px] font-mono"
-                        title={`System template — sent automatically (${t.key})`}
-                      >
-                        {t.key}
-                      </Badge>
-                    )}
-                  </div>
-                </div>
+        <>
+          {loadFailed && (
+            <LoadFailedNotice
+              message={
+                templates.length > 0
+                  ? 'Could not refresh the templates, so the list below may be out of date.'
+                  : 'Could not load the templates.'
+              }
+              onRetry={() => void load()}
+            />
+          )}
+          {templates.length === 0 && !loadFailed && (
+            <Card>
+              <CardContent className="py-12 text-center">
+                <Bell className="h-10 w-10 text-muted-foreground/30 mx-auto mb-3" />
+                <p className="font-medium text-muted-foreground">No templates yet</p>
+                <p className="text-sm text-muted-foreground/70 mt-1">
+                  Create a template to use when sending patient reminders.
+                </p>
                 {isAdmin && (
-                  <div className="flex gap-1 shrink-0">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      onClick={() => openEdit(t)}
-                      aria-label="Edit"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </Button>
-                    {/* System (keyed) templates are wired into automated messaging —
+                  <Button variant="outline" className="mt-4" onClick={openCreate}>
+                    <Plus className="mr-2 h-4 w-4" />
+                    Create first template
+                  </Button>
+                )}
+              </CardContent>
+            </Card>
+          )}
+          {templates.length > 0 && (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {templates.map((t) => (
+                <div
+                  key={t.id}
+                  className="rounded-xl border border-border bg-card p-4 flex flex-col gap-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-sm truncate">{t.name}</p>
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        <Badge
+                          variant={t.isActive ? 'secondary' : 'outline'}
+                          className="text-[10px]"
+                        >
+                          {t.isActive ? 'Active' : 'Inactive'}
+                        </Badge>
+                        {t.adminOnly && (
+                          <Badge
+                            variant="outline"
+                            className="gap-1 text-[10px] border-amber-500/40 text-amber-700 dark:text-amber-400"
+                            title="Admin only — hidden from other roles everywhere templates are listed or picked"
+                          >
+                            <Lock className="h-2.5 w-2.5" />
+                            Admin only
+                          </Badge>
+                        )}
+                        {t.key && (
+                          <Badge variant="outline" title="Sent automatically by the system">
+                            System
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                    {isAdmin && (
+                      <div className="flex gap-1 shrink-0">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8"
+                          onClick={() => openEdit(t)}
+                          aria-label="Edit"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                        {/* System (keyed) templates are wired into automated messaging —
                         editable but not deletable. */}
-                    {!t.key && (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7"
-                        onClick={() => setDeleteTarget(t)}
-                        aria-label="Delete"
-                      >
-                        <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                      </Button>
+                        {!t.key && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8"
+                            onClick={() => {
+                              setDeleteError(null)
+                              setDeleteTarget(t)
+                            }}
+                            aria-label="Delete"
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                          </Button>
+                        )}
+                      </div>
                     )}
                   </div>
-                )}
-              </div>
-              <p className="text-xs text-muted-foreground line-clamp-3 leading-relaxed flex-1">
-                {renderPreview(t.messageTemplate)}
-              </p>
-              <p className="text-[10px] text-muted-foreground/50">
-                {t.messageTemplate.length} chars
-              </p>
+                  <p className="text-xs text-muted-foreground line-clamp-3 leading-relaxed flex-1">
+                    {previewSms(t.key, t.messageTemplate, { clinicName })}
+                  </p>
+                  {(() => {
+                    // A system text already stored with a detail its message can't fill (review M3).
+                    const broken =
+                      t.key && SYSTEM_TEMPLATE_KEYS.has(t.key)
+                        ? unsupportedPlaceholders(t.key, t.messageTemplate)
+                        : []
+                    return broken.length > 0 ? (
+                      <Badge
+                        variant="outline"
+                        className="self-start whitespace-normal text-[10px] border-amber-500/40 text-amber-700 dark:text-amber-400"
+                      >
+                        {`uses ${bracedList(broken)} this message can't fill`}
+                      </Badge>
+                    ) : null
+                  })()}
+                  <PlaceholderChips templateKey={t.key} />
+                  <p className="text-xs text-muted-foreground">{t.messageTemplate.length} chars</p>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
 
-      {/* Default / suggested templates — admin only */}
-      {isAdmin && (
+      {/* Default / suggested templates — admin only. Not while the library is loading or failed
+          to load: a template that is already there would be offered again. */}
+      {isAdmin && !loading && !loadFailed && (
         <DefaultTemplatesSection
           existingNames={templates.map((t) => t.name)}
+          clinicName={clinicName}
           onAdd={(name, message) => {
             setEditing(null)
             setFormName(name)
@@ -363,9 +471,8 @@ export default function SmsTemplatesPage() {
           <DialogHeader>
             <DialogTitle>{editing ? 'Edit template' : 'New SMS template'}</DialogTitle>
             <DialogDescription>
-              Use placeholders like{' '}
-              <code className="text-xs bg-muted px-1 py-0.5 rounded">{'{firstName}'}</code> that are
-              substituted when sending.
+              Details such as {'{firstName}'} are filled in when the message is sent — only the ones
+              listed under the message.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
@@ -392,7 +499,7 @@ export default function SmsTemplatesPage() {
               </div>
               {showPreview ? (
                 <div className="rounded-lg border border-border bg-muted/30 p-3 text-sm min-h-[100px] whitespace-pre-wrap">
-                  {renderPreview(formMessage) || (
+                  {previewSms(editorKey, formMessage, { clinicName }) || (
                     <span className="text-muted-foreground italic">Nothing to preview</span>
                   )}
                 </div>
@@ -406,12 +513,21 @@ export default function SmsTemplatesPage() {
                   maxLength={1000}
                 />
               )}
-              <p className="text-xs text-muted-foreground">
-                Available: <span className="font-mono">{'{firstName}'}</span>,{' '}
-                <span className="font-mono">{'{date}'}</span>,{' '}
-                <span className="font-mono">{'{time}'}</span>,{' '}
-                <span className="font-mono">{'{clinicName}'}</span>
-              </p>
+              <PlaceholderChips templateKey={editorKey} />
+              {/* Always rendered, so a screen reader is told when it changes, not every keystroke. */}
+              <div id="rt-unfillable" role="status" aria-live="polite">
+                {unfillable.length > 0 && (
+                  <p
+                    className={
+                      refusesUnfillable
+                        ? 'text-xs text-destructive-text'
+                        : 'text-xs text-amber-700 dark:text-amber-400'
+                    }
+                  >
+                    {unfillableMessage(unfillable, unfillableKind)}
+                  </p>
+                )}
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
@@ -419,16 +535,17 @@ export default function SmsTemplatesPage() {
                 <Label htmlFor="rt-admin-only" className="cursor-pointer">
                   Admin only
                 </Label>
-                <p className="text-xs text-muted-foreground">
+                <p id="rt-admin-only-hint" className="text-xs text-muted-foreground">
                   Hides this template from every other role — here and in the scheduling / reminder
                   template picker.
                 </p>
               </div>
+              {/* Named by its visible label ("Admin only"); the hint is read with it. */}
               <Switch
                 id="rt-admin-only"
                 checked={formAdminOnly}
                 onCheckedChange={setFormAdminOnly}
-                aria-label="Restrict this template to administrators"
+                aria-describedby="rt-admin-only-hint"
               />
             </div>
           </div>
@@ -439,6 +556,7 @@ export default function SmsTemplatesPage() {
             <Button
               onClick={handleSave}
               disabled={isSubmitting || !formName.trim() || !formMessage.trim()}
+              aria-describedby="rt-unfillable"
             >
               {isSubmitting ? 'Saving…' : editing ? 'Update' : 'Create'}
             </Button>
@@ -449,11 +567,17 @@ export default function SmsTemplatesPage() {
       <DeleteConfirmationDialog
         open={!!deleteTarget}
         onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null)
+          if (!open) {
+            setDeleteTarget(null)
+            setDeleteError(null)
+          }
         }}
         onConfirm={handleDelete}
         title="Delete template"
-        description="This will permanently delete the template. Patient-specific reminders using this template will not be affected."
+        description={
+          deleteError ??
+          'This permanently deletes the template. Reminder stages and messages that use this template will need another template.'
+        }
         itemName={deleteTarget?.name}
       />
 

@@ -1,5 +1,5 @@
 import { Info, Plus, Trash2, UserRound } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import {
   getServiceDoctors,
@@ -9,7 +9,7 @@ import {
 import { listSpecialists, type Specialist } from '@/lib/actions/specialists'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
-import { Badge } from '@/shared/components/ui/badge'
+import { cn } from '@/lib/utils'
 import { Button } from '@/shared/components/ui/button'
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
@@ -31,12 +31,32 @@ interface Props {
 
 interface Row {
   doctorId: string
-  /** null = "use default" (the doctor's defaultCommissionRate). */
-  commissionRate: number | null
+  /** What the rate box holds. Blank = use the doctor's default commission rate. */
+  rateText: string
   noCommission: boolean
 }
 
+/**
+ * The rate a row saves: null for a blank box (the doctor's default rate), or undefined when the box
+ * holds something that is not a rate. The link stores a whole number from 0 to 100.
+ */
+function rowRate(row: Row): number | null | undefined {
+  const text = row.rateText.trim()
+  if (text === '') return null
+  if (/^\d+$/.test(text) && Number(text) <= 100) return Number(text)
+  // A rate hidden behind "No commission" is not shown, so it cannot hold up the save.
+  return row.noCommission ? null : undefined
+}
+
+/**
+ * Step 3 of a service: which doctors perform it, and what commission they earn on it.
+ *
+ * Every doctor earns commission on the services they perform; whether they work for the clinic
+ * (internal) or visit (external) makes no difference here, so every row has the same controls: a
+ * rate box (blank = the doctor's default rate, shown as its placeholder) and a "No commission" switch.
+ */
 export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Props) {
+  const uid = useId()
   const [initial, setInitial] = useState<
     Map<string, { commissionRate: number | null; noCommission: boolean }>
   >(new Map())
@@ -52,6 +72,10 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
     getServiceDoctors(serviceId)
   )
   const loading = specialistsQuery.isLoading || doctorsQuery.isLoading
+  // Only a read that never succeeded: a failed background refresh keeps the data already shown.
+  const failed =
+    (specialistsQuery.isError && !specialistsQuery.data) ||
+    (doctorsQuery.isError && !doctorsQuery.data)
 
   // Re-seed the draft rows + dirty-comparison baseline whenever the server
   // links actually change — initial load, or after a successful save's refetch.
@@ -68,7 +92,7 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
     setRows(
       linked.map((l) => ({
         doctorId: l.doctorId,
-        commissionRate: l.commissionRate,
+        rateText: l.commissionRate == null ? '' : String(l.commissionRate),
         noCommission: l.noCommission,
       }))
     )
@@ -86,7 +110,7 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
     for (const r of rows) {
       const prev = initial.get(r.doctorId)
       if (!prev) return true
-      if (prev.commissionRate !== r.commissionRate || prev.noCommission !== r.noCommission) {
+      if (prev.commissionRate !== rowRate(r) || prev.noCommission !== r.noCommission) {
         return true
       }
     }
@@ -103,10 +127,31 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
     return m
   }, [specialists])
 
+  // A linked doctor who is no longer active is missing from the specialists list; the link itself
+  // still carries their name and default rate.
+  const linkById = useMemo(
+    () => new Map((doctorsQuery.data ?? []).map((l) => [l.doctorId, l])),
+    [doctorsQuery.data]
+  )
+  function doctorOf(
+    id: string
+  ): { id: string; name: string; defaultCommissionRate: number } | null {
+    const s = specialistById.get(id)
+    if (s) return { id: s.id, name: s.name, defaultCommissionRate: s.defaultCommissionRate }
+    const l = linkById.get(id)
+    return l ? { id, name: l.doctorName, defaultCommissionRate: l.defaultCommissionRate } : null
+  }
+
   const availableSpecialists = useMemo(() => {
     const used = new Set(rows.map((r) => r.doctorId))
     return specialists.filter((s) => !used.has(s.id))
   }, [specialists, rows])
+
+  const invalidRow = rows.find((r) => rowRate(r) === undefined)
+  const invalidDoctor = invalidRow ? doctorOf(invalidRow.doctorId) : null
+  const problem = invalidRow
+    ? `Commission % for ${invalidDoctor?.name ?? 'a doctor'} must be a whole number from 0 to 100, or blank for their default rate (${invalidDoctor?.defaultCommissionRate ?? 0}%).`
+    : ''
 
   function handleAdd() {
     if (availableSpecialists.length === 0) {
@@ -115,7 +160,7 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
     }
     setRows((prev) => [
       ...prev,
-      { doctorId: availableSpecialists[0].id, commissionRate: null, noCommission: false },
+      { doctorId: availableSpecialists[0].id, rateText: '', noCommission: false },
     ])
   }
 
@@ -127,15 +172,8 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
     setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, doctorId } : r)))
   }
 
-  function handleChangeRate(idx: number, raw: string) {
-    const trimmed = raw.trim()
-    if (trimmed === '') {
-      setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, commissionRate: null } : r)))
-      return
-    }
-    const n = Number(trimmed)
-    if (Number.isNaN(n) || n < 0 || n > 100) return
-    setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, commissionRate: n } : r)))
+  function handleChangeRate(idx: number, rateText: string) {
+    setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, rateText } : r)))
   }
 
   function handleToggleNoCommission(idx: number, next: boolean) {
@@ -147,11 +185,12 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
       toast.error('Only admins can change doctor links.')
       return
     }
+    if (invalidRow) return
     try {
       await saveMutation.mutateAsync(
         rows.map((r) => ({
           doctorId: r.doctorId,
-          commissionRate: r.commissionRate,
+          commissionRate: rowRate(r) ?? null,
           noCommission: r.noCommission,
         }))
       )
@@ -170,13 +209,33 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
     )
   }
 
+  // Saving replaces the whole set, so an editor built on a failed read would delete every link the
+  // service has. Offer a retry instead.
+  if (failed) {
+    return (
+      <div className="space-y-3 rounded-md border border-dashed p-4 text-sm">
+        <p>Could not load the doctors for this service, so they cannot be changed right now.</p>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            void specialistsQuery.refetch()
+            void doctorsQuery.refetch()
+          }}
+        >
+          Try again
+        </Button>
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <Label className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 text-sm font-medium">
           <UserRound className="h-4 w-4" />
           Doctors & commission
-        </Label>
+        </h3>
         <Button
           variant="outline"
           size="sm"
@@ -188,97 +247,144 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
         </Button>
       </div>
 
-      <p className="text-[11px] text-muted-foreground flex items-start gap-1.5">
+      <p className="text-xs text-muted-foreground flex items-start gap-1.5">
         <Info className="h-3 w-3 mt-[2px] shrink-0" />
-        Internal doctors don't earn commission — they're salaried staff. External doctors earn the
-        per-link rate, or their default if the rate is left blank. Toggle "No commission" to
-        explicitly waive commission on this service.
+        Every doctor earns commission on the services they perform. Leave the rate blank to use the
+        doctor's default rate, or enter a different rate for this service. Turn on “No commission”
+        to waive it on this service.
       </p>
+
+      {!isAdmin && (
+        <p className="text-xs text-muted-foreground">
+          Only an administrator can change which doctors perform this service and what they earn on
+          it.
+        </p>
+      )}
+      {isAdmin &&
+        rows.length > 0 &&
+        specialists.length > 0 &&
+        availableSpecialists.length === 0 && (
+          <p className="text-xs text-muted-foreground">
+            Every active doctor is already linked to this service.
+          </p>
+        )}
 
       {rows.length === 0 ? (
         <div className="rounded-md border border-dashed py-6 text-center text-sm text-muted-foreground">
-          No doctors linked yet.
+          {specialists.length === 0
+            ? 'No doctors yet. Add one on the Specialists page first.'
+            : isAdmin
+              ? 'No doctors linked yet. Use “Add doctor” to choose who performs this service.'
+              : 'No doctors linked yet.'}
         </div>
       ) : (
-        <div className="space-y-2">
+        <ul className="space-y-2">
           {rows.map((row, idx) => {
-            const s = specialistById.get(row.doctorId)
-            const isInternal = s?.specialistType === 'internal'
-            const fallback = s?.defaultCommissionRate ?? 0
-            const rateDisabled = !isAdmin || isInternal || row.noCommission
+            const doctor = doctorOf(row.doctorId)
+            const name = doctor?.name ?? 'This doctor'
+            const fallback = doctor?.defaultCommissionRate ?? 0
+            const rate = rowRate(row)
+            const invalid = rate === undefined
+            const rateDisabled = !isAdmin || row.noCommission
+            const showUnit = !row.noCommission && row.rateText !== ''
+            const ids = {
+              doctor: `${uid}-doctor-${idx}`,
+              rate: `${uid}-rate-${idx}`,
+              none: `${uid}-none-${idx}`,
+              hint: `${uid}-hint-${idx}`,
+            }
+            const hint = row.noCommission
+              ? `${name} earns no commission on this service. Turn off “No commission” to set a rate.`
+              : invalid
+                ? 'Whole numbers from 0 to 100 only.'
+                : rate === null
+                  ? fallback > 0
+                    ? `Blank: ${name} earns their default rate, ${fallback}%.`
+                    : `Blank: ${name} has no default rate, so they earn nothing on this service unless you enter a rate here.`
+                  : rate === fallback
+                    ? `${name} earns ${rate}% on this service, the same as their default.`
+                    : `${name} earns ${rate}% on this service instead of their default ${fallback}%.`
 
             return (
-              <div
-                key={`${row.doctorId}-${idx}`}
-                className="grid grid-cols-[1fr_140px_auto_auto] items-center gap-2 rounded-md border p-2"
+              <li
+                // A doctor appears once per service: the pickers offer only doctors not yet linked.
+                key={row.doctorId}
+                className="flex flex-wrap items-end gap-x-3 gap-y-1.5 rounded-md border p-2"
               >
-                <div className="min-w-0">
+                <div className="min-w-[12rem] flex-1 space-y-1">
+                  <Label htmlFor={ids.doctor} className="text-xs font-normal text-muted-foreground">
+                    Doctor
+                  </Label>
                   <Select
                     value={row.doctorId}
                     onValueChange={(v) => handleChangeDoctor(idx, v)}
                     disabled={!isAdmin}
                   >
-                    <SelectTrigger className="h-9">
+                    <SelectTrigger id={ids.doctor} className="h-9">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {s && (
-                        <SelectItem value={s.id}>
-                          {s.name}
-                          {s.specialistType === 'internal' ? ' (internal)' : ' (external)'}
-                        </SelectItem>
-                      )}
+                      {doctor && <SelectItem value={doctor.id}>{doctor.name}</SelectItem>}
                       {availableSpecialists.map((opt) => (
                         <SelectItem key={opt.id} value={opt.id}>
                           {opt.name}
-                          {opt.specialistType === 'internal' ? ' (internal)' : ' (external)'}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
 
-                {isInternal ? (
-                  <Badge
-                    variant="outline"
-                    className="h-9 px-2 justify-center text-[11px] border-border text-foreground"
-                  >
-                    Internal
-                  </Badge>
-                ) : (
+                <div className="w-40 space-y-1">
+                  <Label htmlFor={ids.rate} className="text-xs font-normal text-muted-foreground">
+                    Commission %
+                  </Label>
                   <div className="relative">
                     <Input
+                      id={ids.rate}
                       type="number"
+                      inputMode="numeric"
                       min="0"
                       max="100"
-                      step="0.5"
-                      placeholder={row.noCommission ? '—' : `${fallback}% (default)`}
-                      value={row.noCommission ? '' : (row.commissionRate ?? '')}
+                      step="1"
+                      placeholder={row.noCommission ? '0%' : `${fallback}% (default)`}
+                      value={row.noCommission ? '' : row.rateText}
                       onChange={(e) => handleChangeRate(idx, e.target.value)}
-                      className="h-9 pr-7"
                       disabled={rateDisabled}
+                      aria-invalid={invalid}
+                      aria-describedby={ids.hint}
+                      className={cn(
+                        'h-9',
+                        showUnit && 'pr-7',
+                        invalid && 'border-destructive focus-visible:ring-destructive'
+                      )}
                     />
-                    <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">
-                      %
-                    </span>
+                    {showUnit && (
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground"
+                      >
+                        %
+                      </span>
+                    )}
                   </div>
-                )}
+                </div>
 
-                {isInternal ? (
-                  <div /> /* placeholder to keep grid columns aligned */
-                ) : (
-                  <div className="flex items-center gap-1.5">
-                    <Switch
-                      checked={row.noCommission}
-                      onCheckedChange={(v) => handleToggleNoCommission(idx, v)}
-                      disabled={!isAdmin}
-                      aria-label="No commission"
-                    />
-                    <span className="text-[11px] text-muted-foreground whitespace-nowrap">
-                      No commission
-                    </span>
-                  </div>
-                )}
+                <div className="flex h-9 items-center gap-2">
+                  <Switch
+                    id={ids.none}
+                    checked={row.noCommission}
+                    onCheckedChange={(v) => handleToggleNoCommission(idx, v)}
+                    disabled={!isAdmin}
+                    aria-label="No commission"
+                    aria-describedby={ids.hint}
+                  />
+                  <Label
+                    htmlFor={ids.none}
+                    className="whitespace-nowrap text-xs font-normal text-muted-foreground"
+                  >
+                    No commission
+                  </Label>
+                </div>
 
                 <Button
                   variant="ghost"
@@ -286,28 +392,42 @@ export function ServiceDoctorsSection({ serviceId, isAdmin, onDirtyChange }: Pro
                   className="h-9 w-9"
                   onClick={() => handleRemove(idx)}
                   disabled={!isAdmin}
-                  aria-label="Remove doctor"
+                  aria-label={`Remove ${name}`}
                 >
                   <Trash2 className="h-4 w-4 text-destructive" />
                 </Button>
-              </div>
+
+                <p
+                  id={ids.hint}
+                  className={cn(
+                    'basis-full text-xs',
+                    invalid ? 'text-destructive-text' : 'text-muted-foreground'
+                  )}
+                >
+                  {hint}
+                </p>
+              </li>
             )
           })}
-        </div>
+        </ul>
       )}
 
-      {isAdmin && (
-        <div className="flex items-center justify-end">
+      <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2">
+        {/* Always rendered, so a screen reader announces the problem when it appears. */}
+        <p role="status" aria-live="polite" className="mr-auto text-xs text-destructive-text">
+          {problem}
+        </p>
+        {isAdmin && (
           <Button
             size="sm"
             onClick={handleSave}
-            disabled={!dirty || saving}
+            disabled={!dirty || saving || !!invalidRow}
             variant={dirty ? 'default' : 'outline'}
           >
             {saving ? 'Saving…' : dirty ? 'Save doctor links' : 'Saved'}
           </Button>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   )
 }

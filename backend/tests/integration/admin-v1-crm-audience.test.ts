@@ -3,7 +3,8 @@
  *
  * Proves the composable filters (treatment-type / §2.7 tags / fixed segments)
  * AND together correctly and that do-not-contact patients (§13.3 / §18.1) are
- * ALWAYS excluded, regardless of the `excludeDoNotContact` flag.
+ * ALWAYS excluded, regardless of the `excludeDoNotContact` flag — and so are
+ * archived patients (Task 8.12, P2-32).
  *
  * Run with `doppler run -- pnpm --filter backend test` (gated on DATABASE_URL).
  * Every test runs inside `withRollback` (always rolled back; the shared dev DB
@@ -11,6 +12,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { eq } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import type { DB } from '../../src/db'
 import {
@@ -23,6 +25,7 @@ import {
   recarePlans,
   treatmentTypes,
 } from '../../src/db/schema'
+import { filterContactable } from '../../src/lib/comms-consent'
 import { resolveAudience } from '../../src/routes/crm'
 import { anyUserId, makeSpecialist } from './_fixtures'
 import { noDb, withRollback } from './_setup'
@@ -31,7 +34,7 @@ import { noDb, withRollback } from './_setup'
 
 async function makeContactablePatient(
   tx: DB,
-  opts: { doNotContact?: boolean; phone?: string } = {}
+  opts: { doNotContact?: boolean; archived?: boolean; phone?: string } = {}
 ): Promise<string> {
   const [p] = await tx
     .insert(patients)
@@ -41,6 +44,7 @@ async function makeContactablePatient(
       gender: 'other',
       phone: opts.phone ?? '+233200000000',
       doNotContact: opts.doNotContact ?? false,
+      archived: opts.archived ?? false,
     })
     .returning()
   return p.id
@@ -127,6 +131,94 @@ describe.skipIf(noDb)('CRM audience builder — resolveAudience (§13.4)', () =>
       const ids = res.recipients.map((r) => r.patientId)
       expect(ids).toContain(allowed)
       expect(ids).not.toContain(optedOut)
+    })
+  })
+
+  // Task 8.12 (P2-32): archiving takes a patient out of every outreach audience, as opting out does.
+  // Nothing is stored at archive time, so a Restore puts the patient back at once.
+  it('an archived patient never appears in an audience, whatever the filters', async () => {
+    await withRollback(async (tx) => {
+      const doctorId = await makeDoctor(tx)
+      const userId = await anyUserId(tx)
+      const type = await makeTreatmentType(tx)
+      const tag = await makeTag(tx)
+
+      // Two patients that every filter below matches: one active (the control), one archived.
+      const active = await makeContactablePatient(tx)
+      const archived = await makeContactablePatient(tx, { archived: true })
+      const completedAt = new Date(Date.now() - 60 * 60 * 60 * 1000) // inside 48–72h
+      const dueAt = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000)
+      for (const patientId of [active, archived]) {
+        await tx.insert(medicalRecords).values({ patientId, doctorId, treatmentTypeId: type })
+        await tx.insert(patientTagLinks).values({ patientId, tagId: tag })
+        await tx.insert(appointments).values({
+          patientId,
+          doctorId,
+          date: completedAt,
+          status: 'completed',
+          type: 'checkup',
+          completedAt,
+        })
+        await tx.insert(recarePlans).values({
+          scopeType: 'patient' as const,
+          durationValue: 6,
+          durationUnit: 'months' as const,
+          recurrence: 'one_time' as const,
+          status: 'pending' as const,
+          isActive: true,
+          createdById: userId,
+          patientId,
+          nextAlertDate: dueAt,
+        })
+      }
+
+      for (const filters of [
+        {},
+        { segment: 'all' as const },
+        { tagIds: [tag] },
+        { treatmentTypeId: type },
+        { segment: 'follow_up' as const },
+        { segment: 'recare' as const },
+        { segment: 'recare' as const, treatmentTypeId: type, tagIds: [tag] },
+      ]) {
+        const ids = (await resolveAudience(tx, filters)).recipients.map((r) => r.patientId)
+        expect(ids, JSON.stringify(filters)).toContain(active)
+        expect(ids, JSON.stringify(filters)).not.toContain(archived)
+      }
+
+      // Restore: the same patient is in the audience again, with nothing else changed.
+      await tx.update(patients).set({ archived: false }).where(eq(patients.id, archived))
+      const back = (await resolveAudience(tx, { tagIds: [tag] })).recipients.map((r) => r.patientId)
+      expect(back).toContain(archived)
+    })
+  })
+
+  // The Bulk SMS panel counts its audience from `resolveAudience` and the send keeps whom
+  // `filterContactable` keeps; the two are written apart (a query of its own each), so the count the
+  // panel shows must be shown to equal what the send would keep, for every combination of the flags.
+  it('the audience is exactly who the send would keep (the panel’s count is what is sent)', async () => {
+    await withRollback(async (tx) => {
+      const tag = await makeTag(tx)
+      const everyone: string[] = []
+      for (const flags of [
+        {},
+        { doNotContact: true },
+        { archived: true },
+        { doNotContact: true, archived: true },
+      ]) {
+        const id = await makeContactablePatient(tx, flags)
+        await tx.insert(patientTagLinks).values({ patientId: id, tagId: tag })
+        everyone.push(id)
+      }
+
+      const audience = (await resolveAudience(tx, { tagIds: [tag] })).recipients
+      const kept = await filterContactable(
+        tx,
+        everyone.map((patientId) => ({ patientId, phone: '+233200000000' }))
+      )
+
+      expect(audience.map((r) => r.patientId)).toEqual([everyone[0]])
+      expect(kept.map((r) => r.patientId)).toEqual([everyone[0]])
     })
   })
 

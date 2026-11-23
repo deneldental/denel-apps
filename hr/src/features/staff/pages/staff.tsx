@@ -58,14 +58,26 @@ import {
   type TeamMemberFormPayload,
   TeamMemberSheet,
 } from '@/features/staff/components/team-member-sheet'
+import {
+  deleteConfirmation,
+  deletedMessage,
+  type StaffListViewer,
+  type StaffRecordRules,
+  staffRecordRules,
+  statusChangeConfirmation,
+  statusChangedMessage,
+} from '@/features/staff/role-access'
 import { offboardStaff } from '@/lib/actions/access-management'
-import { createStaff, deleteStaff, getStaff, updateStaff } from '@/lib/actions/staff'
+import { createStaff, deleteStaff, getStaff, setStaffActive } from '@/lib/actions/staff'
 import { API_BASE_URL, api } from '@/lib/api-client'
+import { useAuth } from '@/lib/auth'
+import { ACTIONS, MODULES, roleLabel } from '@/lib/modules'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { EmptyState } from '@/shared/components/empty-state'
 import { StatusBadge } from '@/shared/components/status-badge'
 import { TagBadge } from '@/shared/components/tag-badge'
+import { usePermissions } from '@/shared/hooks/use-permissions'
 
 /** Fetch a staff member's Employee Data Sheet PDF and trigger a browser download. */
 async function downloadStaffDataSheet(id: string, filenameHint?: string) {
@@ -101,6 +113,8 @@ interface StaffRow extends MockTeamMember {
    *  endpoint (role/scope/ban + soft-delete in one tx); null → plain
    *  soft-delete on the staff record. */
   userId: string | null
+  /** The role the login is judged by when someone acts on it (Better Auth's admin counts). */
+  loginRole: string | null
 }
 
 interface ApiStaffRecord {
@@ -111,6 +125,7 @@ interface ApiStaffRecord {
   email: string | null
   phone: string | null
   role: string | null
+  loginRole?: string | null
   staffType: 'internal' | 'external'
   status: string
   profileImage: string | null
@@ -131,6 +146,8 @@ interface TableMeta {
   onToggleActive: (member: StaffRow) => void
   onDelete: (member: StaffRow) => void
   onRowClick: (member: StaffRow) => void
+  /** What the viewer may not do to this record, with the reason (OQ-5a, Task 4.8). */
+  recordRules: (member: StaffRow) => StaffRecordRules
   [key: string]: unknown
 }
 
@@ -160,6 +177,7 @@ function mapRecord(r: ApiStaffRecord): StaffRow {
     positionTag: r.positionTag ?? 'staff',
     isClinicalPractitioner: !!r.isClinicalPractitioner,
     userId: r.userId,
+    loginRole: r.userId ? (r.loginRole ?? r.role ?? null) : null,
   }
 }
 
@@ -173,6 +191,26 @@ function mapRecord(r: ApiStaffRecord): StaffRow {
 export default function StaffPage() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
+  const { isAdmin, hasPermission, isLoading: permissionsLoading } = usePermissions()
+  const { user } = useAuth()
+  const viewerId = user?.id ?? null
+  // Who is looking: until both their permissions and their login are known, nothing is refused
+  // here — the server still decides, with the same sentences.
+  const viewer = useMemo<StaffListViewer | null>(
+    () =>
+      permissionsLoading || !viewerId
+        ? null
+        : {
+            isAdministrator: isAdmin,
+            // Delete, for someone with a login, offboards them: an Access Management action.
+            canOffboard: hasPermission(
+              MODULES.ACCESS_MANAGEMENT as string,
+              ACTIONS.UPDATE as string
+            ),
+            userId: viewerId,
+          },
+    [permissionsLoading, viewerId, isAdmin, hasPermission]
+  )
 
   const [members, setMembers] = useState<StaffRow[]>([])
   const [loading, setLoading] = useState(true)
@@ -186,6 +224,14 @@ export default function StaffPage() {
   const [deleteTarget, setDeleteTarget] = useState<StaffRow | null>(null)
   const [deleteReason, setDeleteReason] = useState('')
   const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  // The last record each dialog asked about, kept so a dialog keeps its words while it closes.
+  const [askedToChange, setAskedToChange] = useState<StaffRow | null>(null)
+  const [askedToDelete, setAskedToDelete] = useState<StaffRow | null>(null)
+  // The result of the last deactivate / reactivate / delete, announced politely (and shown).
+  const [announcement, setAnnouncement] = useState<{ tone: 'ok' | 'error'; text: string } | null>(
+    null
+  )
 
   // Deep-link from the dashboard "New Staff" action: /staff?new=1 opens the
   // add sheet, then strips the param so refresh/back doesn't re-open it.
@@ -241,30 +287,50 @@ export default function StaffPage() {
   )
 
   const openDelete = useCallback((member: StaffRow) => {
+    setAskedToDelete(member)
     setDeleteTarget(member)
     setDeleteReason('')
+    setDeleteError(null)
   }, [])
+
+  const openStatusChange = useCallback((member: StaffRow) => {
+    setAskedToChange(member)
+    setDeactivateTarget(member)
+  }, [])
+
+  // The confirmations say what will happen (role-access.ts).
+  const deactivateConfirmation = askedToChange
+    ? statusChangeConfirmation({
+        name: askedToChange.name,
+        activating: !askedToChange.isActive,
+        hasLogin: !!askedToChange.userId,
+      })
+    : null
+  const deleteDialog = askedToDelete
+    ? deleteConfirmation({ name: askedToDelete.name, hasLogin: !!askedToDelete.userId })
+    : null
 
   async function handleConfirmDelete() {
     if (!deleteTarget) return
     setDeleting(true)
+    setDeleteError(null)
+    setAnnouncement(null)
     const target = deleteTarget
     try {
-      // If the staff has a linked user, offboard does the right thing —
-      // unrole + revoke both scopes + ban + soft-delete the staff record
-      // in one transaction. The reason flows to the audit log.
-      // Without a linked user, fall back to a plain soft-delete; the
-      // reason still surfaces on the audit log entry.
+      // Someone with a login is offboarded: their role and app access are removed, their login is
+      // suspended and their record archived, in one transaction (an Administrator's action).
+      // A record with no login is archived. The reason goes to the audit log either way.
       const res = target.userId
         ? await offboardStaff(target.userId, deleteReason.trim())
-        : await deleteStaff(target.id)
+        : await deleteStaff(target.id, deleteReason.trim())
       if (!res.success) {
-        toast.error(res.error || 'Failed to delete staff member')
+        // Said inside the dialog, which stays open: the page behind it is hidden while it is.
+        setDeleteError(res.error || 'Could not delete this staff member. Try again.')
         return
       }
-      toast.success(`${target.name} deleted.`)
       setDeleteTarget(null)
       setDeleteReason('')
+      setAnnouncement({ tone: 'ok', text: deletedMessage(target.name) })
       await load()
     } finally {
       setDeleting(false)
@@ -275,17 +341,28 @@ export default function StaffPage() {
     if (!deactivateTarget) return
     const target = deactivateTarget
     setDeactivateTarget(null)
-    const nextStatus = target.isActive ? 'inactive' : 'active'
+    const activating = !target.isActive
     setSavingId(target.id)
-    const res = await updateStaff(target.id, { status: nextStatus } as Record<string, unknown>)
+    setAnnouncement(null)
+    const res = await setStaffActive(target.id, activating)
     setSavingId(null)
     if (res.success) {
       setMembers((prev) =>
-        prev.map((m) => (m.id === target.id ? { ...m, isActive: nextStatus === 'active' } : m))
+        prev.map((m) => (m.id === target.id ? { ...m, isActive: activating } : m))
       )
-      toast.success(target.isActive ? `${target.name} deactivated.` : `${target.name} reactivated.`)
+      setAnnouncement({
+        tone: 'ok',
+        text: statusChangedMessage({ name: target.name, activating, login: res.login }),
+      })
     } else {
-      toast.error(res.error || 'Failed to update staff status')
+      setAnnouncement({
+        tone: 'error',
+        text:
+          res.error ||
+          (activating
+            ? `Could not reactivate ${target.name}. Try again.`
+            : `Could not deactivate ${target.name}. Try again.`),
+      })
     }
   }
 
@@ -374,11 +451,12 @@ export default function StaffPage() {
     () => ({
       onEdit: handleEdit,
       onView: handleView,
-      onToggleActive: (m) => setDeactivateTarget(m),
+      onToggleActive: (m) => openStatusChange(m),
       onDelete: (m) => openDelete(m),
       onRowClick: (m) => navigate(`/staff/${m.id}`),
+      recordRules: (m) => staffRecordRules(viewer, m),
     }),
-    [openDelete, handleView, navigate, handleEdit]
+    [openDelete, openStatusChange, handleView, navigate, handleEdit, viewer]
   )
 
   const columns = useMemo<ColumnDef<StaffRow>[]>(
@@ -436,11 +514,7 @@ export default function StaffPage() {
         cell: ({ row }) => {
           const m = row.original
           if (m.role) {
-            return (
-              <TagBadge label={m.role} className="capitalize">
-                {m.role.replace(/_/g, ' ')}
-              </TagBadge>
-            )
+            return <TagBadge label={m.role}>{roleLabel(m.role)}</TagBadge>
           }
           // PR-6 — limbo state: a staff record with no role can't sign in.
           // Surface as a warning chip that deep-links to the Access tab.
@@ -493,6 +567,7 @@ export default function StaffPage() {
           const m = row.original
           const tableMeta = table.options.meta as TableMeta | undefined
           const isSaving = savingId === m.id
+          const refused = tableMeta?.recordRules(m)
           return (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -540,29 +615,47 @@ export default function StaffPage() {
                     e.stopPropagation()
                     tableMeta?.onToggleActive(m)
                   }}
-                  className={m.isActive ? 'text-destructive' : undefined}
+                  disabled={!!refused?.changeStatus}
+                  className={m.isActive ? 'text-destructive-text' : undefined}
                 >
-                  {m.isActive ? (
-                    <>
-                      <ShieldOff className="mr-2 h-4 w-4" />
-                      Deactivate
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck className="mr-2 h-4 w-4" />
-                      Reactivate
-                    </>
-                  )}
+                  <div className="flex flex-col">
+                    {m.isActive ? (
+                      <span className="flex items-center">
+                        <ShieldOff className="mr-2 h-4 w-4" aria-hidden="true" />
+                        Deactivate
+                      </span>
+                    ) : (
+                      <span className="flex items-center">
+                        <ShieldCheck className="mr-2 h-4 w-4" aria-hidden="true" />
+                        Reactivate
+                      </span>
+                    )}
+                    {refused?.changeStatus ? (
+                      <span className="max-w-[16rem] text-xs text-muted-foreground">
+                        {refused.changeStatus}
+                      </span>
+                    ) : null}
+                  </div>
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={(e) => {
                     e.stopPropagation()
                     tableMeta?.onDelete(m)
                   }}
-                  className="text-destructive"
+                  disabled={!!refused?.delete}
+                  className="text-destructive-text"
                 >
-                  <Trash2 className="mr-2 h-4 w-4" />
-                  Delete
+                  <div className="flex flex-col">
+                    <span className="flex items-center">
+                      <Trash2 className="mr-2 h-4 w-4" aria-hidden="true" />
+                      Delete
+                    </span>
+                    {refused?.delete ? (
+                      <span className="max-w-[16rem] text-xs text-muted-foreground">
+                        {refused.delete}
+                      </span>
+                    ) : null}
+                  </div>
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -615,6 +708,21 @@ export default function StaffPage() {
           </div>
         </CardHeader>
         <CardContent>
+          {/* The result of the last deactivate, reactivate or delete: read out politely, and left
+              in view (a toast is gone before it can be read twice). */}
+          <p
+            role="status"
+            aria-live="polite"
+            className={
+              announcement?.tone === 'error'
+                ? 'mb-3 text-sm font-medium text-destructive-text'
+                : announcement
+                  ? 'mb-3 text-sm text-foreground'
+                  : 'text-sm'
+            }
+          >
+            {announcement?.text ?? ''}
+          </p>
           {loading ? (
             <div className="py-12 text-center text-muted-foreground">Loading…</div>
           ) : members.length > 0 ? (
@@ -640,74 +748,67 @@ export default function StaffPage() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              {deactivateTarget?.isActive ? 'Deactivate' : 'Reactivate'} {deactivateTarget?.name}?
+            <AlertDialogTitle className="break-words">
+              {deactivateConfirmation?.title}
             </AlertDialogTitle>
-            <AlertDialogDescription>
-              {deactivateTarget?.isActive
-                ? 'They will no longer be able to perform clinic actions or sign in to the portal. The record stays on file.'
-                : 'They will regain access to the clinic and, if they have portal access, the portal.'}
-            </AlertDialogDescription>
+            <AlertDialogDescription>{deactivateConfirmation?.description}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               onClick={handleConfirmDeactivate}
               className={
-                deactivateTarget?.isActive
+                deactivateConfirmation?.destructive
                   ? 'bg-destructive text-destructive-foreground hover:bg-destructive/90'
                   : undefined
               }
             >
-              {deactivateTarget?.isActive ? 'Deactivate' : 'Reactivate'}
+              {deactivateConfirmation?.confirmLabel}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* PR-15 — Delete confirmation. Behaviour depends on whether the
-          staff has a linked user: if yes → full offboard transaction
-          (role + scopes + ban + soft-delete), if no → plain soft-delete. */}
+      {/* PR-15 — Delete confirmation, with a reason for the audit log. Someone with a login is
+          offboarded (role and app access removed, login suspended, record archived); a record with
+          no login is archived. The words come from role-access.ts. */}
       <Dialog
         open={!!deleteTarget}
         onOpenChange={(open) => {
           if (!open && !deleting) {
             setDeleteTarget(null)
             setDeleteReason('')
+            setDeleteError(null)
           }
         }}
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Trash2 className="h-4 w-4 text-destructive" />
-              Delete {deleteTarget?.name}?
+            <DialogTitle className="flex items-start gap-2 break-words">
+              <Trash2 className="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
+              {deleteDialog?.title}
             </DialogTitle>
-            <DialogDescription>
-              {deleteTarget?.userId ? (
-                <>
-                  Removes the role, revokes portal &amp; PWA access, bans the account, and
-                  soft-deletes the staff record. All in one transaction.
-                </>
-              ) : (
-                <>
-                  Soft-deletes the staff record — they disappear from the list but their attendance,
-                  documents, and history are kept on file.
-                </>
-              )}{' '}
-              Reason is required (≥3 characters) and goes to the audit log.
-            </DialogDescription>
+            <DialogDescription>{deleteDialog?.description}</DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
             <Label htmlFor="delete-reason">Reason</Label>
             <Textarea
               id="delete-reason"
+              aria-describedby="delete-reason-hint"
               value={deleteReason}
               onChange={(e) => setDeleteReason(e.target.value)}
               placeholder="e.g. Resignation effective today; equipment returned."
               rows={3}
               disabled={deleting}
             />
+            <p id="delete-reason-hint" className="text-xs text-muted-foreground">
+              Required, at least 3 characters. It is kept in the audit log.
+            </p>
+            {deleteError ? (
+              <p role="alert" className="text-sm font-medium text-destructive-text">
+                {deleteError}
+              </p>
+            ) : null}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteTarget(null)} disabled={deleting}>
@@ -720,11 +821,12 @@ export default function StaffPage() {
             >
               {deleting ? (
                 <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Deleting…
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> Deleting…
                 </>
               ) : (
                 <>
-                  <Trash2 className="mr-2 h-4 w-4" /> Delete staff member
+                  <Trash2 className="mr-2 h-4 w-4" aria-hidden="true" />
+                  {deleteDialog?.confirmLabel}
                 </>
               )}
             </Button>

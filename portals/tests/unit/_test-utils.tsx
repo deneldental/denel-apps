@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { type RenderOptions, type RenderResult, render } from '@testing-library/react'
+import { act, type RenderOptions, type RenderResult, render, waitFor } from '@testing-library/react'
 import { createContext, type ReactElement, type ReactNode, useContext } from 'react'
 import { MemoryRouter } from 'react-router-dom'
-import { vi } from 'vitest'
+import { expect, type Mock, vi } from 'vitest'
 
 /**
  * A fresh, test-tuned QueryClient — no retries (a mocked rejection should
@@ -74,7 +74,7 @@ export function renderWithRouter(
     initialRoute?: string
     authContext?: { user: AuthContextUser } | null
   } = {}
-): RenderResult {
+): RenderResult & { queryClient: QueryClient } {
   const { initialRoute = '/', authContext, ...rest } = options
   const queryClient = createTestQueryClient()
   function Wrapper({ children }: { children: ReactNode }) {
@@ -88,7 +88,42 @@ export function renderWithRouter(
     }
     return inner
   }
-  return render(ui, { wrapper: Wrapper, ...rest })
+  // The client is handed back too: `settled` waits on it, and a test can watch what the screen tells it
+  // (`vi.spyOn(queryClient, 'invalidateQueries')`).
+  return Object.assign(render(ui, { wrapper: Wrapper, ...rest }), { queryClient })
+}
+
+/**
+ * A function the test mocked with `vi.mock`. It is typed as the real function (that is what the import
+ * says) and is a `Mock` at run time, so `settled` takes the function and reads its calls itself.
+ */
+type MockedRead = (...args: never[]) => unknown
+
+/**
+ * Wait until what a screen started reading has been READ and DRAWN, so a test can then assert that
+ * something is NOT shown without that being true only because the read has not come back yet (and so
+ * that the late state updates the read causes land inside `waitFor` / `act`, not between a test's
+ * statements, where React warns that they were not wrapped in act). It waits for conditions, not for a
+ * time:
+ *
+ *  1. each mocked `read` has been called, and every promise it handed out has settled (a rejection too);
+ *  2. the query client has nothing in flight (`queryClient.isFetching() === 0`);
+ *  3. what the client then told the screen has been drawn. React Query queues its notifications on a
+ *     0 ms timer; one more turn of the event loop, inside `act`, comes after all of them, and `act`
+ *     lets React flush what they caused. (That turn is an ordering step, not a wait for a duration.)
+ */
+export async function settled(queryClient: QueryClient, ...reads: MockedRead[]): Promise<void> {
+  const mocks = reads as unknown as Mock[]
+  for (const read of mocks) {
+    await waitFor(() => expect(read).toHaveBeenCalled())
+  }
+  await act(async () => {
+    await Promise.allSettled(mocks.flatMap((read) => read.mock.results.map((r) => r.value)))
+  })
+  await waitFor(() => expect(queryClient.isFetching()).toBe(0))
+  await act(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  })
 }
 
 // ── Auth mocking helpers ──────────────────────────────────────────────────────

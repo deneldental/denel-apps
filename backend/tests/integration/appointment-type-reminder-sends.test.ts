@@ -6,9 +6,12 @@
  *
  * Exercises the real function against a real Postgres — the window query and
  * the `appointment_type_reminder_sends` unique-index dedupe both need a real
- * DB, not a mock.
+ * DB, not a mock. Each test first switches off every stage the database
+ * already holds (rolled back with the rest), so only the stage it creates
+ * sends — a new system ships a 24-hour stage of its own (migration 0236).
  */
 import { randomUUID } from 'node:crypto'
+import { SMS_TEMPLATE_REGISTRY } from '@denel/utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DB } from '../../src/db'
 import {
@@ -88,6 +91,7 @@ describe.skipIf(noDb)('processAppointmentTypeReminders [H3]', () => {
 
   it('sends once and records the send', async () => {
     await withRollback(async (tx) => {
+      await tx.update(appointmentTypeReminders).set({ isActive: false })
       const patientId = await makePatientWithPhone(tx)
       const doctorId = await makeDoctor(tx)
       const { policyId } = await makeReminderPolicy(tx, 24)
@@ -107,6 +111,7 @@ describe.skipIf(noDb)('processAppointmentTypeReminders [H3]', () => {
 
   it('does not send a second time on a re-run against the same window', async () => {
     await withRollback(async (tx) => {
+      await tx.update(appointmentTypeReminders).set({ isActive: false })
       const patientId = await makePatientWithPhone(tx)
       const doctorId = await makeDoctor(tx)
       await makeReminderPolicy(tx, 24)
@@ -125,6 +130,7 @@ describe.skipIf(noDb)('processAppointmentTypeReminders [H3]', () => {
 
   it('still sends to a different appointment under the same policy', async () => {
     await withRollback(async (tx) => {
+      await tx.update(appointmentTypeReminders).set({ isActive: false })
       const doctorId = await makeDoctor(tx)
       const { policyId } = await makeReminderPolicy(tx, 24)
 
@@ -148,6 +154,123 @@ describe.skipIf(noDb)('processAppointmentTypeReminders [H3]', () => {
       const sentIds = sends.map((s) => s.appointmentId)
       expect(sentIds).toContain(apptA)
       expect(sentIds).toContain(apptB)
+    })
+  })
+
+  // Task 4.4 (P1-12 / P1-13): a stage's template has no key, so it fills the whole free-form set
+  // whatever the spelling — it used to fill only {patientName} {appointmentDate} {appointmentTime}.
+  it('a template written with {Patientname} {date} {time} {appointmentDate} sends with every placeholder filled', async () => {
+    await withRollback(async (tx) => {
+      await tx.update(appointmentTypeReminders).set({ isActive: false })
+      const patientId = await makePatientWithPhone(tx)
+      const doctorId = await makeDoctor(tx)
+      const [template] = await tx
+        .insert(reminderTemplates)
+        .values({
+          name: `IT template ${randomUUID().slice(0, 8)}`,
+          messageTemplate: 'Hi {Patientname}, see you {date} at {time} ({appointmentDate})',
+        })
+        .returning()
+      await tx.insert(appointmentTypeReminders).values({
+        appointmentTypeId: null,
+        triggerType: 'before_appointment',
+        offsetHours: 24,
+        templateId: template.id,
+        isActive: true,
+      })
+      await makeUpcomingAppointment(tx, patientId, doctorId, 24)
+
+      await processAppointmentTypeReminders(tx, new Date())
+
+      expect(mockSendSMS).toHaveBeenCalledTimes(1)
+      // Any of the walk's own appointments in the same window are texted (by the mock) too.
+      const [recipients] = mockSendSMS.mock.calls[0]
+      const message = recipients.find((r) => r.patientId === patientId)?.message ?? ''
+      expect(message).toMatch(/^Hi Reminder IT Patient, see you .+ at .+ \(.+\)$/)
+      expect(message).not.toMatch(/[{}]/)
+    })
+  })
+})
+
+// Batch B1 (3-1, 3-5), against the real window query and the real sends table. The walk database's
+// 24-hour stage sat on the confirmation-link text ("… with {doctor}. Confirm or cancel: {url}") and
+// texted the braces to real phones; a child has no phone of their own, so the guardian never got one.
+describe.skipIf(noDb)('processAppointmentTypeReminders — held texts and guardians [B1]', () => {
+  afterEach(() => vi.clearAllMocks())
+
+  it('a stage on the confirmation-link text sends nothing and records no send; once its text is fixed the next tick sends', async () => {
+    await withRollback(async (tx) => {
+      await tx.update(appointmentTypeReminders).set({ isActive: false })
+      const patientId = await makePatientWithPhone(tx)
+      const doctorId = await makeDoctor(tx)
+      const [template] = await tx
+        .insert(reminderTemplates)
+        .values({
+          name: `IT held template ${randomUUID().slice(0, 8)}`,
+          messageTemplate: SMS_TEMPLATE_REGISTRY['appointment:confirm_link'].defaultText,
+        })
+        .returning()
+      await tx.insert(appointmentTypeReminders).values({
+        appointmentTypeId: null,
+        triggerType: 'before_appointment',
+        offsetHours: 24,
+        templateId: template.id,
+        isActive: true,
+      })
+      const appointmentId = await makeUpcomingAppointment(tx, patientId, doctorId, 24)
+      const now = new Date()
+
+      await processAppointmentTypeReminders(tx, now)
+
+      expect(mockSendSMS).not.toHaveBeenCalled()
+      const held = await tx
+        .select()
+        .from(appointmentTypeReminderSends)
+        .where(eq(appointmentTypeReminderSends.appointmentId, appointmentId))
+      expect(held).toHaveLength(0)
+
+      // The admin fixes the template; the stage was never marked as done, so it sends now.
+      await tx
+        .update(reminderTemplates)
+        .set({ messageTemplate: 'Hi {patientName}, see you {date} at {time}' })
+        .where(eq(reminderTemplates.id, template.id))
+      await processAppointmentTypeReminders(tx, now)
+
+      expect(mockSendSMS).toHaveBeenCalledTimes(1)
+      const [recipients] = mockSendSMS.mock.calls[0]
+      const message = recipients.find((r) => r.patientId === patientId)?.message ?? ''
+      expect(message).toMatch(/^Hi Reminder IT Patient, see you .+ at .+$/)
+      expect(message).not.toMatch(/[{}]/)
+      const sent = await tx
+        .select()
+        .from(appointmentTypeReminderSends)
+        .where(eq(appointmentTypeReminderSends.appointmentId, appointmentId))
+      expect(sent).toHaveLength(1)
+    })
+  })
+
+  it("texts a child at the guardian's number — the child has none of their own", async () => {
+    await withRollback(async (tx) => {
+      await tx.update(appointmentTypeReminders).set({ isActive: false })
+      const patientId = await makePatient(tx, 'Guardian IT Child')
+      await tx
+        .update(patients)
+        .set({ isChild: true, phone: null, guardianPhone: '+233241234570' })
+        .where(eq(patients.id, patientId))
+      const doctorId = await makeDoctor(tx)
+      const { policyId } = await makeReminderPolicy(tx, 24)
+      const appointmentId = await makeUpcomingAppointment(tx, patientId, doctorId, 24)
+
+      await processAppointmentTypeReminders(tx, new Date())
+
+      expect(mockSendSMS).toHaveBeenCalledTimes(1)
+      const [recipients] = mockSendSMS.mock.calls[0]
+      expect(recipients.find((r) => r.patientId === patientId)?.phone).toBe('+233241234570')
+      const sends = await tx
+        .select()
+        .from(appointmentTypeReminderSends)
+        .where(eq(appointmentTypeReminderSends.appointmentId, appointmentId))
+      expect(sends.map((r) => r.policyId)).toEqual([policyId])
     })
   })
 })

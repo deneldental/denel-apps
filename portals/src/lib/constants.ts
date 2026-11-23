@@ -33,13 +33,3 @@ export const CACHE_TTL = {
   LONG: 3600, // 1 hour
   DAY: 86400, // 24 hours
 } as const
-
-// SMS Templates (defaults)
-export const DEFAULT_SMS_TEMPLATES = {
-  appointment:
-    'Dear {Patientname}, your appointment has been scheduled for {date} at {time}. Please arrive 30 minutes before time',
-  payment:
-    'Dear {Patientname}, thank you for your payment of GHS {amount} for {treatmenttypes}. Thank you!',
-  paymentPlan:
-    'Dear {Patientname}, thank you for your payment of GHS {amount} for {treatmenttypes}. Your current balance is GHS {balance}. Thank you!',
-} as const

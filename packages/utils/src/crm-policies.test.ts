@@ -9,7 +9,7 @@ import {
 
 /**
  * settings-domain-audit S5-B (CRM): `crm:automation_policies` as both the
- * backend (auto-queue, scheduler, reminder stages) and the portal read it.
+ * backend (auto-queue, scheduler) and the portal read it.
  */
 describe('normalizeCrmPolicies', () => {
   it('returns the defaults for nothing / junk', () => {
@@ -19,15 +19,15 @@ describe('normalizeCrmPolicies', () => {
 
   it('keeps valid fields and falls back field by field', () => {
     const p = normalizeCrmPolicies({
-      reminder24h: false,
+      birthdayGreetings: false,
       birthdaySendTime: '25:99',
       recallCheckupMonths: 0,
       recallPerioMonths: 4,
       quietHoursStart: '21:30',
       quietHoursEnd: 'never',
     })
-    expect(p.reminder24h).toBe(false)
-    expect(p.reminder2h).toBe(true)
+    expect(p.birthdayGreetings).toBe(false)
+    expect(p.quietHoursEnabled).toBe(DEFAULT_CRM_POLICIES.quietHoursEnabled)
     expect(p.birthdaySendTime).toBe(DEFAULT_CRM_POLICIES.birthdaySendTime)
     expect(p.recallCheckupMonths).toBe(DEFAULT_CRM_POLICIES.recallCheckupMonths)
     expect(p.recallPerioMonths).toBe(4)
@@ -37,23 +37,44 @@ describe('normalizeCrmPolicies', () => {
 
   it('rewrites legacy {{snake_case}} tags into the engine placeholders', () => {
     const p = normalizeCrmPolicies({
-      reminderTemplate: 'Hi {{patient_name}}, see you {{appointment_time}}',
-      birthdayTemplate: 'Happy birthday {{ first_name }} from {{clinic_name}}',
+      birthdayTemplate: 'Happy birthday {{ first_name }} ({{patient_name}}) from {{clinic_name}}',
     })
-    expect(p.reminderTemplate).toBe('Hi {patientName}, see you {appointmentTime}')
-    expect(p.birthdayTemplate).toBe('Happy birthday {firstName} from {clinicName}')
+    expect(p.birthdayTemplate).toBe('Happy birthday {firstName} ({patientName}) from {clinicName}')
   })
 
   it('uses the default template for a blank one', () => {
-    expect(normalizeCrmPolicies({ reminderTemplate: '   ' }).reminderTemplate).toBe(
-      DEFAULT_CRM_POLICIES.reminderTemplate
+    expect(normalizeCrmPolicies({ birthdayTemplate: '   ' }).birthdayTemplate).toBe(
+      DEFAULT_CRM_POLICIES.birthdayTemplate
     )
+  })
+
+  it('stored reminder fields are ignored', () => {
+    // Appointment reminders are set up in Scheduling → Appointment Reminders only (walk P1-11).
+    // A value saved before that still carries the three fields the CRM used to sync stages from.
+    const stored = {
+      reminder24h: false,
+      reminder2h: true,
+      reminderTemplate: 'Hi {{patient_name}}, see you {{appointment_time}}',
+      birthdayGreetings: false,
+    }
+    const p = normalizeCrmPolicies(stored)
+    expect(p).toEqual({ ...DEFAULT_CRM_POLICIES, birthdayGreetings: false })
+    for (const field of ['reminder24h', 'reminder2h', 'reminderTemplate']) {
+      expect(p, field).not.toHaveProperty(field)
+      expect(DEFAULT_CRM_POLICIES, field).not.toHaveProperty(field)
+    }
   })
 })
 
 describe('normalizeSmsTags', () => {
   it('leaves engine placeholders and unknown tags alone', () => {
     expect(normalizeSmsTags('{firstName} {{doctor_name}}')).toBe('{firstName} {doctor_name}')
+  })
+
+  it('rewrites the appointment tags too', () => {
+    expect(normalizeSmsTags('{{appointment_date}} at {{appointment_time}}')).toBe(
+      '{appointmentDate} at {appointmentTime}'
+    )
   })
 })
 

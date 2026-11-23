@@ -14,6 +14,7 @@
 
 import type { MiddlewareHandler } from 'hono'
 import { getAuth } from '../../auth'
+import { isAccountDisabled } from '../../lib/account-sessions'
 import { logger } from '../../lib/logger'
 import { getSessionStaff } from '../../lib/staff-session'
 import type { HonoEnv } from '../../lib/types'
@@ -24,6 +25,9 @@ interface SessionUserWithRole {
   name: string
   roleId?: string | null
   role?: string | null
+  // Added to `user` by the admin() plugin and returned on the session.
+  banned?: boolean | null
+  banExpires?: Date | string | null
 }
 
 declare module 'hono' {
@@ -64,6 +68,20 @@ export function verifySession(): MiddlewareHandler<HonoEnv> {
     }
 
     if (!sessionUser) {
+      return c.json({ error: 'Not authenticated' }, 401)
+    }
+
+    // Better Auth enforces a ban when a session is CREATED, not when one is read, so a session that
+    // outlived a suspension (a sign-in that read `banned = false` just before it committed) would
+    // keep working on every route behind this guard. `getCurrentUser` has refused a disabled account
+    // on every read since the 4.8 round; this is the same rule, `isAccountDisabled`, in the other
+    // front door, answered like no session at all (audit sec-4).
+    if (
+      isAccountDisabled({
+        banned: sessionUser.banned,
+        banExpires: sessionUser.banExpires ? new Date(sessionUser.banExpires) : null,
+      })
+    ) {
       return c.json({ error: 'Not authenticated' }, 401)
     }
 

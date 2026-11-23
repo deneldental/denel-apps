@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { postRefund, type RefundInput } from '@/lib/actions/credit-notes'
-import { getPatientCredit } from '@/lib/actions/payments-v2'
+import { getPatientCredit, type PatientCredit } from '@/lib/actions/payments-v2'
 import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
@@ -24,7 +24,7 @@ import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { surfaceApiError } from '@/shared/lib/api-error'
 import { localDateISO } from '@/shared/lib/dates'
-import { formatCurrency } from '@/shared/utils/currency'
+import { formatCurrency, inputToCents } from '@/shared/utils/currency'
 
 type Props = {
   open: boolean
@@ -40,6 +40,10 @@ type Props = {
 // to the default cash channel for any slug it doesn't recognise — so submitting
 // a lookup `name` verbatim is safe. `method` state is widened to `string` and
 // re-narrowed to `RefundInput['method']` only at the `postRefund` call boundary.
+//
+// A refund is money going OUT of the clinic, so the picker leaves out the two methods that move
+// none: Wallet credit is what is being refunded (the backend refuses it too), and Insurance would
+// credit an insurer's receivable.
 
 export function RefundDialog({ open, onOpenChange, patientId, patientName, onPosted }: Props) {
   const queryClient = useQueryClient()
@@ -52,19 +56,31 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
 
   const isDirty = amount !== '' || externalRef !== '' || notes !== ''
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })
 
-  // Shared with invoice-composer.tsx's identical getPatientCredit() read —
-  // both surface the same deposit balance for the same patient.
-  const creditQuery = useApiQuery<{ depositBalance: number }>(
+  // Shared with invoice-composer.tsx's identical getPatientCredit() read — the same answer for the same
+  // patient, in pesewas: `depositBalance` is the whole wallet (the ledger's Wallet card shows it too, and
+  // the composer's Apply credit spends it). A refund may pay out only `refundableBalance`: the wallet less
+  // credit an insurance claim put there before the insurer paid (`heldBack`, P2-81a). A server that does
+  // not send the new figures yet is read as before, with the wallet as the cap.
+  const creditQuery = useApiQuery<PatientCredit>(
     queryKeys.patients.credit(patientId),
     () => getPatientCredit(patientId),
     { enabled: open }
   )
-  const credit = Number(creditQuery.data?.depositBalance ?? 0)
+  const credit = Number(
+    creditQuery.data?.refundableBalance ?? creditQuery.data?.depositBalance ?? 0
+  )
+  const heldBack = Number(creditQuery.data?.heldBack ?? 0)
   const loading = creditQuery.isLoading
+  // A read that failed is "unread", never a wallet of 0: the dialog would tell the receptionist the
+  // patient has nothing to refund. A copy read before a later failed read is not trusted either. A
+  // read that has not failed but has no figure and is not loading is unread too: offline, TanStack
+  // pauses the read (no error, not "loading"), and the dialog would otherwise draw the empty figure.
+  const creditUnread = creditQuery.isError || (creditQuery.data === undefined && !loading)
 
   // Re-fetch the patient's available credit from the backend (source of
   // truth). Used again after a failed submit so the `overCap` guard never
@@ -82,10 +98,15 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
     setPaymentDate(localDateISO())
   }, [open])
 
-  const amountNum = Number(amount) || 0
-  const overCap = Math.round(amountNum * 100) > Math.round(credit * 100)
-  const negative = amountNum <= 0
-  const badPrecision = amount !== '' && !/^\d+(\.\d{1,2})?$/.test(amount.trim())
+  // The box takes cedis ("40.50"); the credit and the refund API speak pesewas. The typed text is
+  // converted once, here (it used to be compared with the credit, and sent, as if it were pesewas:
+  // GH₵40.00 would have refunded GH₵0.40, and GH₵40.50 would have been refused).
+  const amountCents = inputToCents(amount)
+  const overCap = !creditUnread && amountCents > credit
+  const negative = amountCents <= 0
+  // Whole cedis, or up to two decimals, with or without the leading digit (a number box hands over
+  // ".5" for half a cedi). Three decimals, an exponent and the like are refused.
+  const badPrecision = amount !== '' && !/^(\d+(\.\d{1,2})?|\.\d{1,2})$/.test(amount.trim())
 
   function onSubmit() {
     if (negative) return toast.error('Amount must be positive')
@@ -95,7 +116,7 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
     void submit(async () => {
       const res = await postRefund({
         patientId,
-        amount: amountNum,
+        amount: amountCents,
         method: method as RefundInput['method'],
         paymentDate,
         externalReference: externalRef.trim() || null,
@@ -125,17 +146,41 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
           <DialogHeader>
             <DialogTitle>Refund patient {patientName ? `— ${patientName}` : ''}</DialogTitle>
             <DialogDescription>
-              Refunds draw down from the patient's unallocated credit (2200 Patient Deposits). Issue
-              a credit note first if the credit you want to refund is still tied up in a paid
-              invoice.
+              Refunds are paid out of the patient's wallet credit, and the figure below is what can
+              be refunded now. Issue a credit note first if the credit you want to refund is still
+              tied up in a paid invoice.
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-3">
             <div className="flex items-center justify-between border rounded p-2 bg-muted/30">
               <span className="text-sm">Available patient credit</span>
-              <span className="font-mono">{loading ? '…' : formatCurrency(credit)}</span>
+              {creditUnread ? (
+                <span className="flex items-center gap-2">
+                  <span role="alert" className="text-sm text-destructive-text">
+                    Could not be read
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={creditQuery.isFetching}
+                    onClick={() => void loadCredit()}
+                  >
+                    Try again
+                  </Button>
+                </span>
+              ) : (
+                <span className="font-mono">{loading ? '…' : formatCurrency(credit)}</span>
+              )}
             </div>
+            {heldBack > 0 && !loading && !creditUnread && (
+              <p className="text-xs text-muted-foreground">
+                {formatCurrency(heldBack)} of this patient's credit is held back: an insurance claim
+                the insurer has not paid yet. It can be refunded once the insurer's payment is
+                recorded.
+              </p>
+            )}
 
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -147,7 +192,7 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
                   min="0.01"
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
-                  disabled={loading || credit <= 0}
+                  disabled={loading || creditUnread || credit <= 0}
                 />
               </div>
               <div>
@@ -157,6 +202,7 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
                   value={method}
                   onValueChange={setMethod}
                   disabled={loading}
+                  purpose="cash_methods"
                   placeholder="Select method"
                 />
               </div>
@@ -201,9 +247,9 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
             {badPrecision && (
               <p className="text-sm text-destructive">Amount must have at most 2 decimal places</p>
             )}
-            {credit <= 0 && !loading && (
+            {credit <= 0 && !loading && !creditUnread && (
               <p className="text-sm text-muted-foreground">
-                This patient has no unallocated credit available to refund.
+                This patient has no wallet credit available to refund.
               </p>
             )}
           </div>
@@ -219,7 +265,13 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
             <Button
               onClick={onSubmit}
               disabled={
-                loading || isSubmitting || negative || overCap || badPrecision || credit <= 0
+                loading ||
+                creditUnread ||
+                isSubmitting ||
+                negative ||
+                overCap ||
+                badPrecision ||
+                credit <= 0
               }
             >
               {isSubmitting ? 'Refunding…' : 'Post refund'}

@@ -85,6 +85,51 @@ describe('Ortho consent list', () => {
   })
 })
 
+/**
+ * Task 8.16 (P2-39, owner answer 8): the old Framada orthodontic form leaves the app, and so does the
+ * button that handed it out. The Denel form is built later from the wording the owner supplies; until
+ * then the page says the clinic's form is not set up, and still lists the patients and takes each one's
+ * signed form.
+ */
+describe('Ortho consent page without the old form', () => {
+  const NOT_SET_UP =
+    "The clinic's consent form is not set up yet. Upload each patient's signed form below."
+
+  function openPage() {
+    return renderWithRouter(<OrthoConsentContent consentForms={[row]} onReload={() => {}} />, {
+      initialRoute: '/consents/ortho',
+    })
+  }
+
+  it('the page offers no template download', () => {
+    openPage()
+
+    expect(screen.queryByRole('button', { name: /template|download/i })).toBeNull()
+    expect(screen.queryByRole('link', { name: /template|download/i })).toBeNull()
+    // Not a word of it on the page, and nothing that fetches a file.
+    expect(document.body.textContent ?? '').not.toMatch(/template/i)
+    expect(document.querySelector('a[download], a[href$=".pdf"]')).toBeNull()
+  })
+
+  it('says the form is not set up', () => {
+    openPage()
+
+    expect(screen.getByText(NOT_SET_UP)).toBeInTheDocument()
+    // One line, muted, under the heading: it is not an error.
+    expect(screen.getByText(NOT_SET_UP).tagName).toBe('P')
+    expect(screen.getByText(NOT_SET_UP)).toHaveClass('text-muted-foreground')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('still lists the patients, so the signed form can be uploaded for each', () => {
+    openPage()
+
+    expect(screen.getByRole('heading', { name: 'Ortho Consent Forms' })).toBeInTheDocument()
+    expect(screen.getByText('Ama Mensah')).toBeInTheDocument()
+    expect(screen.getByPlaceholderText('Search patients...')).toBeInTheDocument()
+  })
+})
+
 describe('Ortho consent detail page', () => {
   it('returns to the canonical list when the record is not found', async () => {
     vi.mocked(getOrthoConsentForms).mockResolvedValue({ success: true, data: [] } as never)

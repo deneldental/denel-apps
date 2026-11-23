@@ -1,3 +1,4 @@
+import { checkPasswordPolicy, PASSWORD_RULE_HINT } from '@denel/utils'
 import { ArrowLeft, CheckCircle, Loader2, Lock } from 'lucide-react'
 import { Suspense, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -81,18 +82,25 @@ function ResetPasswordContent() {
       setError('Invalid or expired reset link. Please request a new one.')
       return
     }
-    if (!newPassword || newPassword.length < 8) {
-      setError('Password must be at least 8 characters.')
+    if (newPassword !== confirmPassword) {
+      setError('The two new passwords do not match.')
       return
     }
-    if (newPassword !== confirmPassword) {
-      setError('Passwords do not match.')
+    // The one password rule (P1-16); Better Auth applies the same rule and says why it refuses.
+    const policy = checkPasswordPolicy(newPassword)
+    if (!policy.ok) {
+      setError(policy.error ?? 'Choose a different password.')
       return
     }
     setIsLoading(true)
     setError(null)
     try {
-      await authClient.resetPassword({ newPassword, token })
+      // Better Auth's client answers a refusal instead of throwing: only no error is a success.
+      const { error: refused } = await authClient.resetPassword({ newPassword, token })
+      if (refused) {
+        setError(refused.message || 'Invalid or expired link. Please request a new reset link.')
+        return
+      }
       setSuccess(true)
     } catch (err: any) {
       console.error('Reset password error:', err)
@@ -118,14 +126,17 @@ function ResetPasswordContent() {
                 <PasswordInput
                   id="newPassword"
                   name="newPassword"
-                  placeholder="At least 8 characters"
+                  autoComplete="new-password"
+                  aria-describedby="newPassword-rule"
                   className="pl-10"
                   required
-                  minLength={8}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                 />
               </div>
+              <p id="newPassword-rule" className="text-xs text-muted-foreground">
+                {PASSWORD_RULE_HINT}
+              </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="confirmPassword">Confirm password</Label>
@@ -134,16 +145,20 @@ function ResetPasswordContent() {
                 <PasswordInput
                   id="confirmPassword"
                   name="confirmPassword"
+                  autoComplete="new-password"
                   placeholder="Confirm your password"
                   className="pl-10"
                   required
-                  minLength={8}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                 />
               </div>
             </div>
-            {error && <div className="text-sm text-red-500 text-center">{error}</div>}
+            {error && (
+              <div role="alert" className="text-sm text-red-500 text-center">
+                {error}
+              </div>
+            )}
           </CardContent>
           <CardFooter className="flex flex-col space-y-2">
             <Button className="w-full" disabled={isLoading}>

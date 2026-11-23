@@ -11,9 +11,9 @@ not from older docs. No values are recorded here.
 | Place | Holds |
 |---|---|
 | **Doppler** (project `denel`; configs `dev`, `stg`, `prd`) | Environment variables for the backend and for every frontend build. CI builds run under `doppler run`; Render syncs `stg` natively |
-| **VPS `/opt/framada/.env`** | Production backend env. Every production deploy **merges Doppler `prd` into it**: keys Doppler defines win, keys only on the VPS are kept. The deploy aborts, leaving the running container untouched, if `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `ALLOWED_ORIGINS` or `PRIVATE_FILE_REF_SECRET` is empty after the merge |
+| **VPS `/opt/framada/.env`** | Production backend env. Every production deploy **merges Doppler `prd` into it**: keys Doppler defines win, keys only on the VPS are kept. The deploy aborts, leaving the running container untouched, if `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `ALLOWED_ORIGINS`, `PRIVATE_FILE_REF_SECRET`, `PORTAL_URL` or `PATIENT_PORTAL_URL` is empty after the merge (the backend itself also refuses to start in staging or production without the last two, or with either pointing at localhost) |
 | **Portal → Settings → Integrations** | Stored in the database, encrypted with a key derived from `BETTER_AUTH_SECRET`: Hubtel, R2, DO Spaces, Cloudinary, Google, Upstash, cron engine, backup, storage routing, branding, website booking keys. Where a service can also be set in env (Hubtel, Google), the Integrations screen wins |
-| **HR app → Attendance Device** | Anviz (the portal's Anviz tile redirects here) |
+| **HR app → Attendance Device** | Anviz (the portal's `/integrations/anviz` address redirects here; its tile is hidden from the Integrations page for now) |
 | **GitHub → repository secrets** | Platform tokens for the workflows |
 
 ## 1. Third-party services
@@ -34,7 +34,8 @@ not from older docs. No values are recorded here.
 | Metricool | Website analytics | Tracking hash | Website `NEXT_PUBLIC_METRICOOL_HASH` | Optional (website only) |
 
 There is no payment gateway: payments are recorded, not processed. The Paystack
-and WhatsApp tiles in Integrations are placeholders.
+and WhatsApp tiles in the Integrations code are placeholders, and the page no
+longer shows them.
 
 **Hubtel notes (fixed 2026-09-25).**
 
@@ -42,9 +43,11 @@ and WhatsApp tiles in Integrations are placeholders.
   Integrations first, Doppler as the fallback (`getHubtelCredentials` in
   `lib/sms.ts`).
 - A message goes out under the Sender ID set in Integrations → Hubtel unless a
-  sender is chosen explicitly. CRM → Messaging's Bulk SMS form pre-fills its
-  sender from Integrations → Branding, so keep the Branding SMS sender and the
-  Hubtel Sender ID the same approved value.
+  sender is chosen explicitly. That page is the only place the sender name is
+  set: Clinic Info has no box for it any more (a value saved there earlier
+  stays only as the last fallback, if Hubtel's is empty), and CRM → Messaging's
+  Bulk SMS form leaves its "From" box blank, which means "use the clinic's
+  sender name". Hubtel's page refuses a Sender ID longer than 11 characters.
 - **Test** (Integrations → Hubtel) sends one real SMS to a number you enter,
   using one credit — Hubtel offers no free credential check.
 - Hubtel publishes no balance API, so CRM → Comms Health → SMS Status points to
@@ -69,6 +72,11 @@ and WhatsApp tiles in Integrations are placeholders.
   recorded because the link is live), but no screen calls it: staff reset
   passwords with an SMS code.
 - The aging digest only runs once the cron engine is on.
+- E-mail is set on the server (`RESEND_API_KEY`), not on a page. The
+  Integrations page's Resend tile asks the server whether it holds that key
+  (`GET /api/integrations/resend`; the key itself is never sent to the browser)
+  and says "Connected", "Not set up" or "Couldn't check". "Connected" proves the
+  key is there, not that a mail reaches an inbox.
 
 ## 2. Hosting and pipeline accounts
 
@@ -91,11 +99,11 @@ to reach it). `GITHUB_TOKEN` is automatic.
 |---|---|---|---|
 | `BETTER_AUTH_SECRET` | `openssl rand -base64 48` (at least 32 characters) | Doppler, a different one per environment | **Never change it once set.** It signs sessions and is the key for every credential stored in Integrations: changing it signs everyone out and makes those credentials unreadable until re-entered |
 | `PRIVATE_FILE_REF_SECRET` | `openssl rand -base64 48` (at least 32 characters) | Doppler `dev` now; `stg` and `prd` before their next deploy | **Never change it once set, and keep it identical wherever the database is restored.** It signs the tag on every stored private-file reference (`private-file-storage-design.md` §4.2); only tagged references are ever turned into download links. Changing it makes every stored private file unviewable. Staging (Render) and production **refuse to start** without it, and the production deploy checks it before replacing the container; locally, private uploads fail, saves that carry a file answer "Private files are not set up on this server yet", and private files show as unavailable until it is set. If it ever changes, stored files stop showing **and** any record holding one can no longer be saved |
-| `SEED_ADMIN_PASSWORD`, `SEED_ADMIN_EMAIL`, `SEED_ADMIN_NAME` | A strong password; your real admin email | Doppler `stg` and `prd` | The deploy fails without the password: `seed-admin` exits, and it **resets the admin password to this value on every deploy**. Defaults: `admin@deneldental.com`, `Admin` |
+| `SEED_ADMIN_PASSWORD`, `SEED_ADMIN_EMAIL`, `SEED_ADMIN_NAME` | A strong password; your real admin email | Doppler `stg` and `prd` | The deploy fails without the password: `seed-admin` exits, and it **resets the admin password to this value on every deploy**, so this account is the recovery login: a password changed in My profile does not last, and My profile says so (the running backend reads `SEED_ADMIN_EMAIL` too, only to tell that account's owner; use a separate administrator account for daily work). Defaults: `admin@deneldental.com`, `Admin` |
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | `npx web-push generate-vapid-keys`; subject a `mailto:` contact (defaults to `mailto:info@deneldental.com`) | Doppler **backend only** — no build-time key needed | Push notifications. Without the keys the backend silently skips push (and `GET /api/push/vapid-public-key` returns 409). **Both** the Team and patient PWAs fetch the public key from that endpoint at runtime (2026-09-27 — Team no longer bakes it in; `VITE_VAPID_PUBLIC_KEY` removed from both), so a key rotation needs only a backend restart, no rebuild |
 | Production Postgres password | Chosen when creating the database on the VPS | VPS `.env` `DATABASE_URL`; GitHub `DATABASE_URL`; Integrations → Backup | — |
 | Anviz webhook password | Random string | HR app → Attendance Device, and the Anviz webhook | Only with Anviz |
-| Cron engine internal secret | Generated on first save if left blank | Integrations → Cron engine | Guards manual job triggers |
+| Cron engine internal secret | Generated on first save if left blank | Stored with the cron settings (the Cron engine page no longer shows it) | Guards the internal job address (`/api/internal/cron/…`) for a caller that carries no QStash signature (a script, a hand-made request). The page's Run button does not use it: it runs the job with your sign-in |
 | Website booking key | Issued in Integrations → Website bookings | Website `WEBSITE_API_KEY` | Website only |
 
 ## 4. Settings that must be set (not secret)
@@ -118,7 +126,11 @@ to reach it). `GITHUB_TOKEN` is automatic.
   exist only in the portal, or `http://localhost:5173`).
   `NODE_ENV=production` is baked into the Docker image; `render.yaml` also sets
   `APP_ENV=staging`. Optional: `CLINIC_NAME` (default "Denel Dental Clinic"),
-  `CLINIC_PHONE`, `CLINIC_ADDRESS`, `PDF_TEMPLATE_BASE_URL`, SMS text overrides
+  `CLINIC_PHONE`, `CLINIC_ADDRESS`, `PDF_TEMPLATE_BASE_URL` (an address that serves
+  `cover.pdf`, `2.pdf`, `3.pdf` and `4.pdf`; only where it is set is a scanned
+  ortho-consent form stored wrapped between them. Unset, the default since Task 8.16
+  because nothing in the repo ships such pages any more, the validated two-page scan
+  is stored as it is), SMS text overrides
   (`APPOINTMENT_SMS`, `PAYMENT_SMS`, `PAYMENT_PLAN_SMS`, `WELCOME_SMS`).
 - **Frontend builds:** `VITE_API_URL`, `VITE_BETTER_AUTH_URL`, `VITE_APP_ENV`,
   each app's own URL (`PORTAL_VITE_APP_URL`, `HR_VITE_APP_URL`,
@@ -127,6 +139,19 @@ to reach it). `GITHUB_TOKEN` is automatic.
   `VITE_CLINIC_BANK_DETAILS` / `VITE_CLINIC_MOMO_DETAILS` (payment instructions
   shown in Team and patient).
 - **Website:** `BACKEND_URL`, `WEBSITE_API_KEY`.
+- **Local development only (Doppler `dev`; never in `stg` or `prd`, where both are
+  ignored):** `SMS_REDIRECT_PHONE` (optional — your own number: every text goes there,
+  prefixed `[Dev redirect from …]`) and `SMS_DEV_SEND_TO_REAL_RECIPIENTS` (optional,
+  added 2026-10-27 — exactly `true`, any case, sends every text to its **real**
+  recipient as production does, overriding `SMS_REDIRECT_PHONE`; any other value
+  leaves the redirect in force). Turned on for the production-readiness walkthrough
+  (`production-walkthrough-design.md` §8), where every number typed in belongs to
+  someone who agreed to receive messages. The backend test suite forces it off and
+  blanks `SMS_REDIRECT_PHONE` (`backend/vitest.config.ts`), whatever Doppler holds, so a
+  test can only simulate a text. While it is on, the portal's Data Inject "populate"
+  (`/api/seed/populate`) and `scripts/smoke-test-sms.ts` (without `--dry`) refuse to run,
+  because both use `0553424972` (below); `devTextsRealRecipients()` in `lib/sms.ts` is
+  the one place the rule lives.
 - **In the portal, after the first sign-in:**
   - Integrations → **Cron engine: turn on the built-in engine.** Until it is
     saved, no background job runs — appointment reminders, no-show marking,
@@ -141,8 +166,8 @@ to reach it). `GITHUB_TOKEN` is automatic.
     Integrations → Cron engine → `backup-daily` → Run. Needs `pg_dump` 17 on the server:
     the production image installs it; locally it must be on the backend's PATH (a
     `gzip` program is not needed).
-  - Integrations → **Branding:** clinic name, SMS sender, email From name and
-    address.
+  - Integrations → **Branding:** clinic name, email From name and address (the
+    SMS sender is set on the Hubtel page).
 
 ## Notes
 
@@ -151,11 +176,15 @@ to reach it). `GITHUB_TOKEN` is automatic.
   to the real numbers in the staging database; without them they are simulated
   and logged.
 - **Local development** needs Doppler `dev` with the database, auth secret and
-  URLs. It never texts a real recipient: with `SMS_REDIRECT_PHONE` (your own
-  number) set in Doppler `dev`, every SMS goes there, prefixed
-  `[Dev redirect from …]`; unset — or with no Hubtel keys — nothing is sent and
-  the messages are printed in the backend console and logged as simulated.
-  `SMS_STUB_FILE` captures messages to a file instead.
+  URLs. By default it never texts a real recipient: with `SMS_REDIRECT_PHONE`
+  (your own number) set in Doppler `dev`, every SMS goes there, prefixed
+  `[Dev redirect from …]`; unset, nothing is sent and the messages are printed
+  in the backend console and logged as simulated. With
+  `SMS_DEV_SEND_TO_REAL_RECIPIENTS=true` it texts the **real** recipient instead,
+  as production does (§4) — then every number in the local database must belong
+  to someone who agreed, and the seed and smoke-test scripts below must not be
+  run. With no Hubtel keys nothing is sent in any mode. `SMS_STUB_FILE` captures
+  messages to a file instead.
 - **Before staging or production:** seed and smoke-test code still uses
   `0553424972` (not ours) as its test phone — `POST /api/seed/populate`
   (`src/routes/seed.ts`, admin-only), `scripts/seed-staging.ts`,

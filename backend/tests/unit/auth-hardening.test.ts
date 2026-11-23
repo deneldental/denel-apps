@@ -15,6 +15,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { authBeforeHook } from '../../src/auth'
 import { isAccountDisabled } from '../../src/lib/account-sessions'
 import { redactSecrets } from '../../src/lib/audit'
 import { readAuthIdentifier } from '../../src/lib/auth-identifier'
@@ -66,6 +67,233 @@ describe('L9 — one password policy at every entry point', () => {
 
   it('requires a password at all', () => {
     expect(checkPasswordPolicy('').ok).toBe(false)
+  })
+})
+
+describe('P1-16 — Better Auth sets passwords under the same rule', () => {
+  // Better Auth checked only the length on the endpoints where it writes a password itself (and
+  // nothing on its admin create-user), so the e-mailed reset, the change page and its own admin
+  // endpoints took a password every route of ours would refuse. Its `before` hook (auth.ts) now
+  // runs the rule first on all four.
+  //
+  // The hook is called with what Better Auth hands it: `path` is the endpoint's own path and
+  // `body` the parsed request body.
+  const runHook = (path: string, body: Record<string, unknown>) =>
+    authBeforeHook({ path, body } as never).then(
+      () => null,
+      (err: { name?: string; statusCode?: number; message?: string }) => err
+    )
+  const STRONG = 'Correct-Horse-Battery-93'
+
+  it("Better Auth's three password endpoints refuse a weak password", async () => {
+    for (const path of ['/change-password', '/reset-password', '/admin/set-user-password']) {
+      for (const weak of ['too-short-1', 'Denel-Dental-Clinic', '12345678901234']) {
+        const refusal = await runHook(path, {
+          newPassword: weak,
+          currentPassword: 'What-They-Had-Before-9',
+          token: 'reset-token',
+          userId: 'user-1',
+        })
+        expect(refusal?.name, `${path} ${weak}`).toBe('APIError')
+        expect(refusal?.statusCode, `${path} ${weak}`).toBe(400)
+        // The same sentence every route and screen gives.
+        expect(refusal?.message, `${path} ${weak}`).toBe(checkPasswordPolicy(weak).error)
+      }
+      // A password that meets the rule is left to Better Auth.
+      expect(
+        await runHook(path, { newPassword: STRONG, currentPassword: 'What-They-Had-Before-9' }),
+        path
+      ).toBeNull()
+    }
+  })
+
+  it("Better Auth's admin create-user refuses a weak password too, and one that holds the new address", async () => {
+    // The fourth endpoint that writes a password itself: the admin plugin's create-user, which
+    // takes it as `password` beside the new account's `email`, and checked nothing at all.
+    const make = (password: unknown) =>
+      runHook('/admin/create-user', {
+        email: 'kwame.asante@clinic.test',
+        name: 'Kwame Asante',
+        role: 'user',
+        password,
+      })
+    for (const weak of ['too-short-1', 'Denel-Dental-Clinic', '12345678901234']) {
+      const refusal = await make(weak)
+      expect(refusal?.statusCode, weak).toBe(400)
+      expect(refusal?.message, weak).toBe(checkPasswordPolicy(weak).error)
+    }
+    const holdsAddress = 'kwame.asante-blue-river'
+    const refusal = await make(holdsAddress)
+    expect(refusal?.statusCode).toBe(400)
+    expect(refusal?.message).toBe(
+      checkPasswordPolicy(holdsAddress, 'kwame.asante@clinic.test').error
+    )
+
+    expect(await make(STRONG)).toBeNull()
+    // No password at all, or an empty one, makes no credential: nothing is being set.
+    expect(await make(undefined)).toBeNull()
+    expect(await make('')).toBeNull()
+  })
+
+  it('still refuses the same password again on a change', async () => {
+    const refusal = await runHook('/change-password', {
+      currentPassword: STRONG,
+      newPassword: STRONG,
+    })
+    expect(refusal?.statusCode).toBe(400)
+    expect(refusal?.message).toMatch(/different/i)
+  })
+
+  it('never judges a password on the way in: a sign-in is not a password being set', async () => {
+    // An existing password from before the rule (the seeded administrator's, say) still signs in.
+    for (const path of ['/sign-in/email', '/sign-out', '/request-password-reset']) {
+      expect(
+        await runHook(path, { email: 'someone@clinic.test', password: 'password123' }),
+        path
+      ).toBeNull()
+    }
+  })
+
+  describe("…and against the account's e-mail address, as the screens are", () => {
+    // Better Auth hands the hook its own context: the session it has read so far and the
+    // adapter it reads accounts with. Both are faked here; nothing reaches a database.
+    const AMA = { id: 'user-ama', name: 'Ama Owusu', email: 'ama.owusu@clinic.test' }
+    const HOLDS_ADDRESS = 'ama.owusu-blue-river'
+    const sessionOf = (user: Record<string, unknown>) => ({ user, session: { id: 'session-1' } })
+
+    /** The adapter's two reads; `failing` makes both throw, as an unreachable database would. */
+    function accounts({ failing = false } = {}) {
+      return {
+        findUserById: vi.fn(async (id: string) => {
+          if (failing) throw new Error('database unavailable')
+          return id === AMA.id ? AMA : null
+        }),
+        findVerificationValue: vi.fn(async (identifier: string) => {
+          if (failing) throw new Error('database unavailable')
+          return identifier === 'reset-password:tok-1'
+            ? { value: AMA.id, expiresAt: new Date(Date.now() + 60_000) }
+            : null
+        }),
+        deleteVerificationByIdentifier: vi.fn(async () => {}),
+      }
+    }
+
+    const runIn = (
+      path: string,
+      body: Record<string, unknown>,
+      context: Record<string, unknown>,
+      query?: Record<string, unknown>
+    ) =>
+      authBeforeHook({ path, body, query, context } as never).then(
+        () => null,
+        (err: { name?: string; statusCode?: number; message?: string }) => err
+      )
+
+    /** Each endpoint, with a context in which the account is known. */
+    const known = () => [
+      {
+        path: '/change-password',
+        body: { currentPassword: 'What-They-Had-Before-9' },
+        context: { session: sessionOf(AMA), internalAdapter: accounts() },
+      },
+      {
+        path: '/admin/set-user-password',
+        body: { userId: AMA.id },
+        context: {
+          session: sessionOf({ id: 'user-boss', email: 'boss@clinic.test', role: 'admin' }),
+          internalAdapter: accounts(),
+        },
+      },
+      {
+        path: '/reset-password',
+        body: { token: 'tok-1' },
+        context: { session: null, internalAdapter: accounts() },
+      },
+    ]
+
+    it("Better Auth's three endpoints refuse a password that holds the account's e-mail address", async () => {
+      for (const { path, body, context } of known()) {
+        const refusal = await runIn(path, { ...body, newPassword: HOLDS_ADDRESS }, context)
+        expect(refusal?.statusCode, path).toBe(400)
+        expect(refusal?.message, path).toBe(checkPasswordPolicy(HOLDS_ADDRESS, AMA.email).error)
+      }
+      // The e-mailed link may carry its token in the query instead of the body.
+      const refusal = await runIn(
+        '/reset-password',
+        { newPassword: HOLDS_ADDRESS },
+        { session: null, internalAdapter: accounts() },
+        { token: 'tok-1' }
+      )
+      expect(refusal?.message).toBe(checkPasswordPolicy(HOLDS_ADDRESS, AMA.email).error)
+    })
+
+    it('still lets a password that meets the rule through', async () => {
+      for (const { path, body, context } of known()) {
+        expect(await runIn(path, { ...body, newPassword: STRONG }, context), path).toBeNull()
+      }
+    })
+
+    it('falls back to the plain rule when a lookup fails or finds nothing', async () => {
+      const failing = [
+        {
+          path: '/change-password',
+          context: { session: null, internalAdapter: accounts({ failing: true }) },
+        },
+        {
+          path: '/admin/set-user-password',
+          context: {
+            session: sessionOf({ id: 'user-boss', role: 'admin' }),
+            internalAdapter: accounts({ failing: true }),
+          },
+        },
+        {
+          path: '/reset-password',
+          context: { session: null, internalAdapter: accounts({ failing: true }) },
+        },
+      ]
+      const body = { currentPassword: 'What-They-Had-Before-9', userId: AMA.id, token: 'tok-1' }
+      for (const { path, context } of failing) {
+        // Nothing to compare it with: accepted here, as before the lookup existed…
+        expect(await runIn(path, { ...body, newPassword: HOLDS_ADDRESS }, context), path).toBeNull()
+        // …and the rule itself still holds.
+        const refusal = await runIn(path, { ...body, newPassword: 'too-short-1' }, context)
+        expect(refusal?.message, path).toBe(checkPasswordPolicy('too-short-1').error)
+      }
+      // Found nothing: an unknown user, a token nobody holds.
+      const nobody = { session: null, internalAdapter: accounts() }
+      const admin = { ...nobody, session: sessionOf({ id: 'user-boss', role: 'admin' }) }
+      const holds = { newPassword: HOLDS_ADDRESS }
+      expect(
+        await runIn('/admin/set-user-password', { ...holds, userId: 'user-x' }, admin)
+      ).toBeNull()
+      expect(await runIn('/reset-password', { ...holds, token: 'tok-x' }, nobody)).toBeNull()
+    })
+
+    it("looks at the target's address on the admin set-password only for an administrator", async () => {
+      // Before the plugin's own check, an answer that depended on the target's address would tell
+      // anyone, signed in or not, what it starts with.
+      for (const session of [null, sessionOf({ id: 'user-recep', role: 'user' })]) {
+        const adapter = accounts()
+        const answer = await runIn(
+          '/admin/set-user-password',
+          { userId: AMA.id, newPassword: HOLDS_ADDRESS },
+          { session, internalAdapter: adapter }
+        )
+        expect(answer).toBeNull()
+        expect(adapter.findUserById).not.toHaveBeenCalled()
+      }
+    })
+
+    it('only reads the reset token, never spends it', async () => {
+      const adapter = accounts()
+      await runIn(
+        '/reset-password',
+        { token: 'tok-1', newPassword: STRONG },
+        { session: null, internalAdapter: adapter }
+      )
+      expect(adapter.findVerificationValue).toHaveBeenCalledWith('reset-password:tok-1')
+      expect(adapter.deleteVerificationByIdentifier).not.toHaveBeenCalled()
+    })
   })
 })
 

@@ -1,138 +1,30 @@
 /**
- * settings-domain-audit S5-B (CRM) against a real Postgres:
- *   - `syncCrmReminderStages` keeps two global-default appointment reminder
- *     stages (24 h / 2 h before) in step with the toggles and template,
- *     without touching stages Scheduling manages;
- *   - `runCrmAutoQueue` honours the birthday toggle, template and send time.
+ * settings-domain-audit S5-B (CRM) against a real Postgres: `runCrmAutoQueue`
+ * honours the birthday toggle, template and send time.
+ *
+ * (The two cases of `syncCrmReminderStages` left with it in walk Task 4.4,
+ * P1-11: appointment reminders are set up in Scheduling only.)
  * Everything runs inside withRollback.
  */
 
 import { DEFAULT_CRM_POLICIES } from '@denel/utils'
-import { and, eq, isNull } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
-import type { DB } from '../../src/db'
-import {
-  appointmentTypeReminders,
-  patients,
-  reminderTemplates,
-  scheduledReminders,
-} from '../../src/db/schema'
-import { runCrmAutoQueue } from '../../src/lib/crm-autoqueue'
-import { CRM_REMINDER_TEMPLATE_KEY, syncCrmReminderStages } from '../../src/lib/crm-reminder-stages'
-import { anyUserId, makePatient } from './_fixtures'
+import { patients, scheduledReminders } from '../../src/db/schema'
+import { runCrmAutoQueue, selectCrmAutoQueueCandidates } from '../../src/lib/crm-autoqueue'
+import { makePatient } from './_fixtures'
 import { noDb, withRollback } from './_setup'
 
-async function globalStages(tx: DB) {
-  return tx
-    .select()
-    .from(appointmentTypeReminders)
-    .where(
-      and(
-        isNull(appointmentTypeReminders.appointmentTypeId),
-        eq(appointmentTypeReminders.triggerType, 'before_appointment')
-      )
-    )
-}
-
-async function crmTemplate(tx: DB) {
-  const [row] = await tx
-    .select()
-    .from(reminderTemplates)
-    .where(eq(reminderTemplates.key, CRM_REMINDER_TEMPLATE_KEY))
-    .limit(1)
-  return row
-}
-
 describe.skipIf(noDb)('CRM automation policies (S5-B)', () => {
-  it('creates, keeps, updates and deactivates the two global stages', async () => {
-    await withRollback(async (tx) => {
-      const userId = await anyUserId(tx)
-      const before = (await globalStages(tx)).length
-
-      await syncCrmReminderStages(
-        tx,
-        {
-          ...DEFAULT_CRM_POLICIES,
-          reminder24h: true,
-          reminder2h: true,
-          reminderTemplate: 'v1 {patientName}',
-        },
-        userId
-      )
-      const tpl = await crmTemplate(tx)
-      expect(tpl?.messageTemplate).toBe('v1 {patientName}')
-      let stages = (await globalStages(tx)).filter((s) => s.templateId === tpl?.id)
-      expect(stages.map((s) => s.offsetHours).sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([2, 24])
-      expect(stages.every((s) => s.isActive)).toBe(true)
-
-      // Same policies again → no duplicates, template text updated.
-      await syncCrmReminderStages(
-        tx,
-        { ...DEFAULT_CRM_POLICIES, reminder24h: true, reminder2h: true, reminderTemplate: 'v2' },
-        userId
-      )
-      expect((await globalStages(tx)).length).toBe(before + 2)
-      expect((await crmTemplate(tx))?.messageTemplate).toBe('v2')
-
-      // 2 h off → that stage is deactivated, 24 h stays.
-      await syncCrmReminderStages(
-        tx,
-        { ...DEFAULT_CRM_POLICIES, reminder24h: true, reminder2h: false },
-        userId
-      )
-      stages = (await globalStages(tx)).filter((s) => s.templateId === tpl?.id)
-      expect(stages.find((s) => s.offsetHours === 2)?.isActive).toBe(false)
-      expect(stages.find((s) => s.offsetHours === 24)?.isActive).toBe(true)
-
-      // Back on → reactivated, still no duplicate.
-      await syncCrmReminderStages(
-        tx,
-        { ...DEFAULT_CRM_POLICIES, reminder24h: true, reminder2h: true },
-        userId
-      )
-      stages = (await globalStages(tx)).filter((s) => s.templateId === tpl?.id)
-      expect(stages.length).toBe(2)
-      expect(stages.every((s) => s.isActive)).toBe(true)
-    })
-  })
-
-  it('never touches a global stage that Scheduling manages with its own template', async () => {
-    await withRollback(async (tx) => {
-      const userId = await anyUserId(tx)
-      const [ownTpl] = await tx
-        .insert(reminderTemplates)
-        .values({ name: 'IT scheduling template', messageTemplate: 'mine', isActive: true })
-        .returning({ id: reminderTemplates.id })
-      await tx.insert(appointmentTypeReminders).values({
-        appointmentTypeId: null,
-        triggerType: 'before_appointment',
-        offsetHours: 24,
-        templateId: ownTpl.id,
-        isActive: true,
-      })
-
-      await syncCrmReminderStages(
-        tx,
-        { ...DEFAULT_CRM_POLICIES, reminder24h: true, reminder2h: false },
-        userId
-      )
-      const rows24 = (await globalStages(tx)).filter((s) => s.offsetHours === 24)
-      expect(rows24.length).toBe(1)
-      expect(rows24[0].templateId).toBe(ownTpl.id)
-      expect(rows24[0].isActive).toBe(true)
-
-      await syncCrmReminderStages(
-        tx,
-        { ...DEFAULT_CRM_POLICIES, reminder24h: false, reminder2h: false },
-        userId
-      )
-      expect((await globalStages(tx)).filter((s) => s.offsetHours === 24)[0].isActive).toBe(true)
-    })
-  })
-
   it('auto-queue: birthday toggle, template and send time', async () => {
     await withRollback(async (tx) => {
       const now = new Date()
+      // `scanned` counts the follow-up candidates of the WHOLE database (a completed visit 48–72 h ago,
+      // a patient who may be texted), and a database in use holds some: read how many there are before
+      // the fixture exists, so what is asserted below is about the fixture patient alone.
+      const followUpsAlreadyThere = (await selectCrmAutoQueueCandidates(tx, now)).filter(
+        (c) => c.kind === 'followup'
+      ).length
       const dob = new Date(1990, now.getMonth(), now.getDate(), 12, 0, 0)
       // The shared fixture fills every required patient column; only the
       // birthday-relevant fields are set here.
@@ -152,7 +44,9 @@ describe.skipIf(noDb)('CRM automation policies (S5-B)', () => {
         .from(scheduledReminders)
         .where(eq(scheduledReminders.patientId, p.id))
       expect(rowsOff.filter((r) => r.name.startsWith('Birthday')).length).toBe(0)
-      expect(off.scanned).toBe(0)
+      // With birthday greetings off the fixture patient (a birthday today, no visit) adds nothing to
+      // what is scanned: only the follow-ups that were already there.
+      expect(off.scanned).toBe(followUpsAlreadyThere)
 
       await runCrmAutoQueue(tx, now, {
         ...DEFAULT_CRM_POLICIES,

@@ -30,6 +30,7 @@ vi.mock('../../src/lib/logger', () => ({
   logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() },
 }))
 
+import { getDb } from '../../src/db'
 import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
 import { doctorsApp } from '../../src/routes/doctors'
 
@@ -75,5 +76,49 @@ describe.each([
     const res = await makeApp().request(path, { method })
     expect(res.status).not.toBe(401)
     expect(res.status).not.toBe(403)
+  })
+})
+
+// Task 8.9, fix round 1 (review Minor 4): the roster titled each specialist with its own case-sensitive
+// `startsWith('Dr. ') || startsWith('Dr ')`, so "DR. mathias elorm" came back as "Dr. DR. mathias elorm"
+// while the confirmation text said "DR. mathias elorm". It asks `withDoctorTitle` now, as the appointment
+// lists do.
+describe('GET /api/doctors — a specialist is listed with one "Dr."', () => {
+  it('"DR. mathias elorm" is listed as "DR. mathias elorm", not "Dr. DR. mathias elorm"', async () => {
+    mockGetCurrentUser.mockResolvedValue(staff)
+    mockCheckPermission.mockResolvedValue(true)
+    vi.mocked(getDb).mockReturnValue({
+      query: {
+        specialists: {
+          findMany: vi.fn().mockResolvedValue([
+            { id: 's1', name: 'DR. mathias elorm', user: null },
+            { id: 's2', name: 'Kofi Boateng', user: null },
+            { id: 's3', name: 'Drew Mensah', user: { id: 'u3', email: 'd@x.test' } },
+            { id: 's4', name: 'Dr Ama Quaye', user: null },
+            { id: 's5', name: '', user: null },
+          ]),
+        },
+        // Every specialist already has a doctor row, so nothing is provisioned.
+        doctors: {
+          findMany: vi
+            .fn()
+            .mockResolvedValue(
+              ['s1', 's2', 's3', 's4', 's5'].map((id) => ({ id: `d-${id}`, specialistId: id }))
+            ),
+        },
+      },
+    } as never)
+
+    const res = await makeApp().request('/api/doctors')
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { data: Array<{ user: { name: string } }> }
+    expect(body.data.map((row) => row.user.name)).toEqual([
+      'DR. mathias elorm',
+      'Dr. Kofi Boateng',
+      'Dr. Drew Mensah',
+      'Dr Ama Quaye',
+      'Dr. Unknown Doctor',
+    ])
   })
 })

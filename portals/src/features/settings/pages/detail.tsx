@@ -1,5 +1,6 @@
 import { ChevronRight } from 'lucide-react'
-import { Link, Navigate, useParams, useSearchParams } from 'react-router-dom'
+import { useRef, useState } from 'react'
+import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import AppPaymentMethodsPage from '@/features/app-payments/pages/payment-methods'
 import HolidaysPage from '@/features/crm/pages/holidays'
 import SmsTemplatesPage from '@/features/crm/pages/sms-templates'
@@ -42,6 +43,7 @@ import {
 } from '@/features/settings/settings-groups'
 import TaxConfigurationPage from '@/features/tax-config/pages/index'
 import { cn } from '@/lib/utils'
+import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
 import { usePermissions } from '@/shared/hooks/use-permissions'
 
 const CLINICAL_LOOKUP_CONFIG: Record<
@@ -51,7 +53,8 @@ const CLINICAL_LOOKUP_CONFIG: Record<
   'presenting-complaints': {
     type: 'presenting-complaints',
     title: 'Presenting Complaints',
-    description: 'Options shown in the Presenting Complaint and Diagnosis stages.',
+    description:
+      'Options shown in the Presenting Complaint and History of Presenting Complaints stages.',
     noun: 'Complaint',
   },
   'past-medical-history': {
@@ -63,7 +66,8 @@ const CLINICAL_LOOKUP_CONFIG: Record<
   'drug-history-items': {
     type: 'drug-history-items',
     title: 'Drug History Items',
-    description: 'Prescriptions listed in the drug history stage.',
+    description:
+      'Medicines the patient already takes, offered in the Drug History & Allergies stage.',
     noun: 'Drug',
   },
   allergies: {
@@ -81,13 +85,15 @@ const CLINICAL_LOOKUP_CONFIG: Record<
   'dental-review-items': {
     type: 'dental-review-items',
     title: 'Dental Review Items',
-    description: 'Feedback options offered in the dental review stage.',
+    description:
+      'Feedback options for the old Dental Review stage. The Review stage no longer uses this list; entries appear only when an older Dental Review stage is edited.',
     noun: 'Review item',
   },
   'ortho-treatments': {
     type: 'ortho-treatments',
     title: 'Ortho Treatments',
-    description: 'Treatments offered in the orthodontic review stage (current / next).',
+    description:
+      'Treatments offered when a Review is recorded as Ortho (current / next); orthodontic patients only.',
     noun: 'Treatment',
   },
   specialties: {
@@ -100,7 +106,8 @@ const CLINICAL_LOOKUP_CONFIG: Record<
   'drug-frequencies': {
     type: 'drug-frequencies',
     title: 'Drug Frequencies',
-    description: 'Frequency presets used when prescribing Prescription.',
+    description:
+      'The frequency choices offered when a doctor writes a prescription (for example Twice daily).',
     noun: 'Frequency',
   },
 }
@@ -108,7 +115,20 @@ const CLINICAL_LOOKUP_CONFIG: Record<
 export default function SettingsDetailPage() {
   const { groupId } = useParams<{ groupId: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
+  const navigate = useNavigate()
   const { isAdmin, isLoading } = usePermissions()
+  // The tab strip unmounts the tab, and an upload nobody saved with it (UX-16): a card with unsaved
+  // changes says so (`onDirtyChange`), and leaving the tab, or the page by its own link, asks first.
+  const unsaved = useRef(false)
+  const [leaving, setLeaving] = useState<(() => void) | null>(null)
+  const setUnsaved = (dirty: boolean) => {
+    unsaved.current = dirty
+  }
+  /** Runs `go` now, or after the person agrees to lose what they have not saved. */
+  const leaveThen = (go: () => void) => {
+    if (unsaved.current) setLeaving(() => go)
+    else go()
+  }
 
   const group = SETTINGS_GROUPS.find((g) => g.id === groupId)
 
@@ -139,13 +159,13 @@ export default function SettingsDetailPage() {
         // "Clinic Info" tab — name / contact / social + operating hours, stacked.
         return (
           <div className="space-y-6">
-            <BrandingConfigCard mode="info" />
+            <BrandingConfigCard mode="info" onDirtyChange={setUnsaved} />
             <OperatingHoursSection />
           </div>
         )
       case 'brand-assets':
         // "Brand Assets" tab — logos + login/background images, no colour.
-        return <BrandingConfigCard mode="assets" />
+        return <BrandingConfigCard mode="assets" onDirtyChange={setUnsaved} />
       case 'module-visibility':
         return isAdmin ? <ModuleVisibilitySection /> : null
       case 'data-management':
@@ -208,6 +228,7 @@ export default function SettingsDetailPage() {
       case 'compliance-tags':
         return isAdmin ? (
           <ClinicalLookupSection
+            key="compliance-tags"
             type="compliance-tags"
             title="Compliance Tags"
             description="Tags used to categorize compliance documents and audits."
@@ -232,8 +253,11 @@ export default function SettingsDetailPage() {
       case 'specialties':
       case 'drug-frequencies': {
         const cfg = CLINICAL_LOOKUP_CONFIG[sectionId]
+        // One element type in one slot serves all nine tabs: the key makes a tab switch a new
+        // instance (no frame of the old rows, no dialog or row of the old list left behind).
         return isAdmin ? (
           <ClinicalLookupSection
+            key={cfg.type}
             type={cfg.type}
             title={cfg.title}
             description={cfg.description}
@@ -248,9 +272,12 @@ export default function SettingsDetailPage() {
   }
 
   function changeSection(next: string) {
-    const params = new URLSearchParams(searchParams)
-    params.set('section', next)
-    setSearchParams(params, { replace: true })
+    if (next === section) return
+    leaveThen(() => {
+      const params = new URLSearchParams(searchParams)
+      params.set('section', next)
+      setSearchParams(params, { replace: true })
+    })
   }
 
   const isMultiTab = visibleSections.length > 1
@@ -261,7 +288,15 @@ export default function SettingsDetailPage() {
       <main className="min-w-0 flex-1 overflow-y-auto bg-muted/30">
         <div className="p-6">
           <div className="mb-4 flex items-center text-sm text-muted-foreground">
-            <Link to="/settings" className="hover:text-foreground">
+            <Link
+              to="/settings"
+              className="hover:text-foreground"
+              onClick={(event) => {
+                if (!unsaved.current) return
+                event.preventDefault()
+                leaveThen(() => navigate('/settings'))
+              }}
+            >
               All Settings
             </Link>
             <ChevronRight className="mx-2 h-4 w-4" />
@@ -297,6 +332,21 @@ export default function SettingsDetailPage() {
           <div className="mt-6">{renderSection(section)}</div>
         </div>
       </main>
+      <ConfirmDiscardDialog
+        open={leaving !== null}
+        title="Leave without saving?"
+        description="You have changes on this tab that are not saved yet. If you leave now, they are lost."
+        confirmLabel="Leave without saving"
+        cancelLabel="Keep editing"
+        onCancel={() => setLeaving(null)}
+        onConfirm={() => {
+          const go = leaving
+          // The tab they leave takes its changes with it; nothing is left to ask about.
+          unsaved.current = false
+          setLeaving(null)
+          go?.()
+        }}
+      />
     </div>
   )
 }

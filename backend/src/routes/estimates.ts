@@ -27,11 +27,15 @@ export const estimatesApp = new Hono<HonoEnv>()
 
 const uuid = z.string().uuid()
 
-/** What a clinician needs to recognise an estimate in a list. */
+/**
+ * What a clinician needs to recognise an estimate in a list. `note` is the doctor's own note
+ * (`invoices.internal_note`, Task 8.6): the clinic's, never the invoice's description.
+ */
 const LIST_COLUMNS = {
   id: invoices.id,
   invoiceNumber: invoices.invoiceNumber,
   description: invoices.description,
+  note: invoices.internalNote,
   status: invoices.status,
   total: invoices.total,
   createdAt: invoices.createdAt,
@@ -80,6 +84,7 @@ estimatesApp.get('/:id', async (c) => {
         id: invoices.id,
         invoiceNumber: invoices.invoiceNumber,
         description: invoices.description,
+        note: invoices.internalNote,
         status: invoices.status,
         currency: invoices.currency,
         visitFrequency: invoices.visitFrequency,

@@ -46,6 +46,7 @@ function patient(): PatientRow {
     guardianPhone: null,
     guardianEmail: null,
     guardianAddress: null,
+    guardianOccupation: null,
     email: null,
     address: null,
     occupation: null,

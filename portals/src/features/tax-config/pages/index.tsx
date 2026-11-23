@@ -253,10 +253,16 @@ export default function TaxConfigurationPage() {
 
         <TabsContent value="general" className="space-y-6">
           <div className="flex justify-between items-center">
-            <p className="text-xs text-muted-foreground">
-              GRA rates applied at runtime for VAT, NHIL, GETFund, WHT, and Corporate Income Tax
-              (CIT).
-            </p>
+            <div>
+              <p className="text-xs text-muted-foreground">
+                GRA rates applied at runtime for VAT, NHIL, GETFund, WHT, and Corporate Income Tax
+                (CIT).
+              </p>
+              <p role="note" className="mt-1 text-xs font-medium text-amber-700">
+                The rates shown must be confirmed by the clinic's accountant before the clinic goes
+                live.
+              </p>
+            </div>
             <Button onClick={() => setDialogOpen(true)}>
               <Plus className="mr-1.5 h-4 w-4" />
               Set rate

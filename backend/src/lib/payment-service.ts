@@ -17,6 +17,11 @@
  * Apply-credit (§6.3) moves money from deposits to AR for an existing posted
  * payment that still has unallocated_amount > 0:
  *   DR  2200 Patient Deposits  CR  1200 Accounts Receivable
+ * The credit it spends is the patient's WALLET (it debits the wallet and refuses
+ * when the wallet holds less); the payment's own `unallocated_amount` only says
+ * which payment the credit came from, and is not lowered when the wallet pays an
+ * invoice or a refund is made. Patient credit is the wallet and nothing else:
+ * `patient_balances.deposit_balance` is not read anywhere (P2-41).
  *
  * Reversal mirrors the original entry and undoes the wallet/invoice deltas.
  */
@@ -28,7 +33,6 @@ import type { DB } from '../db'
 import {
   appointments,
   invoices,
-  patientBalances,
   patients,
   patientWallets,
   paymentAllocations,
@@ -54,13 +58,18 @@ import {
   postJournalEntry,
   reverseJournalEntry,
 } from './gl-service'
-import { checkExpenseThresholdForInvoices } from './lab-case-billing'
 import { creditWallet, debitWallet, getOrCreateWallet, writeTimeline } from './ledger-service'
-import { logError } from './logger'
 import { applyDelta } from './patient-ar-service'
 import { recomputeScheduleStatuses, refreshPlanStatus } from './payment-plan-service'
 import { planTagForAllocations } from './payment-plan-tags'
 import { MAX_PAYMENT_AMOUNT, PaymentInputError, parsePaymentSources } from './payment-sources'
+import {
+  claimCreditHeldBack,
+  claimCreditHeldBackByPatient,
+  claimCreditNotRefundable,
+  heldBackOf,
+  refundableOf,
+} from './refundable-credit'
 import { nextNumber } from './sequence-service'
 
 export type AllocationInput = {
@@ -364,6 +373,14 @@ export async function postPayment(
       if (inv.status === 'void') {
         throw new Error(`invoice ${inv.invoiceNumber} is void — cannot post a payment against it`)
       }
+      // A draft (a doctor's estimate) is not yet a debt: it has no AR entry for a payment to settle.
+      // It used to carry a balance, so a payment could be posted against it and mark it paid with the
+      // cash booked against a receivable that never existed. It has to be issued first.
+      if (inv.status === 'draft') {
+        throw new Error(
+          `invoice ${inv.invoiceNumber} is still a draft — issue it before a payment is posted against it`
+        )
+      }
       if (inv.patientId !== patientId) {
         throw new Error(`invoice ${inv.invoiceNumber} belongs to a different patient`)
       }
@@ -393,8 +410,13 @@ export async function postPayment(
     // below so the materialised wallet balance ends at exactly -allocated
     // (matching the GL net of DR Deposits=amount, CR Deposits=unallocated).
     // For non-wallet methods this branch is a no-op.
+    //
+    // The draft-time check in `createDraftPayment` reads the wallet WITHOUT a lock, so two drafts can
+    // both pass it. This debit takes the wallet's row lock and reads it again: a wallet that now holds
+    // less is refused, and the whole post (entry, allocations, invoices) rolls back with it. The answer
+    // used to be thrown away, which posted the payment with no credit consumed (final review R1 F1).
     if (payment.method === 'wallet') {
-      await debitWallet(
+      const debit = await debitWallet(
         tx,
         patientId,
         amount.toDbValue(),
@@ -403,6 +425,11 @@ export async function postPayment(
         `Payment ${payment.paymentNumber ?? ''} — from wallet credit`,
         userId
       )
+      if (!debit.success) {
+        throw new PaymentInputError(
+          `wallet payment of ${amount.toString()} exceeds available credit ${Money.fromDb(debit.wallet.creditBalance).toString()}`
+        )
+      }
     }
     // Bump wallet for unallocated portion. For non-wallet methods, an over-
     // payment lands in the wallet (legitimate patient credit). For wallet
@@ -451,18 +478,6 @@ export async function postPayment(
         await refreshPlanStatus(tx, planRow.id)
       }
       await recomputeCommissionsForInvoice(tx, invoiceId)
-    }
-
-    // Lab case payment-threshold check. For each invoice we touched, mark
-    // any linked internal lab case as "expense ready" if the cumulative
-    // patient payments now cover the labCost. The case stays in pending
-    // until the receptionist clears it in the daily report.
-    try {
-      await checkExpenseThresholdForInvoices(tx, touchedInvoiceIds)
-    } catch (err: any) {
-      // Non-fatal — payment still posts. Log and move on; the next read or
-      // payment will retry the threshold check.
-      logError(err, { context: '[lab-billing] threshold check failed' })
     }
 
     await writeTimeline(
@@ -527,7 +542,14 @@ export type LegacyPaymentResult = {
  * Allocation target: an explicit `invoiceId`, else the payment plan's master
  * invoice. The allocation is capped at the target's outstanding balance — any
  * remainder lands in the patient's deposit wallet (2200), exactly as an
- * unallocated Phase-3 payment would.
+ * unallocated Phase-3 payment would. With no target at all (a deposit, or a
+ * request from an old tab) the whole amount is unapplied patient credit.
+ *
+ * A payment that names the SERVICES it is for is not recorded here: since Task 8.1
+ * `lib/visit-invoice.ts` prices them, issues the invoice and calls this function with
+ * that invoice's id, so a one-time payment is an invoice, paid (income at once, nothing
+ * on 2200). `treatments` still carries what the payment was for, for the Payments
+ * page and the revenue-by-treatment figures.
  *
  * A split payment (`input.sources`, G03): one `payments` row per method, siblings sharing a
  * `paymentGroupId` — the same primitive the estimate confirm and Receive Payment already use — and
@@ -696,6 +718,11 @@ export async function applyCreditToInvoice(
     if (payment.status !== 'posted') {
       throw new Error('credit can only be applied from a posted payment')
     }
+    // A posted refund carries `unallocated_amount = amount` (`postRefund`) and so looks like credit
+    // that is still there. It is money that left the clinic.
+    if (payment.direction !== 'incoming') {
+      throw new Error('credit can only be applied from a payment the patient made, not a refund')
+    }
 
     const amount = Money.from(amountInput)
     if (!amount.isPositive()) throw new Error('amount must be positive')
@@ -710,6 +737,14 @@ export async function applyCreditToInvoice(
     if (!invoice) throw new Error(`invoice ${invoiceId} not found`)
     if (invoice.status === 'void') {
       throw new Error(`invoice ${invoice.invoiceNumber} is void — cannot apply credit to it`)
+    }
+    // A draft (a doctor's estimate) is not yet a debt: it has no AR entry for credit to settle.
+    // It carries a balance all the same, so credit applied to it posted DR 2200 / CR 1200 with
+    // nothing on 1200 to credit, and marked the estimate paid. Same rule as `postPayment`.
+    if (invoice.status === 'draft') {
+      throw new Error(
+        `invoice ${invoice.invoiceNumber} is still a draft — issue it before credit is applied to it`
+      )
     }
     const patientId = payment.partyId ?? payment.patientId
     if (!patientId) throw new Error('payment is missing party_id')
@@ -786,8 +821,12 @@ export async function applyCreditToInvoice(
       .where(eq(payments.id, payment.id))
       .returning()
 
-    // Move from deposits sub-ledger to AR sub-ledger.
-    await debitWallet(
+    // Move from deposits sub-ledger to AR sub-ledger. The wallet is the credit that is spent, and the
+    // payment's `unallocated_amount` is history (a wallet-method payment or a refund lowers the
+    // wallet without touching it), so the wallet can hold less than this payment says. A wallet that
+    // is short used to be ignored here: the entry above still posted DR 2200 / CR 1200 and the books
+    // drifted below the wallet. Now the whole call is refused, and this transaction rolls back.
+    const debit = await debitWallet(
       tx,
       patientId,
       amount.toDbValue(),
@@ -796,6 +835,11 @@ export async function applyCreditToInvoice(
       `Applied credit to invoice ${invoice.invoiceNumber}`,
       userId
     )
+    if (!debit.success) {
+      throw new Error(
+        `requested ${amount.toString()} exceeds the patient's wallet credit ${Money.fromDb(debit.wallet.creditBalance).toString()}`
+      )
+    }
     await applyDelta(tx, patientId, { ar: amount.neg() })
 
     // If this invoice is a plan master, recompute schedule + plan status.
@@ -927,8 +971,12 @@ export async function postSupplierPayment(
 }
 
 /**
- * Issue an outgoing patient refund. The patient must have a positive deposit
- * balance (unallocated credit) at least equal to the refund amount.
+ * Issue an outgoing patient refund. The patient's WALLET must hold at least the
+ * refund amount (the wallet is the one patient-credit figure; see `getPatientsWithCredit`),
+ * and the part of it that an insurance claim put there before the insurer paid is not
+ * refundable until the Administrator records the insurer's payment (`lib/refundable-credit.ts`,
+ * P2-81a). The method must be one that moves money out of the clinic: not wallet credit, not
+ * insurance, and one the clinic has set up.
  *
  *   DR  2200 Patient Deposits (party=patient)        amount
  *   CR  10xx Cash/Bank (channel_account_id)          amount
@@ -952,6 +1000,26 @@ export async function postRefund(
     const amount = Money.from(input.amount)
     if (!amount.isPositive()) throw new Error('refund amount must be positive')
 
+    // A refund is money going OUT of the clinic, so only a method that moves money out will do.
+    // Wallet credit is the very thing being refunded: a "refund by wallet" would post DR 2200 /
+    // CR 2200 and pay nobody. Insurance would credit an insurer's receivable. Any other method must
+    // be one the clinic has set up (Settings → Payment Methods): an unknown slug used to be posted
+    // to Cash under a name nobody can find (D23).
+    if (input.method === 'wallet') {
+      throw new PaymentInputError(
+        'a refund cannot be paid as wallet credit: the wallet is the money being refunded, so choose how it goes back to the patient'
+      )
+    }
+    if (input.method === 'insurance') {
+      throw new PaymentInputError(
+        'a refund cannot be paid through insurance: choose how the money goes back to the patient'
+      )
+    }
+    const [unknownMethod] = await unknownPaymentMethods(tx, [input.method])
+    if (unknownMethod !== undefined) {
+      throw new PaymentInputError(`unknown payment method "${unknownMethod}"`)
+    }
+
     // M10: check & lock against the patient-wallet sub-ledger — the SAME row
     // `debitWallet` decrements below — rather than an independent GL re-sum.
     // The lock makes the balance check and the debit atomic against concurrent
@@ -962,8 +1030,15 @@ export async function postRefund(
     const depositBalance = Money.fromDb(wallet?.creditBalance ?? 0)
     if (amount.gt(depositBalance)) {
       throw new Error(
-        `refund of ${amount.toString()} exceeds patient deposit balance ${depositBalance.toString()}`
+        `refund of ${amount.toString()} exceeds the patient's wallet credit ${depositBalance.toString()}`
       )
+    }
+    // Credit an insurance claim put in the wallet before the insurer paid is not money the clinic holds,
+    // so it cannot be paid out: only the wallet less that credit can. Read after the wallet row lock, in
+    // this transaction, so a refund and a claim recorded at the same moment take turns (P2-81a).
+    const claimCredit = await claimCreditHeldBack(tx, input.patientId)
+    if (amount.gt(refundableOf(depositBalance.toDbValue(), claimCredit))) {
+      throw new PaymentInputError(claimCreditNotRefundable(depositBalance.toDbValue(), claimCredit))
     }
 
     const channelAccountId = await resolveChannelAccountId(tx, input.method)
@@ -1144,9 +1219,30 @@ export async function reversePayment(
       touchedInvoiceIds.add(inv.id)
     }
 
-    // Undo wallet credit for the unallocated portion (if any was credited).
     const unallocated = Money.from(payment.unallocatedAmount)
-    if (unallocated.isPositive()) {
+    const allocated = Money.from(payment.allocatedAmount)
+    if (payment.method === 'wallet') {
+      // A wallet payment drew its WHOLE amount from the wallet and put the unallocated part straight
+      // back (`postPayment`), so the wallet moved by `-allocated` and the books by DR allocated. The
+      // reversal gives back what the post took, the allocated part, and does not debit the credit-back
+      // again: that part was the patient's all along and may already have been refunded. It used to debit
+      // the unallocated part and return nothing, so the invoice owed again while the credit was gone and
+      // GL 2200 stood above the wallets (final review R1 F2). The row has a source type of its own, which
+      // no reader of the wallet's rows takes for a payment, a refund or an adjustment (the statement
+      // counts only `adjustment`; the ledger names the rest from the word).
+      if (allocated.isPositive()) {
+        await creditWallet(
+          tx,
+          patientId,
+          allocated.toDbValue(),
+          'payment_reversal',
+          payment.id,
+          `Reversed payment ${payment.paymentNumber ?? ''} — credit returned`,
+          opts.userId
+        )
+      }
+    } else if (unallocated.isPositive()) {
+      // Undo wallet credit for the unallocated portion (if any was credited).
       await debitWallet(
         tx,
         patientId,
@@ -1159,7 +1255,6 @@ export async function reversePayment(
       )
     }
     // Materialized AR: allocated was credited (negative delta) on post; reverse it.
-    const allocated = Money.from(payment.allocatedAmount)
     await applyDelta(tx, patientId, { ar: allocated })
 
     const [updated] = await tx
@@ -1219,16 +1314,32 @@ export type PatientWithCredit = {
   patientId: string
   name: string
   patientCode: string | null
+  /** What can be REFUNDED, in pesewas: the wallet less the claim credit not yet backed (see `heldBack`). */
   depositBalance: number
+  /**
+   * The part of the wallet held back because an insurance claim put it there and the insurer has not
+   * paid yet (`lib/refundable-credit.ts`); 0 for a patient with no such claim.
+   */
+  heldBack: number
 }
 
 /**
- * Every patient carrying a positive deposit balance, biggest first — in one
- * query. Backs `GET /api/payments/patients-with-credit` (remediation H19),
- * replacing the per-patient credit-lookup loop the /refunds page used.
+ * Every patient whose WALLET holds REFUNDABLE credit, biggest refundable credit first. Backs
+ * `GET /api/payments/patients-with-credit` (remediation H19), replacing the per-patient
+ * credit-lookup loop the /refunds page used.
  *
- * `depositBalance` is coerced to a number — the `numeric` column comes back
- * from the driver as a string.
+ * The wallet (`patient_wallets.creditBalance`) is the one patient-credit figure: it is what the
+ * ledger's Wallet card shows, what `postRefund` checks and draws down, and what the books are
+ * reconciled against (GL 2200 against SUM(wallets)). This list used to read `patient_balances.
+ * deposit_balance`, a column no caller of `applyDelta` ever writes, so a patient who had paid a
+ * deposit could never be found here, or refunded (P2-41). `depositBalance` is the key the screen
+ * has always read; it carries what can be REFUNDED, which is the wallet less the credit an
+ * insurance claim put there before the insurer paid (`heldBack`, P2-81a), and a patient whose
+ * whole credit is held back is not listed. A patient with no such claim is listed exactly as
+ * before, with `heldBack` 0.
+ *
+ * `depositBalance` is coerced to a number so the figure is a number on the wire whatever the
+ * driver returns.
  */
 export async function getPatientsWithCredit(db: DB): Promise<PatientWithCredit[]> {
   const rows = await db
@@ -1236,12 +1347,30 @@ export async function getPatientsWithCredit(db: DB): Promise<PatientWithCredit[]
       patientId: patients.id,
       name: patients.name,
       patientCode: patients.patientId,
-      depositBalance: patientBalances.depositBalance,
+      depositBalance: patientWallets.creditBalance,
     })
-    .from(patientBalances)
-    .innerJoin(patients, eq(patientBalances.patientId, patients.id))
-    .where(gt(patientBalances.depositBalance, 0))
-    .orderBy(desc(patientBalances.depositBalance))
+    .from(patientWallets)
+    .innerJoin(patients, eq(patientWallets.patientId, patients.id))
+    .where(gt(patientWallets.creditBalance, 0))
+    .orderBy(desc(patientWallets.creditBalance))
 
-  return rows.map((r) => ({ ...r, depositBalance: Number(r.depositBalance) }))
+  // One more small query for every patient that has an unpaid claim, not one per patient.
+  const claimCredit = await claimCreditHeldBackByPatient(db)
+
+  return (
+    rows
+      .map((r) => {
+        const wallet = Number(r.depositBalance)
+        const held = claimCredit.get(r.patientId) ?? 0
+        return {
+          ...r,
+          depositBalance: refundableOf(wallet, held),
+          heldBack: heldBackOf(wallet, held),
+        }
+      })
+      // Nothing to refund yet when the whole credit is an unpaid claim's.
+      .filter((r) => r.depositBalance > 0)
+      // The sort is stable, so patients with no claim stay in the wallet order the query gave.
+      .sort((a, b) => b.depositBalance - a.depositBalance)
+  )
 }

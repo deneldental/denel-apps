@@ -113,10 +113,8 @@ const SAMPLE_VALUES: Record<string, unknown> = {
     defaultLabTurnaroundDays: 7,
   },
   'clinical:perio_thresholds': { normalMaxMm: 3, moderateMaxMm: 5, severeMinMm: 6 },
+  // Appointment reminders left this key (walk P1-11): they are set up in Scheduling only.
   'crm:automation_policies': {
-    reminder24h: true,
-    reminder2h: true,
-    reminderTemplate: 'Hello {{patient_name}}',
     birthdayGreetings: true,
     birthdaySendTime: '09:00',
     birthdayTemplate: 'Happy Birthday {{patient_name}}!',
@@ -216,6 +214,19 @@ describe('settings registry — schemas accept what the writers send', () => {
     expect(getSettingEntry('pwa_enabled_modules')?.schema.safeParse('dashboard').success).toBe(
       false
     )
+  })
+
+  it('crm:automation_policies still accepts a value saved with the old reminder fields', () => {
+    // A stale tab or an old export still sends them: accepted, kept as sent, and acted on by nothing.
+    const old = {
+      ...(SAMPLE_VALUES['crm:automation_policies'] as Record<string, unknown>),
+      reminder24h: true,
+      reminder2h: false,
+      reminderTemplate: 'Hello {{patient_name}}',
+    }
+    const parsed = getSettingEntry('crm:automation_policies')?.schema.safeParse(old)
+    expect(parsed?.success).toBe(true)
+    if (parsed?.success) expect(parsed.data).toEqual(old)
   })
 })
 

@@ -1,7 +1,8 @@
 import { PDFDocument } from 'pdf-lib'
 
 /**
- * Validates that uploaded PDF has exactly 2 pages
+ * Validates that the uploaded scan of the signed form is a PDF of exactly 2 pages. The sentence names no
+ * page of any form: the old Framada form's numbering ("signed pages 1 and 5") left the app (Task 8.16).
  */
 export async function validateConsentFormUpload(
   pdfBuffer: ArrayBuffer | Buffer
@@ -13,7 +14,7 @@ export async function validateConsentFormUpload(
     if (pageCount !== 2) {
       return {
         valid: false,
-        error: `Invalid PDF: Expected 2 pages (signed pages 1 and 5), but found ${pageCount} pages.`,
+        error: `Invalid PDF: Expected a scan of 2 pages, but found ${pageCount}.`,
       }
     }
 
@@ -29,6 +30,9 @@ export async function validateConsentFormUpload(
 /**
  * Process uploaded consent form (2 pages) and combine with templates
  * Templates are fetched from the provided base URL (e.g., S3 or CDN)
+ *
+ * Called only when an operator configured `PDF_TEMPLATE_BASE_URL`: the route stores the scan as it is when
+ * there is none (routes/ortho-consent.ts), since no template ships with the app.
  */
 export async function processUploadedConsentForm(
   uploadedPdfBuffer: ArrayBuffer | Buffer,

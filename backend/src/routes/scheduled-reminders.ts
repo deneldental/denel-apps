@@ -7,6 +7,11 @@ import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
+import {
+  reminderAppointmentRefusal,
+  reminderEditAppointmentRefusal,
+  reminderMessageRefusal,
+} from '../lib/reminder-text-check'
 import type { HonoEnv } from '../lib/types'
 
 const scheduledRemindersApp = new Hono<HonoEnv>()
@@ -67,6 +72,25 @@ scheduledRemindersApp.post('/', async (c) => {
   }
 
   try {
+    // The scheduler sends this text with the free-form set only (batch B2, 3-8): a detail it cannot
+    // fill, a template it cannot fill, or a text over 1000 characters is refused here, not sent as typed.
+    const refusal = await reminderMessageRefusal(db, {
+      text: body.messageTemplate,
+      templateId: body.templateId,
+    })
+    if (refusal) return c.json({ error: refusal }, 400)
+
+    // A patient's reminder that names a date or a time is filled with their NEXT appointment when it is
+    // sent (Task 8.9), so it cannot be scheduled for a patient who has none: looked up from the time it
+    // is set for, which is when the scheduler looks.
+    const noAppointment = await reminderAppointmentRefusal(db, {
+      patientId: body.patientId,
+      text: body.messageTemplate,
+      templateId: body.templateId,
+      at: body.scheduledAt,
+    })
+    if (noAppointment) return c.json({ error: noAppointment }, 400)
+
     c.set('skipAudit', true)
     const [reminder] = await db
       .insert(scheduledReminders)
@@ -165,6 +189,20 @@ scheduledRemindersApp.patch('/:id', async (c) => {
       .where(eq(scheduledReminders.id, id))
       .limit(1)
     if (!existing) return c.json({ error: 'Not found' }, 404)
+
+    // Only what this request changes is looked at (3-8): a rename or an off switch is never refused
+    // over a message saved before, and a message sent back as it is stays.
+    const refusal = await reminderMessageRefusal(db, {
+      text: body.messageTemplate !== existing.messageTemplate ? body.messageTemplate : undefined,
+      templateId: body.templateId !== existing.templateId ? body.templateId : undefined,
+    })
+    if (refusal) return c.json({ error: refusal }, 400)
+
+    // The same rule as a new reminder's (Task 8.9): an edit may not leave a text that names a date or a
+    // time on a patient with no visit to name. Asked only when this request changes the text, the
+    // template, the patient or the time, with the stored row's values for the rest.
+    const noAppointment = await reminderEditAppointmentRefusal(db, existing, body)
+    if (noAppointment) return c.json({ error: noAppointment }, 400)
 
     const [updated] = await db
       .update(scheduledReminders)

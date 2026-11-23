@@ -23,6 +23,9 @@ node_modules/
 # `db:local:up` (usually "localhost"; a Podman/WSL machine IP when localhost
 # isn't forwarded). Machine-specific, regenerated on every `up`.
 .db-local-host
+# a Postgres you run yourself instead of the container (scripts/own-postgres.mjs):
+# its full URL, password included. Machine-specific.
+.db-local-url
 .dev.vars
 
 # logs

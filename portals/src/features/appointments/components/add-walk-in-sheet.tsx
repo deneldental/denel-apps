@@ -18,6 +18,7 @@ import { createPendingMedicalRecord } from '@/lib/actions/medical-records'
 import { getServices } from '@/lib/actions/services'
 import { createWalkIn } from '@/lib/actions/walk-in'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
+import { LineDoctorSelect } from '@/shared/components/line-doctor-select'
 import { PatientPicker } from '@/shared/components/patient-picker'
 import { Button } from '@/shared/components/ui/button'
 import { Checkbox } from '@/shared/components/ui/checkbox'
@@ -44,18 +45,25 @@ import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { surfaceApiError } from '@/shared/lib/api-error'
 import { formatCurrency } from '@/shared/utils/currency'
+import { isBillableByHand } from '@/shared/utils/service-billing'
 
 type ServiceOption = {
   id: string
   name: string
   category: string
+  /** The X-ray type an X-ray service is linked to (it is then charged when the X-ray is saved). */
+  xrayTypeId?: string | null
   amount: number
   taxStatus: string
   isActive: boolean
   status: string
 }
 
-type WalkInLine = { service: ServiceOption }
+/**
+ * `specialistId` is the doctor reception gave the treatment (a specialist's id): `undefined` = not
+ * changed, so the server puts the visit's doctor on it; `null` = no doctor.
+ */
+type WalkInLine = { service: ServiceOption; specialistId?: string | null }
 
 interface AddWalkInSheetProps {
   open?: boolean
@@ -85,10 +93,13 @@ export function AddWalkInSheet({
   // billing the catalog now (0168).
   const [requiresEstimate, setRequiresEstimate] = useState(false)
 
-  // Payment — collected via AcceptPaymentSheet after the walk-in is recorded
+  // Payment — collected via AcceptPaymentSheet after the walk-in is recorded. The walk-in is recorded
+  // with its own invoice (issued, linked to the visit), which the payment step offers to pay: a
+  // one-time payment would raise a second invoice for the same services.
   const [walkInResult, setWalkInResult] = useState<{
     appointmentId: string
     patientId: string
+    invoice?: { id: string; invoiceNumber: string; balance: number }
   } | null>(null)
   const [paymentOpen, setPaymentOpen] = useState(false)
 
@@ -139,6 +150,8 @@ export function AddWalkInSheet({
       setServices(
         rows
           .filter((s) => s.isActive !== false && s.status === 'active')
+          // An X-ray service linked to a type is charged when the X-ray is saved: not billed by hand too.
+          .filter(isBillableByHand)
           // `amount` is numeric(15,2) — the API sends it as a STRING ("1500.00")
           // even though the type says number, because getServices returns any[].
           // Without this the total `reduce` concatenates instead of adding:
@@ -179,6 +192,7 @@ export function AddWalkInSheet({
   }
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: closeAndReset,
   })
@@ -202,6 +216,22 @@ export function AddWalkInSheet({
   function removeLine(serviceId: string) {
     setLines((prev) => prev.filter((l) => l.service.id !== serviceId))
   }
+
+  function setLineDoctor(serviceId: string, specialistId: string | null | undefined) {
+    setLines((prev) => prev.map((l) => (l.service.id === serviceId ? { ...l, specialistId } : l)))
+  }
+
+  // The doctors a treatment can be given to: the ones the sheet already loaded for the visit's doctor.
+  // A line is credited to the SPECIALIST behind the doctor row.
+  const lineDoctors = useMemo(
+    () =>
+      doctors.flatMap((d) =>
+        d.specialistId
+          ? [{ specialistId: d.specialistId, name: d.user?.name ?? 'Unknown doctor' }]
+          : []
+      ),
+    [doctors]
+  )
 
   function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -263,7 +293,12 @@ export function AddWalkInSheet({
       const res = await createWalkIn({
         patientId: selectedPatientId,
         appointment: { doctorId: selectedDoctorId, notes: notes.trim() || null },
-        lines: lines.map((l) => ({ serviceId: l.service.id, quantity: 1 })),
+        lines: lines.map((l) => ({
+          serviceId: l.service.id,
+          quantity: 1,
+          // Only a treatment given to another doctor (or to none) names one; the rest are the visit's.
+          ...(l.specialistId !== undefined ? { specialistId: l.specialistId } : {}),
+        })),
       })
 
       if (!res.success) {
@@ -287,9 +322,20 @@ export function AddWalkInSheet({
 
       toast.success('Walk-in recorded.')
 
-      // Open payment dialog for this appointment/patient
+      // Open payment dialog for this appointment/patient. What is owed is the balance AFTER the
+      // walk-in was recorded, not the total.
       if (data?.appointment?.id) {
-        setWalkInResult({ appointmentId: data.appointment.id, patientId: selectedPatientId })
+        setWalkInResult({
+          appointmentId: data.appointment.id,
+          patientId: selectedPatientId,
+          invoice: data.invoice
+            ? {
+                id: data.invoice.id,
+                invoiceNumber: data.invoice.invoiceNumber,
+                balance: data.invoice.balance,
+              }
+            : undefined,
+        })
         setPaymentOpen(true)
       }
 
@@ -419,27 +465,33 @@ export function AddWalkInSheet({
                     ) : (
                       <div className="space-y-2">
                         {lines.map((l) => (
-                          <div
-                            key={l.service.id}
-                            className="flex items-center gap-2 rounded-lg border p-2"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-sm font-medium">{l.service.name}</p>
-                              <p className="text-xs text-muted-foreground">
-                                {formatCurrency(l.service.amount)}
-                                {l.service.taxStatus === 'standard' ? ' · taxable' : ''}
-                              </p>
+                          <div key={l.service.id} className="space-y-2 rounded-lg border p-2">
+                            <div className="flex items-center gap-2">
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate text-sm font-medium">{l.service.name}</p>
+                                <p className="text-xs text-muted-foreground">
+                                  {formatCurrency(l.service.amount)}
+                                  {l.service.taxStatus === 'standard' ? ' · taxable' : ''}
+                                </p>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 shrink-0 text-muted-foreground"
+                                onClick={() => removeLine(l.service.id)}
+                                aria-label={`Remove ${l.service.name}`}
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
                             </div>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              className="h-8 w-8 shrink-0 text-muted-foreground"
-                              onClick={() => removeLine(l.service.id)}
-                              aria-label={`Remove ${l.service.name}`}
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
+                            <LineDoctorSelect
+                              label={`Doctor for ${l.service.name}`}
+                              value={l.specialistId}
+                              onChange={(specialistId) => setLineDoctor(l.service.id, specialistId)}
+                              doctors={lineDoctors}
+                              allowVisitDoctor
+                            />
                           </div>
                         ))}
                       </div>
@@ -502,6 +554,8 @@ export function AddWalkInSheet({
           // Name the visit on the payment. Not `appointmentId`: that pays THROUGH check-in,
           // which refuses a walk-in (already checked in) and takes no money (F33).
           linkAppointmentId={walkInResult.appointmentId}
+          // The walk-in's own invoice: "Pay invoice INV-…" in place of the One-time card.
+          invoice={walkInResult.invoice}
           onSuccess={() => {
             setPaymentOpen(false)
             setWalkInResult(null)

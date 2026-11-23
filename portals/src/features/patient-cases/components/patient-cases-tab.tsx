@@ -3,6 +3,7 @@ import { ChevronRight, FolderOpen, Plus } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
+import { ClinicalTreatmentPlanSheet } from '@/features/clinical/components/clinical-treatment-plan-sheet'
 import { api } from '@/lib/api-client'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -30,6 +31,8 @@ export type PatientCase = {
   caseNumber: string
   status: 'open' | 'closed'
   planId?: string | null
+  /** The plan the case holds, with its title (the server sends both, Task 8.15). */
+  plan?: { id: string; title: string } | null
   chiefComplaint: string | null
   createdAt: string
   createdBy: { id: string; name: string } | null
@@ -40,23 +43,46 @@ export type PatientCase = {
 
 interface Props {
   patientId: string
+  /** For the plan sheet's heading; the patient's page knows it. */
+  patientName?: string
   canEdit?: boolean
 }
 
-export function PatientCasesTab({ patientId, canEdit = true }: Props) {
+export function PatientCasesTab({ patientId, patientName = '', canEdit = true }: Props) {
   const navigate = useNavigate()
   const [cases, setCases] = useState<PatientCase[]>([])
   const [loading, setLoading] = useState(true)
+  // A list that could not be read is not a list of nothing: the screen says so and offers Retry
+  // instead of "No cases yet" for a patient who has three.
+  const [loadError, setLoadError] = useState(false)
   const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'closed'>('all')
   const [creating, setCreating] = useState(false)
+  const [openPlanId, setOpenPlanId] = useState<string | null>(null)
+
+  // Reads the patient's cases and says whether the read worked. A read that threw failed like one
+  // the server refused. Only a good read changes the rows, so a refresh that fails keeps the table.
+  const fetchCases = useCallback(async (): Promise<boolean> => {
+    const params = statusFilter !== 'all' ? `?status=${statusFilter}` : ''
+    try {
+      const res = await api.get<PatientCase[]>(`/api/patient-cases/patient/${patientId}${params}`)
+      if (res.success && Array.isArray(res.data)) {
+        setCases(res.data as PatientCase[])
+        return true
+      }
+    } catch {
+      // Falls through to "could not read".
+    }
+    return false
+  }, [patientId, statusFilter])
 
   const load = useCallback(async () => {
     setLoading(true)
-    const params = statusFilter !== 'all' ? `?status=${statusFilter}` : ''
-    const res = await api.get<PatientCase[]>(`/api/patient-cases/patient/${patientId}${params}`)
-    if (res.success && res.data) setCases(res.data as PatientCase[])
+    const ok = await fetchCases()
+    setLoadError(!ok)
+    // Never leave another filter's rows standing under a list that could not be read.
+    if (!ok) setCases([])
     setLoading(false)
-  }, [patientId, statusFilter])
+  }, [fetchCases])
 
   useEffect(() => {
     load()
@@ -66,8 +92,10 @@ export function PatientCasesTab({ patientId, canEdit = true }: Props) {
     setCreating(true)
     const res = await api.post<PatientCase>('/api/patient-cases', { patientId })
     if (res.success && res.data) {
-      toast.success('Case created')
       const newCase = res.data as PatientCase
+      // The server hands back today's empty case when the patient has one (reception confirmed an
+      // estimate first, or "New case" was pressed twice), so say which happened.
+      toast.success(res.reused ? `Opened today's case ${newCase.caseNumber}` : 'Case created')
       navigate(`/patients/${patientId}/cases/${newCase.id}`)
     } else {
       toast.error((res.error as string) ?? 'Failed to create case')
@@ -115,7 +143,19 @@ export function PatientCasesTab({ patientId, canEdit = true }: Props) {
       </div>
 
       {/* Table */}
-      {cases.length === 0 ? (
+      {loadError ? (
+        <div
+          role="alert"
+          className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border py-14 text-center"
+        >
+          <p className="text-sm font-medium text-destructive-text">
+            Could not load cases. Try again.
+          </p>
+          <Button variant="outline" size="sm" onClick={() => void load()}>
+            Retry
+          </Button>
+        </div>
+      ) : cases.length === 0 ? (
         <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border py-14 text-center">
           <FolderOpen className="h-10 w-10 text-muted-foreground/40" />
           <div>
@@ -143,20 +183,19 @@ export function PatientCasesTab({ patientId, canEdit = true }: Props) {
                 <TableRow key={c.id} className="cursor-pointer" onClick={() => openCase(c.id)}>
                   <TableCell className="font-mono text-xs font-semibold">{c.caseNumber}</TableCell>
                   <TableCell className="text-sm max-w-xs truncate">
-                    {c.planId ? (
-                      <Badge
-                        variant="secondary"
-                        className="cursor-pointer hover:bg-secondary/80"
+                    {c.plan ? (
+                      // The plan's own title, and a click opens the plan in place — as the clinic-wide
+                      // Cases tab does — not the case behind the row.
+                      <button
+                        type="button"
+                        className="text-primary hover:underline font-medium text-left truncate w-full"
                         onClick={(e) => {
                           e.stopPropagation()
-                          // We emit an event or navigate to the plan. Currently,
-                          // the user would manually navigate, or we link to the plans tab.
-                          // Without a dedicated plan link route specified, we'll just show the ID.
-                          toast.info(`Linked Plan ID: ${c.planId!.slice(0, 8)}...`)
+                          setOpenPlanId(c.plan?.id ?? null)
                         }}
                       >
-                        Plan Linked
-                      </Badge>
+                        {c.plan.title}
+                      </button>
                     ) : (
                       <span className="text-muted-foreground/50 italic">None</span>
                     )}
@@ -185,6 +224,17 @@ export function PatientCasesTab({ patientId, canEdit = true }: Props) {
             </TableBody>
           </Table>
         </div>
+      )}
+
+      {openPlanId && (
+        <ClinicalTreatmentPlanSheet
+          planId={openPlanId}
+          patient={{ id: patientId, name: patientName, patientId: null }}
+          open
+          onOpenChange={(o) => !o && setOpenPlanId(null)}
+          // A refresh that keeps the table (and the open sheet) in place, not the skeleton.
+          onPlanUpdated={() => void fetchCases()}
+        />
       )}
     </div>
   )

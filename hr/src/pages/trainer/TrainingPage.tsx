@@ -7,6 +7,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { CreateModuleSheet } from '@/features/trainer/CreateModuleSheet'
 import { trainerApi } from '@/lib/actions/trainer'
+import { roleLabel } from '@/lib/modules'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { StatusBadge } from '@/shared/components/status-badge'
@@ -364,7 +365,9 @@ function LearnersTab() {
         accessorKey: 'role',
         header: ({ column }) => <DataTableColumnHeader column={column} title="Role" />,
         cell: ({ row }) => (
-          <TagBadge className="text-[10px] capitalize">{row.original.role}</TagBadge>
+          <TagBadge label={row.original.role} className="text-[10px]">
+            {roleLabel(row.original.role)}
+          </TagBadge>
         ),
       },
       {

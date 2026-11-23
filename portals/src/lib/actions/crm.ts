@@ -50,13 +50,15 @@ export interface AudienceRecipient {
 }
 
 export interface AudienceResult {
+  /** Patients that matched but have nobody to text; the server left them out of `recipients`. */
+  leftOutNoPhone?: number
   recipients: AudienceRecipient[]
   count: number
 }
 
 /**
  * Resolve audience filters (fixed segment AND/OR treatment-type + tags) to a
- * recipient list + count. Opt-out patients are always excluded server-side.
+ * recipient list + count. Opted-out and archived patients are always excluded server-side.
  */
 export function resolveAudience(filters: AudienceFilters) {
   return api.post<AudienceResult>('/api/crm/audience', filters)

@@ -60,6 +60,29 @@ describe('check in without payment', () => {
     expect(button).toBeEnabled()
   })
 
+  // Task 8.10 (flow 2.10): the button stayed grey while a reason was too short and said nothing about why.
+  it('the no-payment dialog says at least 3 characters are needed while Confirm is disabled', () => {
+    mount()
+    const button = screen.getByRole('button', { name: /confirm check-in/i })
+    const hint = () => screen.queryByText('Type at least 3 characters.')
+
+    // Nothing typed, then too little: the button is off and the dialog says what it wants.
+    expect(button).toBeDisabled()
+    expect(hint()).toBeInTheDocument()
+    type('ok')
+    expect(button).toBeDisabled()
+    expect(hint()).toBeInTheDocument()
+    // Spaces are not characters (the reason is trimmed before it is counted).
+    type('   a   ')
+    expect(button).toBeDisabled()
+    expect(hint()).toBeInTheDocument()
+
+    // Enough: the button is on and the hint is gone.
+    type('follow-up')
+    expect(button).toBeEnabled()
+    expect(hint()).not.toBeInTheDocument()
+  })
+
   it('sends the reason through the check-in request and finishes', async () => {
     mockCheckIn.mockResolvedValue({ success: true, data: { alreadyCheckedIn: false } } as never)
     const { onOpenChange, onCheckedIn } = mount()

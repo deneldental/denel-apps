@@ -280,8 +280,10 @@ export default function XraysListPage() {
                   >
                     <TableCell className="whitespace-nowrap">
                       {format(new Date(takenDate), 'MMM d, yyyy')}
+                      {/* The day taken is a date, not a moment: the Add X-ray sheet sends it as local
+                          midnight, so its time would read 12:00 AM. The time shown is when it was added. */}
                       <span className="block text-xs text-muted-foreground">
-                        {format(new Date(takenDate), 'h:mm a')}
+                        Added {format(new Date(r.uploadedAt), 'h:mm a')}
                       </span>
                     </TableCell>
                     <TableCell className="font-medium">{patientName(r)}</TableCell>

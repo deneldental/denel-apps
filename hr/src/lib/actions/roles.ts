@@ -5,7 +5,8 @@ import { api } from '@/lib/api-client'
 // admin-only on the backend (literal roleId === 'admin'), so the HR section is
 // gated to admins; the calls succeed for them via the admin bypass.
 
-export type Scope = 'portal' | 'pwa'
+/** The apps a role's matrix is kept for: the portal, the Team app (pwa) and the HR app. */
+export type Scope = 'portal' | 'pwa' | 'hr'
 export type BundleScope = 'portal' | 'pwa' | 'all'
 
 export interface RoleSummary {
@@ -54,10 +55,18 @@ export interface MatrixPermission {
   granted: boolean
 }
 
+/** GET /api/roles/:id/permissions — what one app really grants a role (backend lib/role-matrix-view). */
 export interface MatrixResponse {
   roleId: string
-  mode: 'matrix' | 'bundle' | 'inherited'
   scope: Scope
+  /** 'matrix' once the role has rows for this app; 'bundle' while it follows its bundles there. */
+  mode: 'matrix' | 'bundle'
+  /** Whether the role signs in to this app at all. */
+  appAccess: boolean
+  roleScopes: string[]
+  /** The role's bundles that apply in this app. */
+  bundleCount: number
+  isSystem: boolean
   permissions: MatrixPermission[]
 }
 
@@ -89,9 +98,18 @@ export const setRoleScopes = (id: string, scopes: string[]) =>
 export const getRolePermissions = (id: string, scope: Scope) =>
   api.get<MatrixResponse>(`/api/roles/${id}/permissions?scope=${scope}`)
 
-/** Replace a role's matrix for a scope. `permissions` are "module:action" strings. */
-export const setRolePermissions = (id: string, scope: Scope, permissions: string[]) =>
-  api.put(`/api/roles/${id}/permissions?scope=${scope}`, { permissions })
+/**
+ * Replace a role's matrix for an app. `permissions` are "module:action" strings; an empty list
+ * deletes the rows, so the role follows its bundles again. Refused for an app the role does not use.
+ * `expectedMode` is the mode the page was loaded in: when the role has been moved on or off the
+ * matrix since, the server saves nothing and answers 409 `ROLE_CHANGED`.
+ */
+export const setRolePermissions = (
+  id: string,
+  scope: Scope,
+  permissions: string[],
+  expectedMode: 'matrix' | 'bundle'
+) => api.put(`/api/roles/${id}/permissions?scope=${scope}`, { permissions, expectedMode })
 
 // ── Bundles ────────────────────────────────────────────────────────────────────
 

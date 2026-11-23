@@ -30,7 +30,26 @@ export interface BlockTimeConflict {
   appointment: AppointmentLike
 }
 
-const BLOCKING_STATUSES: ReadonlySet<string> = new Set(['scheduled', 'rescheduled', 'checked_in'])
+/**
+ * A visit blocks the doctor's time unless it is over. This is the server's rule, said the same way: it
+ * asks which visits are ACTIVE, meaning not terminal (`findActiveAppointmentConflict` in
+ * backend/src/lib/doctor-availability.ts: `notInArray(status, TERMINAL_APPOINTMENT_STATUSES)`, the list
+ * in backend/src/lib/appointment-status.ts). So `confirmed` (what a visit becomes once the patient
+ * answers Yes on the reminder link), `in_chair` and the two legacy statuses `booked` / `unconfirmed`
+ * block too: this list used to name only `scheduled`, `rescheduled` and `checked_in`, and blocking a
+ * day did not warn about the confirmed visits on it. `tests/unit/appointment-conflicts.test.ts` reads the
+ * two server files and fails if they drift from this.
+ */
+const NON_BLOCKING_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'no_show'])
+
+/**
+ * Does a visit in this status hold the doctor's time? Every status but an ended one, the rule above. The
+ * block time sheet and the visit details dialog both ask this (final-fix V-13: the dialog kept its own
+ * list of three and gave a confirmed visit no "overlaps a block" banner).
+ */
+export function blocksDoctorTime(status: string): boolean {
+  return !NON_BLOCKING_STATUSES.has(status)
+}
 
 /** Slot length assumed when an appointment row carries no `durationMinutes`. */
 export const DEFAULT_APPOINTMENT_MINUTES = 30
@@ -90,7 +109,7 @@ export function findAppointmentsInBlockTime(
   if (Number.isNaN(blockStart) || Number.isNaN(blockEnd)) return []
 
   return appointments
-    .filter((a) => a.doctorId === doctorId && BLOCKING_STATUSES.has(a.status))
+    .filter((a) => a.doctorId === doctorId && blocksDoctorTime(a.status))
     .filter((a) => {
       const range = appointmentRange(a)
       return range !== null && range.start < blockEnd && blockStart < range.end

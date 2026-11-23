@@ -10,7 +10,9 @@ const Checkbox = React.forwardRef<
   <CheckboxPrimitive.Root
     ref={ref}
     className={cn(
-      'grid place-content-center peer h-4 w-4 shrink-0 rounded-sm border border-primary ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground',
+      // The box is 16 px. The invisible pseudo-element (`after:`) is part of the button for the
+      // pointer and adds nothing to the layout: 24 px with a mouse, 44 px on a touch screen (UX-26).
+      "relative grid place-content-center peer h-4 w-4 shrink-0 rounded-sm border border-primary ring-offset-background after:absolute after:-inset-1 after:content-[''] pointer-coarse:after:-inset-3.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground",
       className
     )}
     {...props}

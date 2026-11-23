@@ -11,7 +11,15 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
+import {
+  isUnsaved,
+  photosAddedMessage,
+  snapshotOf,
+  UNSAVED_LABEL,
+  uploadedMessage,
+} from '@/features/integrations/lib/brand-assets'
 import {
   type BrandingConfig,
   type BrandingUploadKind,
@@ -46,6 +54,13 @@ const MAX_LOGIN_IMAGES = 6
  * one tab re-persists the other's fields as last loaded from the server.
  */
 type BrandingCardMode = 'info' | 'assets' | 'full'
+
+/** The Save button of each mode: the upload toast tells the person to press it (UX-16). */
+const SAVE_LABELS: Record<BrandingCardMode, string> = {
+  assets: 'Save brand assets',
+  info: 'Save clinic info',
+  full: 'Save branding',
+}
 
 const SOCIAL_FIELDS: Array<{ key: keyof BrandingConfig['social']; label: string }> = [
   { key: 'facebook', label: 'Facebook' },
@@ -130,17 +145,32 @@ function normalizeHex(val: string): string | null {
   return null
 }
 
-export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode } = {}) {
+export function BrandingConfigCard({
+  mode = 'full',
+  onDirtyChange,
+}: {
+  mode?: BrandingCardMode
+  /**
+   * Told whether the card holds changes that are not saved. The Settings page asks before it changes
+   * tab while this is true (the tab strip unmounts the card, and its pictures with it).
+   */
+  onDirtyChange?: (dirty: boolean) => void
+} = {}) {
   const showInfo = mode !== 'assets'
   const showAssets = mode !== 'info'
   const showColors = mode === 'full'
 
   const query = useApiQuery(queryKeys.settings.branding(), getBranding)
   const saveMutation = useApiMutation(saveBranding, {
-    invalidates: [queryKeys.settings.branding()],
+    // Both layers of the app's branding: the full config the signed-in shell reads and the
+    // public subset the sign-in and public pages read.
+    invalidates: [queryKeys.settings.branding(), queryKeys.settings.brandingPublic()],
   })
 
   const [data, setData] = useState<BrandingConfig | null>(null)
+  // What was last loaded or saved, as Save would send it: the card is "unsaved" while it differs.
+  const [saved, setSaved] = useState<string | null>(null)
+  const dirty = isUnsaved(saved, data)
   const loading = query.isLoading
   const saving = saveMutation.isPending
 
@@ -148,6 +178,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
   const [faviconUploading, setFaviconUploading] = useState(false)
   const [logoIconUploading, setLogoIconUploading] = useState(false)
   const [logoHorizontalUploading, setLogoHorizontalUploading] = useState(false)
+  const [logoHorizontalDarkUploading, setLogoHorizontalDarkUploading] = useState(false)
   const [portalLoginImageUploading, setPortalLoginImageUploading] = useState(false)
   const [pwaLoginImageUploading, setPwaLoginImageUploading] = useState(false)
 
@@ -155,6 +186,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
   const faviconInput = useRef<HTMLInputElement>(null)
   const logoIconInput = useRef<HTMLInputElement>(null)
   const logoHorizontalInput = useRef<HTMLInputElement>(null)
+  const logoHorizontalDarkInput = useRef<HTMLInputElement>(null)
   const portalLoginImageInput = useRef<HTMLInputElement>(null)
   const pwaLoginImageInput = useRef<HTMLInputElement>(null)
 
@@ -167,12 +199,32 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
   useEffect(() => {
     if (!query.data) return
     setData(query.data)
+    setSaved(snapshotOf(query.data))
     if (!hexInitialized.current) {
       setPrimaryHex(query.data.themeColor)
       setAccentHex(query.data.accentColor)
       hexInitialized.current = true
     }
   }, [query.data])
+
+  // Tell the page, so it can ask before the tab is changed; and say "false" when the card goes.
+  const onDirtyRef = useRef(onDirtyChange)
+  onDirtyRef.current = onDirtyChange
+  useEffect(() => {
+    onDirtyRef.current?.(dirty)
+  }, [dirty])
+  useEffect(() => () => onDirtyRef.current?.(false), [])
+
+  // Closing or reloading the tab with an upload nobody saved asks first (the browser's own question).
+  useEffect(() => {
+    if (!dirty) return
+    const ask = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', ask)
+    return () => window.removeEventListener('beforeunload', ask)
+  }, [dirty])
 
   const update = <K extends keyof BrandingConfig>(key: K, value: BrandingConfig[K]) => {
     if (!data) return
@@ -202,6 +254,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
     favicon: setFaviconUploading,
     'logo-icon': setLogoIconUploading,
     'logo-horizontal': setLogoHorizontalUploading,
+    'logo-horizontal-dark': setLogoHorizontalDarkUploading,
     'portal-login-image': setPortalLoginImageUploading,
     'pwa-login-image': setPwaLoginImageUploading,
   }
@@ -210,6 +263,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
     favicon: 'faviconUrl',
     'logo-icon': 'logoIconUrl',
     'logo-horizontal': 'logoHorizontalUrl',
+    'logo-horizontal-dark': 'logoHorizontalDarkUrl',
     'portal-login-image': 'portalLoginImageUrl',
     'pwa-login-image': 'pwaLoginImageUrl',
   }
@@ -222,7 +276,8 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
     if (res.success && res.data) {
       const url = `${res.data.url}?v=${Date.now()}`
       setData({ ...data, [fieldMap[kind]]: url })
-      toast.success(`${kind.replace(/-/g, ' ')} uploaded`)
+      // On screen, not live: say what it is called and what to press (UX-16).
+      toast.success(uploadedMessage(kind, SAVE_LABELS[mode]))
     } else {
       toast.error(res.error || 'Upload failed')
     }
@@ -254,7 +309,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
     if (!uploaded.length) return
     const next = [...current, ...uploaded]
     setData({ ...data, portalLoginImageUrls: next, portalLoginImageUrl: next[0] ?? null })
-    toast.success(uploaded.length === 1 ? 'Photo added' : `${uploaded.length} photos added`)
+    toast.success(photosAddedMessage(uploaded.length, SAVE_LABELS[mode]))
   }
 
   const setLoginImages = (next: string[]) => {
@@ -275,13 +330,10 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
 
   const handleSave = async () => {
     if (!data) return
-    if (data.smsSenderId.length > 11) {
-      toast.error('SMS Sender ID must be 11 characters or fewer')
-      return
-    }
     const phones = data.phones.map((p) => p.trim()).filter(Boolean)
     try {
       await saveMutation.mutateAsync({ ...data, phones })
+      setSaved(snapshotOf({ ...data, phones }))
       toast.success('Saved')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save')
@@ -301,21 +353,21 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
       ? {
           icon: <ImageIcon className="h-5 w-5" />,
           title: 'Brand Assets',
-          desc: 'Logos and login / background images used across the portal, PWA and login pages.',
-          saveLabel: 'Save brand assets',
+          desc: 'Logos and login / background images used across the portal, the patient app and login pages.',
+          saveLabel: SAVE_LABELS.assets,
         }
       : mode === 'info'
         ? {
             icon: <Building2 className="h-5 w-5" />,
             title: 'Clinic Info',
             desc: 'Clinic name, contact details, outbound sender identities, and social handles.',
-            saveLabel: 'Save clinic info',
+            saveLabel: SAVE_LABELS.info,
           }
         : {
             icon: <Palette className="h-5 w-5" />,
             title: 'Branding',
             desc: 'Clinic name, logos, colors, login image, contact info, and outbound settings.',
-            saveLabel: 'Save branding',
+            saveLabel: SAVE_LABELS.full,
           }
 
   return (
@@ -350,9 +402,12 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
                   id={`${idBase}-short`}
                   value={data.shortName}
                   onChange={(e) => update('shortName', e.target.value)}
-                  placeholder="Denel"
+                  placeholder="Denel Dental"
                 />
-                <p className="text-xs text-muted-foreground">Used in SMS bodies and compact UI.</p>
+                <p className="text-xs text-muted-foreground">
+                  Patient texts use this name, e.g. "Denel Dental: your code is …". Also shown where
+                  space is short.
+                </p>
               </div>
             </div>
           </section>
@@ -365,7 +420,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
               Logos
             </h3>
 
-            <div className="grid gap-6 md:grid-cols-2">
+            <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
               {/* Logo Icon */}
               <div className="space-y-2">
                 <Label>
@@ -422,16 +477,16 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
                 </div>
               </div>
 
-              {/* Logo Horizontal */}
+              {/* Logo Horizontal — light backgrounds */}
               <div className="space-y-2">
                 <Label>
-                  Logo Horizontal{' '}
+                  Logo Horizontal — light backgrounds{' '}
                   <span className="text-xs text-muted-foreground font-normal">
                     (SVG / PNG / WebP)
                   </span>
                 </Label>
                 <p className="text-xs text-muted-foreground">
-                  Wide mark — sidebar expanded, login pages.
+                  Wide mark for light backgrounds — the sidebar.
                 </p>
                 <div className="flex items-start gap-3">
                   <div className="flex h-12 w-[120px] shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-muted">
@@ -461,7 +516,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
                       disabled={logoHorizontalUploading}
                     >
                       <Upload className="mr-1.5 h-3.5 w-3.5" />
-                      {logoHorizontalUploading ? 'Uploading…' : 'Upload horizontal'}
+                      {logoHorizontalUploading ? 'Uploading…' : 'Upload light logo'}
                     </Button>
                     {data.logoHorizontalUrl && (
                       <Button
@@ -469,6 +524,66 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
                         variant="ghost"
                         size="sm"
                         onClick={() => update('logoHorizontalUrl', null)}
+                      >
+                        <X className="mr-1.5 h-3.5 w-3.5" />
+                        Remove
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Logo Horizontal — dark backgrounds */}
+              <div className="space-y-2">
+                <Label>
+                  Logo Horizontal — dark backgrounds{' '}
+                  <span className="text-xs text-muted-foreground font-normal">
+                    (SVG / PNG / WebP)
+                  </span>
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  Wide mark for dark backgrounds — the sign-in page and the kiosk. Leave it empty to
+                  use the built-in gold logo.
+                </p>
+                <div className="flex items-start gap-3">
+                  {/* Navy, like the sign-in panel, so the admin sees how the mark reads there. */}
+                  <div className="flex h-12 w-[120px] shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-[#24296A]">
+                    {data.logoHorizontalDarkUrl ? (
+                      <img
+                        src={data.logoHorizontalDarkUrl}
+                        alt="Horizontal (dark)"
+                        className="h-full w-full object-contain"
+                      />
+                    ) : (
+                      <span className="text-xs text-white/60">none</span>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <input
+                      ref={logoHorizontalDarkInput}
+                      type="file"
+                      accept=".svg,.png,.webp,image/svg+xml,image/png,image/webp"
+                      className="hidden"
+                      onChange={(e) =>
+                        handleUpload('logo-horizontal-dark', e.target.files?.[0] ?? null)
+                      }
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => logoHorizontalDarkInput.current?.click()}
+                      disabled={logoHorizontalDarkUploading}
+                    >
+                      <Upload className="mr-1.5 h-3.5 w-3.5" />
+                      {logoHorizontalDarkUploading ? 'Uploading…' : 'Upload dark logo'}
+                    </Button>
+                    {data.logoHorizontalDarkUrl && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => update('logoHorizontalDarkUrl', null)}
                       >
                         <X className="mr-1.5 h-3.5 w-3.5" />
                         Remove
@@ -615,7 +730,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
                       </Button>
                     )}
                     <p className="text-xs text-muted-foreground">
-                      Requires a PWA redeploy to take effect.
+                      The Team app and the patient app show it only after their next deploy.
                     </p>
                   </div>
                 </div>
@@ -846,7 +961,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
               {/* PWA */}
               <div className="space-y-3">
                 <p className="text-sm font-medium">
-                  PWA{' '}
+                  Patient app{' '}
                   <span className="text-xs text-muted-foreground font-normal">
                     (app.deneldental.com — falls back to built-in image)
                   </span>
@@ -857,7 +972,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
                       {data.pwaLoginImageUrl ? (
                         <img
                           src={data.pwaLoginImageUrl}
-                          alt="PWA login bg"
+                          alt="Patient app login background"
                           className="h-full w-full object-cover"
                           style={{ objectPosition: data.pwaLoginImagePosition }}
                         />
@@ -929,18 +1044,7 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
             <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
               Outbound channels
             </h3>
-            <div className="grid gap-4 md:grid-cols-3">
-              <div className="space-y-1.5">
-                <Label htmlFor={`${idBase}-sender`}>SMS Sender ID</Label>
-                <Input
-                  id={`${idBase}-sender`}
-                  value={data.smsSenderId}
-                  onChange={(e) => update('smsSenderId', e.target.value)}
-                  maxLength={11}
-                  placeholder="Denel"
-                />
-                <p className="text-xs text-muted-foreground">Max 11 chars.</p>
-              </div>
+            <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-1.5">
                 <Label htmlFor={`${idBase}-emailname`}>Email From — display</Label>
                 <Input
@@ -961,6 +1065,13 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
                 />
               </div>
             </div>
+            <p className="text-xs text-muted-foreground">
+              The name text messages come from is set on the{' '}
+              <Link to="/integrations/hubtel" className="underline underline-offset-2">
+                Hubtel page
+              </Link>
+              .
+            </p>
           </section>
         )}
 
@@ -1077,10 +1188,19 @@ export function BrandingConfigCard({ mode = 'full' }: { mode?: BrandingCardMode 
           </section>
         )}
 
-        <div className="flex items-center gap-2 pt-2 border-t">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pt-2 border-t">
           <Button onClick={handleSave} disabled={saving}>
             {saving ? 'Saving…' : header.saveLabel}
           </Button>
+          {/* In the page from the start and filled when something is unsaved, so it is announced
+              (a live region that appears with its text often is not). Amber-700: 4.5:1 on white. */}
+          <span
+            data-testid="unsaved-changes"
+            role="status"
+            className="text-sm font-medium text-amber-700 dark:text-amber-400"
+          >
+            {dirty ? UNSAVED_LABEL : ''}
+          </span>
           <p className="text-xs text-muted-foreground">Changes apply on the next page load.</p>
         </div>
       </CardContent>

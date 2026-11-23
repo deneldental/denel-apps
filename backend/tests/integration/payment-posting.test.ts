@@ -8,13 +8,21 @@
  * found the row, the loop never re-checked its status or balance.
  *
  * The fix: the loop now `lockInvoice`s each target and re-validates it is not
- * void, belongs to the same patient, and still has enough balance.
+ * void, belongs to the same patient, and still has enough balance. (Task 8.1: nor a
+ * draft, which has no AR entry for a payment to settle.)
  */
 
 import { describe, expect, it } from 'vitest'
+import { createEstimateDraft } from '../../src/lib/estimate-service'
 import { issueInvoice, voidInvoice } from '../../src/lib/invoice-service'
 import { createDraftPayment, postPayment } from '../../src/lib/payment-service'
-import { accountIdByCode, anyUserId, makeDraftInvoice, makePatient } from './_fixtures'
+import {
+  accountIdByCode,
+  anyUserId,
+  makeCatalogService,
+  makeDraftInvoice,
+  makePatient,
+} from './_fixtures'
 import { expectRejection, noDb } from './_setup'
 
 describe.skipIf(noDb)('postPayment — re-validates allocations at post time [M1]', () => {
@@ -95,5 +103,38 @@ describe.skipIf(noDb)('postPayment — re-validates allocations at post time [M1
       await postPayment(tx, second.payment.id, userId)
     }, /exceeds/i)
     expect(err.message).toMatch(/balance/i)
+  })
+
+  // Task 8.1: a doctor's estimate is a DRAFT invoice (no ledger entry, no AR), yet it carries a balance, so
+  // the draft-time checks let a payment through and Receive Payment listed it as payable. Posting then marked
+  // the estimate paid with no AR entry to settle: the cash was booked against a receivable that never existed.
+  it('refuses a draft invoice', async () => {
+    const err = await expectRejection(async (tx) => {
+      const userId = await anyUserId(tx)
+      const patientId = await makePatient(tx)
+      const svc = await makeCatalogService(tx, { userId, amount: 20000 })
+      const { invoice: draft } = await createEstimateDraft(
+        tx,
+        { patientId, lines: [{ serviceId: svc.serviceId }] },
+        userId
+      )
+      expect(draft.status).toBe('draft')
+      expect(draft.balance).toBe(20000)
+
+      const { payment } = await createDraftPayment(
+        tx,
+        {
+          patientId,
+          amount: 20000,
+          method: 'cash',
+          allocations: [{ targetType: 'invoice', targetId: draft.id, amount: 20000 }],
+        },
+        userId
+      )
+
+      // Pre-fix this posted, and the draft read "paid". It must be issued first.
+      await postPayment(tx, payment.id, userId)
+    }, /draft/i)
+    expect(err.message).toMatch(/issue/i)
   })
 })

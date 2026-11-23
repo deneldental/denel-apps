@@ -99,23 +99,25 @@ export function ReceiveStockSheet({
     })
   }, [open, defaultItemId])
 
-  // Dirty check
+  // Dirty check. The item the sheet was opened on (`defaultItemId`, from Restock) is where the first
+  // line starts, not something the person chose, so it is not "changed" on its own.
   const isDirty = useMemo(() => {
     const defaultLine = makeEmptyLine()
     const linesChanged =
       lines.length > 1 ||
       (lines.length === 1 &&
-        (lines[0].itemId !== defaultLine.itemId ||
+        (lines[0].itemId !== (defaultItemId ?? defaultLine.itemId) ||
           lines[0].qty !== defaultLine.qty ||
           lines[0].unitCost !== defaultLine.unitCost ||
           lines[0].locationId !== defaultLine.locationId ||
           lines[0].expiryDate !== defaultLine.expiryDate ||
           lines[0].lotNumber !== defaultLine.lotNumber))
     return linesChanged || supplierId !== '' || notes !== '' || paidNow || receiptFile !== null
-  }, [lines, supplierId, notes, paidNow, receiptFile])
+  }, [lines, defaultItemId, supplierId, notes, paidNow, receiptFile])
 
   function resetForm() {
-    setLines([makeEmptyLine()])
+    // Back to where the form starts: the item it is opened on, if it is opened on one.
+    setLines([{ ...makeEmptyLine(), itemId: defaultItemId ?? '' }])
     setSupplierId('')
     setNotes('')
     setPaidNow(false)
@@ -126,6 +128,7 @@ export function ReceiveStockSheet({
   }
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => {
       onOpenChange(false)

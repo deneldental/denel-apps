@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 import type { Expense } from '@/features/expenses/pages/columns'
 import { deleteExpense } from '@/lib/actions/expenses'
+import { useCan } from '@/lib/permissions-context'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import { DeleteConfirmationDialog } from '@/shared/components/ui/delete-confirmation-dialog'
@@ -40,6 +41,9 @@ export function ExpenseDetailContent({ expense, onDeleted, onEdited }: ExpenseDe
   const [showEditDialog, setShowEditDialog] = useState(false)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const { isAdmin } = usePermissions()
+  // `DELETE /api/expenses/:id` needs expenses:delete, which the front desk does not hold (it can log,
+  // view and edit, not delete): without it the red Delete is not offered, here as in the row menu.
+  const canDelete = useCan('expenses', 'delete')
 
   // M5.6 — lock state: an expense attached to a daily report is locked.
   // Receptionists see a disabled Edit button with a tooltip; admins can still
@@ -196,10 +200,12 @@ export function ExpenseDetailContent({ expense, onDeleted, onEdited }: ExpenseDe
             Edit
           </Button>
         )}
-        <Button variant="destructive" size="sm" onClick={() => setShowDeleteDialog(true)}>
-          <Trash2 className="mr-2 h-4 w-4" />
-          Delete
-        </Button>
+        {canDelete && (
+          <Button variant="destructive" size="sm" onClick={() => setShowDeleteDialog(true)}>
+            <Trash2 className="mr-2 h-4 w-4" />
+            Delete
+          </Button>
+        )}
       </div>
 
       {showEditDialog && (

@@ -1,8 +1,9 @@
 import { canSelfServiceApply, profileChangeRequestSchema } from '@denel/types'
 import { zValidator } from '@hono/zod-validator'
 import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, or, sql } from 'drizzle-orm'
-import { Hono } from 'hono'
+import { type Context, Hono } from 'hono'
 import { z } from 'zod'
+import { isDevEnvironment } from '../config/env'
 import { getDb } from '../db'
 import {
   breakfastAcknowledgements,
@@ -34,6 +35,8 @@ import {
   user,
 } from '../db/schema'
 import { getCredentialHash, setUserPassword } from '../lib/account-sessions'
+import { recordAuthAudit } from '../lib/auth-audit'
+import { recordAuthEvent } from '../lib/auth-events'
 import { getBranding } from '../lib/branding'
 import { buildEmployeeDataSheetHtml } from '../lib/employee-data-sheet'
 import { logError } from '../lib/logger'
@@ -43,12 +46,16 @@ import { checkPasswordPolicy, isSameAsCurrent } from '../lib/password-policy'
 import { handleGetSinglePayslipPdf } from '../lib/pdf-handlers'
 import { renderHtmlToPdf } from '../lib/pdf-render'
 import { sendPushToUsers } from '../lib/push'
+import { clientIp, createRateLimiter, requireClientIp } from '../lib/rate-limiter'
 import { getCurrentUser } from '../lib/rbac'
 import { OTP_GENERIC_ERROR, requestStaffOtp, verifyStaffOtp } from '../lib/staff-otp'
+import { findActiveStaffByPhone } from '../lib/staff-phone'
 import { revokeAllStaffDevices } from '../lib/staff-trusted-device'
 import { uploadToCategory } from '../lib/storage-router'
 import type { HonoEnv } from '../lib/types'
 import { uploadProfiles, validateUpload } from '../lib/upload-validation'
+import { formatPhoneNumber } from '../lib/utils/phone'
+import { resolveAppScope } from '../rbac/middleware/detectInterface'
 import {
   computeLeaveBalanceInternal,
   emptyDayRecord,
@@ -1610,10 +1617,37 @@ staffPortalApp.post('/profile/change-request', async (c) => {
 // Forgot Password — SMS OTP Flow (unauthenticated)
 // ---------------------------------------------------------------------------
 
+// The three routes below are unauthenticated. The per-person throttle in requestStaffOtp only
+// applies to a number that matches a person, so a number nobody has was never throttled, and each
+// call looked a number up. Nothing stood in front of them (audit 2, L2-10): 30 requests in 5
+// minutes from one address, across all three routes and whoever the number belongs to — the
+// sign-in request's own budget (routes/staff-auth.ts) — answered before any lookup. The address is
+// the trusted proxy's header only (requireClientIp): a request with none is refused, not put in
+// a bucket every other caller shares. Not applied in development.
+const FORGOT_PASSWORD_IP_LIMIT = 30
+const FORGOT_PASSWORD_WINDOW_MS = 5 * 60 * 1000
+const forgotPasswordIpLimiter = createRateLimiter({
+  max: FORGOT_PASSWORD_IP_LIMIT,
+  windowMs: FORGOT_PASSWORD_WINDOW_MS,
+})
+staffPortalApp.use('/forgot-password/*', async (c, next) => {
+  if (isDevEnvironment()) return next()
+  const resolved = requireClientIp(c)
+  const limit = resolved.ok
+    ? forgotPasswordIpLimiter.check(`forgot-password-ip:${resolved.ip}`)
+    : { allowed: false, retryAfterSec: 60 }
+  if (!limit.allowed) {
+    return c.json({ error: 'Too many requests. Please try again later.' }, 429, {
+      'Retry-After': String(limit.retryAfterSec),
+    })
+  }
+  return next()
+})
+
 /** Step 1: Request OTP — provide Phone Number, receive OTP via SMS */
 staffPortalApp.post('/forgot-password/request-otp', async (c) => {
   const body = await c.req.json().catch(() => ({}))
-  const phoneInput = body.phone?.trim()
+  const phoneInput = typeof body?.phone === 'string' ? body.phone.trim() : ''
 
   if (!phoneInput) {
     return c.json({ error: 'Phone number is required' }, 400)
@@ -1621,11 +1655,15 @@ staffPortalApp.post('/forgot-password/request-otp', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
 
-  const staffMember = await db.query.staff.findFirst({
-    where: eq(staff.phone, phoneInput),
-  })
+  // Task 4.8, fix round 1 — the Team app sign-in's rule (lib/staff-phone.ts): only an active,
+  // undeleted record with a login answers to a number. This looked the number up in every record,
+  // whatever its status, so a deactivated, suspended or deleted person was still texted a code: not
+  // a way back in (their sign-in is refused), but a text to someone who must not get one.
+  const found = await findActiveStaffByPhone(db, formatPhoneNumber(phoneInput))
+  const staffMember = found?.staff
 
-  // Always return success to avoid leaking whether the phone number exists
+  // Always return success to avoid leaking whether the phone number exists — or whether it
+  // belongs to someone deactivated: the same answer, and nothing made or sent.
   if (!staffMember?.phone) {
     return c.json({ success: true, message: 'If the phone number is valid, an OTP has been sent.' })
   }
@@ -1661,20 +1699,33 @@ async function credentialFingerprint(hash: string | null): Promise<string> {
     .join('')
 }
 
+/** The JSON body as an object; `{}` for `null`, a list, a bare value or text that is not JSON. */
+async function readObjectBody(c: Context<HonoEnv>): Promise<Record<string, unknown>> {
+  const parsed: unknown = await c.req.json().catch(() => null)
+  return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {}
+}
+
 /** Step 2: Verify OTP — returns an opaque otpToken for use in reset step */
 staffPortalApp.post('/forgot-password/verify-otp', async (c) => {
-  const body = await c.req.json().catch(() => ({}))
+  // `null`, a list or a body that is not JSON is the same as an empty one (final review R1-3):
+  // anyone can call this, and destructuring `null` is a 500 and a Sentry event per request.
+  const body = await readObjectBody(c)
   const { phone: phoneInput, code } = body
 
-  if (!phoneInput || !code) {
+  if (!phoneInput || !code || typeof code !== 'string') {
     return c.json({ error: 'Phone number and OTP code are required' }, 400)
   }
 
   const db = getDb(process.env.DATABASE_URL!)
 
-  const staffMember = await db.query.staff.findFirst({
-    where: eq(staff.phone, phoneInput),
-  })
+  // The same rule as step 1: only an active record with a login (a code sent before a deactivation
+  // cannot be used after it).
+  const staffMember =
+    typeof phoneInput === 'string'
+      ? (await findActiveStaffByPhone(db, formatPhoneNumber(phoneInput)))?.staff
+      : undefined
 
   // M1: one message for every failure below, so this step cannot be used to
   // tell a real phone number from an invented one. Step 1 of this flow is
@@ -1723,20 +1774,16 @@ staffPortalApp.post('/forgot-password/verify-otp', async (c) => {
 
 /** Step 3: Reset password using the token from Step 2 */
 staffPortalApp.post('/forgot-password/reset', async (c) => {
-  const body = await c.req.json()
+  const body = await readObjectBody(c)
   const { resetToken, newPassword } = body
 
-  if (!resetToken || !newPassword) {
+  if (
+    !resetToken ||
+    !newPassword ||
+    typeof resetToken !== 'string' ||
+    typeof newPassword !== 'string'
+  ) {
     return c.json({ error: 'resetToken and newPassword are required' }, 400)
-  }
-
-  // L9 — one shared policy. This route used to require 8 characters while
-  // staff-core required 10 and routes/users.ts deferred to Better Auth's
-  // default, so the strictest rule was decorative: the same account could be
-  // given a password another route would have refused.
-  const policy = checkPasswordPolicy(newPassword)
-  if (!policy.ok) {
-    return c.json({ error: policy.error }, 400)
   }
 
   // Verify the HMAC token
@@ -1756,7 +1803,9 @@ staffPortalApp.post('/forgot-password/reset', async (c) => {
       false,
       ['verify']
     )
-    const sigBytes = Uint8Array.from(sigHex.match(/.{2}/g)?.map((h: string) => parseInt(h, 16)))
+    const sigBytes = Uint8Array.from(
+      sigHex.match(/.{2}/g)?.map((h: string) => parseInt(h, 16)) ?? []
+    )
     const valid = await crypto.subtle.verify(
       'HMAC',
       key,
@@ -1778,8 +1827,20 @@ staffPortalApp.post('/forgot-password/reset', async (c) => {
     where: eq(staff.id, staffUuid),
   })
 
-  if (!staffMember?.userId) {
+  // A record deactivated, suspended or deleted after its code was checked sets no password: the
+  // same answer as for a record that does not exist (Task 4.8, fix round 1).
+  if (!staffMember?.userId || staffMember.status !== 'active' || staffMember.deletedAt) {
     return c.json({ error: 'Invalid request' }, 400)
+  }
+
+  // L9 — one shared policy. This route used to require 8 characters while
+  // staff-core required 10 and routes/users.ts deferred to Better Auth's
+  // default, so the strictest rule was decorative: the same account could be
+  // given a password another route would have refused. Checked once the account
+  // is known, so the password cannot contain its e-mail address either.
+  const policy = checkPasswordPolicy(newPassword, staffMember.email)
+  if (!policy.ok) {
+    return c.json({ error: policy.error }, 400)
   }
 
   // Single-use: the token carries a fingerprint of the password it was issued
@@ -1812,6 +1873,31 @@ staffPortalApp.post('/forgot-password/reset', async (c) => {
 
   // Password change also resets all device trust.
   await revokeAllStaffDevices(db, staffMember.id)
+
+  // P1-23 — a reset is a password change too, and leaves its record: the person as actor and
+  // entity, how it was proved, from where. Nobody is signed in here, so the audit middleware's
+  // generic row could only name a leftover session's owner; it is skipped. Neither write is awaited
+  // or can fail the reset (both swallow their own errors).
+  c.set('skipAudit', true)
+  void recordAuthAudit(db, {
+    action: 'password_reset',
+    userId: staffMember.userId,
+    name: staffMember.fullName,
+    appScope: resolveAppScope(c),
+    via: 'text code',
+    ipAddress: clientIp(c),
+    userAgent: c.req.header('User-Agent') ?? null,
+  })
+  recordAuthEvent({
+    event: 'password_reset_complete',
+    outcome: 'success',
+    userId: staffMember.userId,
+    identifier: staffMember.phone ?? staffMember.email ?? null,
+    appScope: resolveAppScope(c),
+    ipAddress: clientIp(c),
+    userAgent: c.req.header('User-Agent') ?? null,
+    detail: { via: 'text code' },
+  })
 
   return c.json({ success: true, message: 'Password has been reset successfully' })
 })

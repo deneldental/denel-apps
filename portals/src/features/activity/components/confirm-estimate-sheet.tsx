@@ -1,10 +1,12 @@
 import { CalendarClock, Loader2, Plus, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { listSpecialistDirectory, type SpecialistDirectoryEntry } from '@/lib/actions/specialists'
 import { confirmEstimate } from '@/lib/actions/worklist'
 import { api } from '@/lib/api-client'
 import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
+import { LineDoctorSelect } from '@/shared/components/line-doctor-select'
 import { PaymentMethodSelect } from '@/shared/components/payment-method-select'
 import { SheetFormLayout } from '@/shared/components/sheet-form-layout'
 import { Button } from '@/shared/components/ui/button'
@@ -13,6 +15,7 @@ import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { centsToInput, parseCurrency } from '@/shared/utils/currency'
+import { DoctorNote } from './doctor-note'
 import { ghs } from './shared'
 
 type PaymentSource = {
@@ -28,6 +31,8 @@ type InvoiceLine = {
   serviceName?: string | null
   quantity?: number
   lineTotal?: number | string | null
+  /** The doctor the line has (`specialists.id`): the visit's, unless the estimate named another. */
+  specialistId?: string | null
 }
 
 function newSource(method = 'cash'): PaymentSource {
@@ -70,13 +75,22 @@ export function ConfirmEstimateSheet({
   const [amountTyped, setAmountTyped] = useState(false)
 
   const [selectedLineIds, setSelectedLineIds] = useState<Set<string>>(new Set())
+  /**
+   * The lines whose doctor reception changed, line id → specialist id (null = no doctor). Only a line that
+   * differs from the doctor it came with is in here, and only these are sent; the server applies them
+   * before the invoice is issued, so the commission accrues for the doctor the line has then.
+   */
+  const [doctorEdits, setDoctorEdits] = useState<Record<string, string | null>>({})
 
   const { isSubmitting, submit } = useSubmitGuard()
   const [statusMessage, setStatusMessage] = useState<string | undefined>()
 
   const linesQuery = useApiQuery(
     queryKeys.invoices.detail(estimateInvoiceId || 'none'),
-    () => api.get<{ lines?: InvoiceLine[] }>(`/api/invoices/${estimateInvoiceId}`),
+    () =>
+      api.get<{ lines?: InvoiceLine[]; internalNote?: string | null }>(
+        `/api/invoices/${estimateInvoiceId}`
+      ),
     { enabled: open && !!estimateInvoiceId }
   )
   const lines = useMemo(
@@ -84,6 +98,21 @@ export function ConfirmEstimateSheet({
     [linesQuery.data]
   )
   const loadingLines = open && !!estimateInvoiceId && linesQuery.isLoading
+
+  // The doctors a line can be given to. Same key literal the other readers of the directory use.
+  const directoryQuery = useApiQuery<SpecialistDirectoryEntry[]>(
+    ['specialists', 'directory'] as const,
+    () => listSpecialistDirectory(),
+    { enabled: open && !!estimateInvoiceId }
+  )
+  const doctors = useMemo(
+    () =>
+      (Array.isArray(directoryQuery.data) ? directoryQuery.data : []).map((d) => ({
+        specialistId: d.id,
+        name: d.name,
+      })),
+    [directoryQuery.data]
+  )
 
   const walletQuery = useApiQuery(
     queryKeys.patients.balance(patientId || 'none'),
@@ -116,6 +145,7 @@ export function ConfirmEstimateSheet({
   // fetch for this invoice, or the sheet closing/clearing to no invoice).
   useEffect(() => {
     setSelectedLineIds(new Set(lines.map((l) => l.id)))
+    setDoctorEdits({})
   }, [lines])
 
   // Source inputs hold cedis TEXT; `parseCurrency` returns integer CENTS, the
@@ -160,6 +190,20 @@ export function ConfirmEstimateSheet({
     setSelectedLineIds(next)
   }
 
+  /** The doctor a line is shown with: the one reception chose, else the one it came with. */
+  const doctorOf = (line: InvoiceLine): string | null =>
+    line.id in doctorEdits ? doctorEdits[line.id] : (line.specialistId ?? null)
+
+  function changeDoctor(line: InvoiceLine, doctor: string | null) {
+    setDoctorEdits((prev) => {
+      const next = { ...prev }
+      // Back on the doctor the line came with: nothing to send for it.
+      if (doctor === (line.specialistId ?? null)) delete next[line.id]
+      else next[line.id] = doctor
+      return next
+    })
+  }
+
   async function handleConfirm() {
     setStatusMessage(undefined)
 
@@ -185,11 +229,18 @@ export function ConfirmEstimateSheet({
       return
     }
 
+    // The doctors reception changed, for the lines that are being issued: a line that was unticked is split
+    // off as it was, so a change to it is not sent.
+    const lineDoctors = Object.fromEntries(
+      Object.entries(doctorEdits).filter(([lineId]) => selectedLineIds.has(lineId))
+    )
+
     await submit(async () => {
       const res = await confirmEstimate(appointmentId, payments, {
         sendSms: takePayment && sendSms,
         // Only the ticked lines are issued; the server moves the rest to a new draft estimate.
         acceptedLineItemIds,
+        ...(Object.keys(lineDoctors).length > 0 ? { lineDoctors } : {}),
       })
 
       if (!res.success) {
@@ -219,7 +270,6 @@ export function ConfirmEstimateSheet({
               paymentMethod: data.method,
               description: paymentDescription,
               paymentType: 'one-time',
-              appointmentDate: new Date(),
             })
           }
         } catch (error) {
@@ -246,6 +296,9 @@ export function ConfirmEstimateSheet({
       statusMessage={statusMessage}
     >
       <div className="space-y-4">
+        {/* What the doctor wrote on the estimate, for reception to read before it is issued. */}
+        <DoctorNote note={linesQuery.data?.internalNote} />
+
         {loadingLines ? (
           <div className="flex justify-center p-4">
             <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
@@ -254,18 +307,29 @@ export function ConfirmEstimateSheet({
           <div className="space-y-2 rounded-md border p-3">
             <h4 className="text-sm font-semibold text-muted-foreground mb-2">Estimate Items</h4>
             {lines.map((l) => (
-              <label key={l.id} className="flex items-start gap-3 cursor-pointer py-1">
-                <Checkbox
-                  checked={selectedLineIds.has(l.id)}
-                  onCheckedChange={(c) => toggleLine(l.id, c === true)}
-                  className="mt-1"
-                />
-                <div className="flex-1 text-sm">
-                  <p className="font-medium">{l.description || l.serviceName}</p>
-                  <p className="text-xs text-muted-foreground">Qty: {l.quantity}</p>
+              <div key={l.id} className="py-1">
+                <label className="flex items-start gap-3 cursor-pointer">
+                  <Checkbox
+                    checked={selectedLineIds.has(l.id)}
+                    onCheckedChange={(c) => toggleLine(l.id, c === true)}
+                    className="mt-1"
+                  />
+                  <div className="flex-1 text-sm">
+                    <p className="font-medium">{l.description || l.serviceName}</p>
+                    <p className="text-xs text-muted-foreground">Qty: {l.quantity}</p>
+                  </div>
+                  <div className="text-sm font-medium">{ghs(Number(l.lineTotal))}</div>
+                </label>
+                {/* Not inside the label: choosing a doctor must not tick or untick the line. */}
+                <div className="ml-7 mt-1 max-w-xs">
+                  <LineDoctorSelect
+                    label={`Doctor for ${l.description || l.serviceName}`}
+                    value={doctorOf(l)}
+                    onChange={(doctor) => changeDoctor(l, doctor ?? null)}
+                    doctors={doctors}
+                  />
                 </div>
-                <div className="text-sm font-medium">{ghs(Number(l.lineTotal))}</div>
-              </label>
+              </div>
             ))}
           </div>
         ) : null}

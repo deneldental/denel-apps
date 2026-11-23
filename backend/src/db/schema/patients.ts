@@ -159,8 +159,15 @@ export const walletTransactions = pgTable('wallet_transactions', {
     .references(() => patients.id, { onDelete: 'cascade' }), // Denormalized for fast patient queries
   type: text('type').notNull(), // 'credit' | 'debit'
   amount: integer('amount').notNull(),
-  sourceType: text('sourceType').notNull(), // 'payment' | 'invoice_charge' | 'adjustment' | 'refund'
-  sourceId: uuid('sourceId'), // paymentId or invoiceId
+  // What wrote the row: 'payment' (a wallet payment's draw, and the unapplied credit an overpayment leaves),
+  // 'refund' (a refund paid out of the wallet, and the debit of a non-wallet payment's reversal),
+  // 'credit_note' (the excess a credit note returns to the wallet, and its void), 'invoice_charge' (credit
+  // applied to an invoice), 'adjustment' (a manual credit: the only value the statement counts as a line),
+  // 'insurance' (a reconciliation entry's credit, and its reversal) and 'payment_reversal' (the credit a
+  // reversed wallet-method payment gives back).
+  sourceType: text('sourceType').notNull(),
+  // The payment, invoice or credit note the row came from; none for an adjustment or an insurance entry.
+  sourceId: uuid('sourceId'),
   description: text('description').notNull(),
   balanceBefore: integer('balanceBefore').notNull(), // Immutable snapshot
   balanceAfter: integer('balanceAfter').notNull(), // Immutable snapshot
@@ -189,9 +196,15 @@ export const patientTimeline = pgTable('patient_timeline', {
 })
 
 // ── Patient Balances (Phase 2) ──────────────────────────────────────────────
-// Materialized AR + deposit balance per patient. Maintained by patient-ar-service
-// on every invoice/payment/credit-note posting. Always equals the GL control
-// account total — checked by `runHealthCheck`.
+// Materialized AR balance per patient (`ar_balance`). Maintained by patient-ar-service
+// on every invoice/payment/credit-note posting; equals the GL 1200 control account
+// total — checked by `runHealthCheck`.
+//
+// `deposit_balance` is NOT patient credit. No caller of `applyDelta` ever passes a
+// deposit delta (only `recomputeFromLedger` fills the column), and nothing reads it:
+// patient credit is the wallet (`patient_wallets.creditBalance`, with its
+// `wallet_transactions`), the sub-ledger of GL 2200 (P2-41). The column stays for the
+// old image and for `recomputeFromLedger`.
 
 export const patientBalances = pgTable('patient_balances', {
   patientId: uuid('patient_id')

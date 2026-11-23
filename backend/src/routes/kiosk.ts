@@ -21,10 +21,10 @@ import {
   specialists,
   staff,
   user,
-  userScopes,
   xrayRecords,
   xrayTypes,
 } from '../db/schema'
+import { isAccountDisabled } from '../lib/account-sessions'
 import { createAuditLog } from '../lib/audit'
 import { issueUserSession } from '../lib/issue-session'
 import {
@@ -36,21 +36,27 @@ import {
   verifyPin,
   verifySession,
 } from '../lib/kiosk-crypto'
-import { logError } from '../lib/logger'
+import { logError, logWarn } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { normalizeEmail } from '../lib/normalize-email'
-import { createRateLimiter } from '../lib/rate-limiter'
+import { isUniqueViolation } from '../lib/pg-errors'
+import { clientIp, createRateLimiter } from '../lib/rate-limiter'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { clearStaffSession } from '../lib/staff-session'
 import { uploadToCategory } from '../lib/storage-router'
 import type { HonoEnv } from '../lib/types'
 import { uploadProfiles, validateUpload } from '../lib/upload-validation'
+import { PermissionEngine } from '../rbac/engine/PermissionEngine'
 
 export const kioskApp = new Hono<HonoEnv>()
 
 const MODULE = MODULES.ACCESS_MANAGEMENT
 const PAIRING_TTL_MS = 15 * 60 * 1000
 const VALID_SURFACES = new Set(['xrays', 'consents', 'clinical', 'doctor_station', 'dashboard']) // §9.9 + §18.4 + doctor kiosk
+// The stations that, once unlocked, send the person on to the portal with the session the unlock
+// makes. That session is useless without the portal scope, so these refuse the unlock unless the
+// login holds it on its own entitlement (the x-ray and consent stations stay inside the kiosk).
+const PORTAL_HANDOFF_SURFACES = new Set(['clinical', 'doctor_station', 'dashboard'])
 const PIN_RE = /^\d{6}$/ // 6-digit minimum given the low-entropy threat model
 
 const DEVICE_COOKIE = 'kiosk_device'
@@ -494,6 +500,66 @@ kioskApp.get('/operators', async (c) => {
   }
 })
 
+type Tx = Parameters<Parameters<ReturnType<typeof getDb>['transaction']>[0]>[0]
+
+/**
+ * Make sure the operator's staff record has a login — the ONE place one is made (audit sec-3). The
+ * unlock used to make it on the first PIN entry and then rewrite its role, name and portal scope on
+ * every entry after; it writes nothing now, so a person with no login gets theirs here, when an
+ * administrator provisions (or re-saves) them as an operator.
+ *
+ * A person who already has a login keeps it exactly as it is: no role, no scope row, no rename —
+ * what that login may do is decided in Access Management, not by a PIN. A new login gets the
+ * doctor role only for an active specialist; anyone else's has no role (the x-ray and consent
+ * stations need none). It has no password: nobody can sign in with it, only a kiosk hand-off can
+ * make a session for it.
+ *
+ * Only for a staff record that is active and not deleted (final review R1-8): a login made for a
+ * deactivated or deleted person is never suspended by the paths that cut logins off, and could be
+ * given a password by the e-mailed reset link. The route turns the refusal into a sentence.
+ */
+class OperatorStaffNotActiveError extends Error {}
+
+async function ensureOperatorLogin(tx: Tx, staffId: string): Promise<string | null> {
+  const [st] = await tx
+    .select({
+      id: staff.id,
+      fullName: staff.fullName,
+      email: staff.email,
+      userId: staff.userId,
+      status: staff.status,
+      deletedAt: staff.deletedAt,
+    })
+    .from(staff)
+    .where(eq(staff.id, staffId))
+    .limit(1)
+  if (!st || st.userId) return null
+  if (st.status !== 'active' || st.deletedAt) throw new OperatorStaffNotActiveError()
+
+  const [specialist] = await tx
+    .select({ id: specialists.id })
+    .from(specialists)
+    .where(and(eq(specialists.staffId, st.id), eq(specialists.isActive, true)))
+    .limit(1)
+
+  const loginId = `kiosk-user-${st.id}`
+  const now = new Date()
+  await tx
+    .insert(user)
+    .values({
+      id: loginId,
+      name: st.fullName,
+      email: normalizeEmail(st.email || `kiosk-${st.id}@framada.local`),
+      emailVerified: true,
+      ...(specialist ? { role: 'doctor', roleId: 'doctor' } : {}),
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoNothing({ target: user.id })
+  await tx.update(staff).set({ userId: loginId }).where(eq(staff.id, st.id))
+  return loginId
+}
+
 // PUT /operators/:staffId — set / reset a staff member's kiosk PIN + capabilities / status.
 kioskApp.put('/operators/:staffId', async (c) => {
   const user = await getCurrentUser(c)
@@ -526,10 +592,15 @@ kioskApp.put('/operators/:staffId', async (c) => {
         return c.json({ error: 'Capabilities are required' }, 400)
       }
       const pinHash = hashPin(pin)
-      const [op] = await db
-        .insert(kioskOperators)
-        .values({ staffId, pinHash, capabilities, isActive: true })
-        .returning({ id: kioskOperators.id, staffId: kioskOperators.staffId })
+      // The operator and the login they need are made together or not at all.
+      const { op, createdLogin } = await db.transaction(async (tx) => {
+        const createdLogin = await ensureOperatorLogin(tx, staffId)
+        const [created] = await tx
+          .insert(kioskOperators)
+          .values({ staffId, pinHash, capabilities, isActive: true })
+          .returning({ id: kioskOperators.id, staffId: kioskOperators.staffId })
+        return { op: created, createdLogin }
+      })
 
       await createAuditLog(db, {
         userId: user.id,
@@ -537,6 +608,7 @@ kioskApp.put('/operators/:staffId', async (c) => {
         module: 'access_management',
         entityId: staffId,
         entityName: `Set kiosk PIN for staff ${staffId}`,
+        changes: createdLogin ? { createdLogin } : null,
       })
       c.set('skipAudit', true)
       return c.json({ success: true, data: op })
@@ -568,11 +640,18 @@ kioskApp.put('/operators/:staffId', async (c) => {
       updateValues.isActive = Boolean(body.isActive)
     }
 
-    const [op] = await db
-      .update(kioskOperators)
-      .set(updateValues)
-      .where(eq(kioskOperators.staffId, staffId))
-      .returning({ id: kioskOperators.id, staffId: kioskOperators.staffId })
+    // An operator who is (still) active and was provisioned before logins moved here gets theirs on
+    // this save; switching an operator off makes nothing.
+    const staysActive = body.isActive === undefined ? existing.isActive : Boolean(body.isActive)
+    const { op, createdLogin } = await db.transaction(async (tx) => {
+      const createdLogin = staysActive ? await ensureOperatorLogin(tx, staffId) : null
+      const [updated] = await tx
+        .update(kioskOperators)
+        .set(updateValues)
+        .where(eq(kioskOperators.staffId, staffId))
+        .returning({ id: kioskOperators.id, staffId: kioskOperators.staffId })
+      return { op: updated, createdLogin }
+    })
 
     await createAuditLog(db, {
       userId: user.id,
@@ -580,10 +659,18 @@ kioskApp.put('/operators/:staffId', async (c) => {
       module: 'access_management',
       entityId: staffId,
       entityName: `Updated kiosk operator for staff ${staffId}`,
+      changes: createdLogin ? { createdLogin } : null,
     })
     c.set('skipAudit', true)
     return c.json({ success: true, data: op })
   } catch (error: unknown) {
+    if (error instanceof OperatorStaffNotActiveError) {
+      return c.json({ error: 'This staff member is not active.' }, 400)
+    }
+    // The login this save would make takes the staff record's e-mail, and another login has it.
+    if (isUniqueViolation(error, 'user_email_unique')) {
+      return c.json({ error: 'That email already belongs to another login.' }, 409)
+    }
     logError(error, { context: '[kiosk] set operator pin' })
     return c.json({ error: 'Failed to set operator PIN' }, 500)
   }
@@ -679,7 +766,7 @@ kioskApp.post('/pair', async (c) => {
         module: 'access_management',
         entityId: device.id,
         entityName: `Kiosk device paired: ${device.label} (${device.surface})`,
-        ipAddress: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for'),
+        ipAddress: clientIp(c),
         userAgent: c.req.header('user-agent'),
       })
     }
@@ -786,20 +873,24 @@ kioskApp.post('/session', async (c) => {
       verifyPin(pin, DUMMY_PIN_HASH) // equalise timing — no operator-validity oracle
       return { kind: 'invalid' as const }
     }
-    // Staff lifecycle gates kiosk access — terminated/suspended staff can't operate.
+    // Staff lifecycle gates kiosk access — terminated/suspended staff can't operate — and so does
+    // the LOGIN's suspension (audit sec-3): a person deactivated only as a specialist has a banned
+    // login and a staff record that is still active, and used to walk straight in with a PIN.
     const [st] = await tx
       .select({
         id: staff.id,
         fullName: staff.fullName,
         userId: staff.userId,
-        email: staff.email,
         status: staff.status,
         deletedAt: staff.deletedAt,
+        banned: user.banned,
+        banExpires: user.banExpires,
       })
       .from(staff)
+      .leftJoin(user, eq(user.id, staff.userId))
       .where(eq(staff.id, op.staffId))
       .limit(1)
-    if (!st || st.status !== 'active' || st.deletedAt) {
+    if (!st || st.status !== 'active' || st.deletedAt || isAccountDisabled(st)) {
       verifyPin(pin, DUMMY_PIN_HASH)
       return { kind: 'invalid' as const }
     }
@@ -849,55 +940,11 @@ kioskApp.post('/session', async (c) => {
     const displayName = `${title} ${rawName}`
     const operatorType = isDoctor ? ('doctor' as const) : ('dental_technician' as const)
 
-    // Ensure staff has a linked user account for portal / RBAC resolution
-    let targetUserId = st.userId
-    if (!targetUserId) {
-      const generatedId = `kiosk-user-${st.id}`
-      const userEmail = normalizeEmail(st.email || `kiosk-${st.id}@framada.local`)
-      const [createdUser] = await tx
-        .insert(user)
-        .values({
-          id: generatedId,
-          name: displayName,
-          email: userEmail,
-          emailVerified: true,
-          role: 'doctor',
-          roleId: 'doctor',
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: user.id,
-          set: { name: displayName, roleId: 'doctor', role: 'doctor', updatedAt: new Date() },
-        })
-        .returning({ id: user.id })
-      targetUserId = createdUser.id
-      await tx.update(staff).set({ userId: targetUserId }).where(eq(staff.id, st.id))
-    } else {
-      // Ensure existing user has role and roleId assigned for RBAC
-      await tx
-        .update(user)
-        .set({
-          name: displayName,
-          role: sql`COALESCE(${user.role}, 'doctor')`,
-          roleId: sql`COALESCE(${user.roleId}, 'doctor')`,
-          updatedAt: new Date(),
-        })
-        .where(eq(user.id, targetUserId))
-    }
-
-    // Ensure user has portal scope granted in user_scopes
-    await tx
-      .insert(userScopes)
-      .values({
-        userId: targetUserId,
-        interfaceScope: 'portal',
-        granted: true,
-      })
-      .onConflictDoUpdate({
-        target: [userScopes.userId, userScopes.interfaceScope],
-        set: { granted: true, updatedAt: new Date() },
-      })
+    // The unlock WRITES NOTHING to the person's login (audit sec-3). It used to rename the login to
+    // "Dr. …", give a login with no role the doctor role (COALESCE) and set user_scopes(portal) =
+    // granted on EVERY unlock — over a role or a revocation an administrator had decided. What an
+    // operator needs is made once, where the operator is provisioned (PUT /operators/:staffId).
+    const targetUserId = st.userId
 
     // Success — clear the counter.
     await tx
@@ -924,6 +971,26 @@ kioskApp.post('/session', async (c) => {
   }
 
   const { op, caps, targetUserId, displayName, title, operatorType, specialty } = outcome
+
+  // A station that hands the person over to the portal needs a login that holds the portal scope on
+  // its own entitlement — its role's scopes and its own exceptions, a revocation included. The
+  // unlock used to GRANT the scope here; it refuses now, with the same uniform 401 (audit sec-3).
+  // Checked after the PIN, so it tells nobody anything about an operator they have no PIN for.
+  if (PORTAL_HANDOFF_SURFACES.has(device.surface)) {
+    const entitled = targetUserId
+      ? await new PermissionEngine(db).checkScope(targetUserId, 'portal')
+      : false
+    if (!entitled) {
+      // The answer stays uniform, but the person who typed a RIGHT PIN and is refused leaves a trace
+      // for the administrator to find (final review R1-9). No name, number or e-mail in it.
+      logWarn('[kiosk] hand-off refused: the operator login lacks the portal scope', {
+        operatorId: op.id,
+        surface: device.surface,
+      })
+      return c.json({ error: 'Invalid operator or PIN' }, 401)
+    }
+  }
+
   const exp = Date.now() + SESSION_TTL_MS
   const token = signSession({
     deviceId: device.id,
@@ -969,7 +1036,7 @@ kioskApp.post('/session', async (c) => {
         displayName,
         operatorType,
       },
-      ipAddress: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for'),
+      ipAddress: clientIp(c),
       userAgent: c.req.header('user-agent'),
     })
   }
@@ -988,14 +1055,19 @@ kioskApp.post('/session', async (c) => {
         operatorType,
         specialty,
       },
-      user: {
-        id: targetUserId,
-        name: displayName,
-        displayName,
-        title,
-        role: 'doctor',
-        operatorType,
-      },
+      // A person with no login has none to name; the station's own session is all they get.
+      ...(targetUserId
+        ? {
+            user: {
+              id: targetUserId,
+              name: displayName,
+              displayName,
+              title,
+              role: 'doctor',
+              operatorType,
+            },
+          }
+        : {}),
     },
   })
 })
@@ -1200,13 +1272,22 @@ export async function verifyKioskSession(c: Context<HonoEnv>, requiredSurface: s
   if (!op) return null
   // Stale session: operator epoch advanced (PIN reset / capability change / disable).
   if (op.sessionEpoch !== claims.epoch) return null
-  // Staff lifecycle gates kiosk access (terminated/suspended staff cannot operate).
+  // Staff lifecycle gates kiosk access (terminated/suspended staff cannot operate), and so does the
+  // LOGIN's suspension (audit sec-3): a person deactivated only as a specialist keeps an active
+  // staff record, so a session they already held would otherwise live out its 15 minutes — and be
+  // renewed by the next unlock.
   const [st] = await db
-    .select({ status: staff.status, deletedAt: staff.deletedAt })
+    .select({
+      status: staff.status,
+      deletedAt: staff.deletedAt,
+      banned: user.banned,
+      banExpires: user.banExpires,
+    })
     .from(staff)
+    .leftJoin(user, eq(user.id, staff.userId))
     .where(eq(staff.id, op.staffId))
     .limit(1)
-  if (!st || st.status !== 'active' || st.deletedAt) return null
+  if (!st || st.status !== 'active' || st.deletedAt || isAccountDisabled(st)) return null
 
   const capabilities = surfaceCaps(op, requiredSurface)
   // Operator no longer provisioned for this surface -> terminate the session.

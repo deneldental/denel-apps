@@ -405,6 +405,7 @@ function EditRuleSheet({
   const isDirty = custom !== (rule?.filterCustom ?? '') || enabled !== (rule?.enabled ?? false)
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open: !!rule,
     isDirty,
     onClose,
   })

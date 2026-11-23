@@ -42,6 +42,7 @@ import {
   TableRow,
 } from '@/shared/components/ui/table'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { surfaceApiWarning } from '@/shared/lib/api-error'
 
 interface LabCase {
   id: string
@@ -117,8 +118,9 @@ export default function LabCaseDetailPage() {
 
   // Re-seed the editable fields whenever the case's own values change —
   // initial load, or after a successful submit's refetch. Keyed on those values,
-  // not on the whole object: the case carries the patient's photo, whose link is
-  // re-signed every 15 minutes, and that must not wipe what is being typed.
+  // not on the whole object: every refetch hands back a new object (the case used to
+  // carry the patient's photo, whose link is re-signed every 15 minutes), and that
+  // must not wipe what is being typed.
   const seedId = caseQuery.data?.id
   const seedStatus = caseQuery.data?.status
   const seedNotes = caseQuery.data?.notes ?? ''
@@ -133,7 +135,12 @@ export default function LabCaseDetailPage() {
   }, [seedId, seedStatus, seedNotes, seedDelayReason, seedReturn])
 
   const updateCaseMutation = useApiMutation(
-    (updates: Record<string, unknown>) => updateLabCase(id as string, updates),
+    async (updates: Record<string, unknown>) => {
+      const res = await updateLabCase(id as string, updates)
+      // Saved, but a closed accounting month may have stopped the cost reaching the books.
+      surfaceApiWarning(res)
+      return res
+    },
     { invalidates: [CASE_KEY] }
   )
 

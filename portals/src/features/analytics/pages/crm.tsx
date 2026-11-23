@@ -108,7 +108,7 @@ export default function CrmAnalyticsPage({ printMode = false }: { printMode?: bo
         <header>
           <h1 className="text-2xl font-bold tracking-tight">CRM</h1>
           <p className="text-sm text-muted-foreground mt-1">
-            Recare adherence, campaign volume, channel mix, PWA engagement.
+            Recare adherence, campaign volume, channel mix, patient app engagement.
           </p>
         </header>
         {loading || !data ? (
@@ -128,7 +128,7 @@ export default function CrmAnalyticsPage({ printMode = false }: { printMode?: bo
               <ChannelsSection data={data} />
             </section>
             <section className="flex flex-col gap-3">
-              <h2 className="text-xl font-semibold border-b pb-1">PWA engagement</h2>
+              <h2 className="text-xl font-semibold border-b pb-1">Patient app engagement</h2>
               <PwaSection data={data} />
             </section>
           </>
@@ -142,7 +142,7 @@ export default function CrmAnalyticsPage({ printMode = false }: { printMode?: bo
       <header>
         <h1 className="text-2xl font-bold tracking-tight">CRM</h1>
         <p className="text-sm text-muted-foreground mt-1">
-          Patient communications, recare adherence, and PWA engagement.
+          Patient communications, recare adherence, and patient app engagement.
         </p>
       </header>
 
@@ -157,7 +157,7 @@ export default function CrmAnalyticsPage({ printMode = false }: { printMode?: bo
           <TabsTrigger value="recare">Recare</TabsTrigger>
           <TabsTrigger value="campaigns">Campaigns</TabsTrigger>
           <TabsTrigger value="channels">Channels</TabsTrigger>
-          <TabsTrigger value="pwa">PWA</TabsTrigger>
+          <TabsTrigger value="pwa">Patient app</TabsTrigger>
         </TabsList>
         <TabsContent value="recare" className="space-y-4">
           {loading || !data ? <PageLoader /> : <RecareSection data={data} />}
@@ -391,7 +391,7 @@ function PwaSection({ data }: { data: CrmAnalytics }) {
     <>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Tile label="Total patients" value={String(data.pwaFunnel[0]?.count ?? 0)} icon={Users} />
-        <Tile label="PWA enabled" value={String(data.tiles.pwaEnabled)} icon={Smartphone} />
+        <Tile label="Patient app enabled" value={String(data.tiles.pwaEnabled)} icon={Smartphone} />
         <Tile
           label="Enable rate"
           value={`${data.tiles.pwaEnableRatePct}%`}
@@ -407,7 +407,7 @@ function PwaSection({ data }: { data: CrmAnalytics }) {
         />
       </div>
 
-      <SectionCard title="PWA activation funnel">
+      <SectionCard title="Patient app activation funnel">
         <ResponsiveContainer width="100%" height={240}>
           <FunnelChart>
             <Tooltip />

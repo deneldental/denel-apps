@@ -150,7 +150,9 @@ export interface LabCase {
   notes: string | null
   createdAt: string
   updatedAt: string
-  patient?: { id: string; name: string; patientId: string | null } | null
+  // What a lab case read carries of its patient and vendor: named columns only (the server's
+  // `LAB_CASE_PATIENT_COLUMNS` / `LAB_CASE_VENDOR_COLUMNS`), not the whole rows.
+  patient?: { id: string; name: string; phone?: string | null } | null
   vendor?: { id: string; name: string; type: VendorType }
   photos?: LabCasePhoto[]
 }

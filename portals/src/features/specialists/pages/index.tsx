@@ -3,13 +3,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, Stethoscope } from 'lucide-react'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { toast } from 'sonner'
 import { AddSpecialistSheet } from '@/features/specialists/components/add-specialist-sheet'
+import { useSpecialtyLabel } from '@/features/specialists/specialty-label'
 import { listSpecialists } from '@/lib/actions/specialists'
 import { useCan } from '@/lib/permissions-context'
 import { queryKeys } from '@/lib/query-keys'
 import { cn } from '@/lib/utils'
 import { EmptyState } from '@/shared/components/empty-state'
+import { LoadFailedNotice } from '@/shared/components/load-failed-notice'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -43,6 +44,7 @@ export default function SpecialistsPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [addOpen, setAddOpen] = useState(false)
+  const specialtyName = useSpecialtyLabel()
   // Same gate the backend enforces on POST /api/specialists.
   const canCreate = useCan(MODULES.SPECIALISTS, ACTIONS.CREATE)
 
@@ -51,7 +53,13 @@ export default function SpecialistsPage() {
   // open is a dead end.
   const [showInactive, setShowInactive] = useState(false)
 
-  const { data: rows = [], isLoading } = useQuery({
+  const {
+    data: rows = [],
+    isLoading,
+    isError,
+    isFetching,
+    refetch,
+  } = useQuery({
     // Separate key when inactive rows are included — other screens share
     // `list()` and must keep seeing active specialists only.
     queryKey: showInactive
@@ -59,7 +67,9 @@ export default function SpecialistsPage() {
       : queryKeys.specialists.list(),
     queryFn: async () => {
       const res = await listSpecialists({ includeInactive: showInactive })
-      if (res.error) toast.error(res.error)
+      // A failed read throws, so the page says so (with Try again) instead of showing "No
+      // specialists yet" as if the clinic had no doctors (UX-6).
+      if (!res.success) throw new Error(res.error || 'Could not load the specialists.')
       return res.data
     },
   })
@@ -74,7 +84,8 @@ export default function SpecialistsPage() {
           <h1 className="text-2xl font-semibold">Specialists</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Every clinical provider. Internal specialists work for the clinic and can hold a portal
-            login; external specialists are visiting providers paid on commission.
+            login; external specialists are visiting providers. All specialists are paid commission
+            on the services they perform.
             {rows.length > 0 && (
               <>
                 {' '}
@@ -111,6 +122,12 @@ export default function SpecialistsPage() {
         <CardContent className="pt-6">
           {isLoading ? (
             <p className="text-sm text-muted-foreground">Loading…</p>
+          ) : isError ? (
+            <LoadFailedNotice
+              message="Could not load the specialists."
+              onRetry={() => void refetch()}
+              retrying={isFetching}
+            />
           ) : rows.length === 0 ? (
             <EmptyState
               icon={Stethoscope}
@@ -151,7 +168,7 @@ export default function SpecialistsPage() {
                         <div className="min-w-0">
                           <p className="truncate font-medium">{r.name}</p>
                           <p className="truncate text-xs italic text-muted-foreground">
-                            {r.specialty || 'Specialisation not set'}
+                            {specialtyName(r.specialty) ?? 'Specialisation not set'}
                           </p>
                         </div>
                       </div>
@@ -174,7 +191,8 @@ export default function SpecialistsPage() {
                       {r.defaultCommissionRate > 0 ? (
                         `${r.defaultCommissionRate}%`
                       ) : (
-                        <span className="italic text-muted-foreground">none</span>
+                        // A 0 default still earns at the rates services set for them.
+                        <span className="italic text-muted-foreground">no default</span>
                       )}
                     </TableCell>
                     <TableCell>

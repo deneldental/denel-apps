@@ -323,6 +323,31 @@ describe('what the sheet sends', () => {
     await waitFor(() => expect(createStandaloneEstimate).toHaveBeenCalledTimes(1))
     expect(vi.mocked(createStandaloneEstimate).mock.calls[0][0]).toBe('pat-9')
   })
+
+  // Task 8.15 (X2): the doctor's day-sheet opened the sheet with the visit and the patient's NAME but no
+  // patient id, so the Patient box asked for a patient the visit already had — and a patient picked there
+  // made the estimate WITHOUT the visit (a standalone one), which then never reached the day's list.
+  it('opened with an appointment and no patientId shows no Patient box and sends the visit-linked estimate', async () => {
+    vi.mocked(createEstimate).mockResolvedValue({ success: true, data: {} } as never)
+    mount({ patientId: undefined })
+    await addService(/^Scaling/)
+
+    // The visit says who the patient is: there is nobody to pick.
+    expect(screen.queryByText('Pick patient')).not.toBeInTheDocument()
+    expect(screen.queryByText('Patient', { selector: 'label' })).not.toBeInTheDocument()
+    const create = screen.getByRole('button', { name: /create estimate/i })
+    await waitFor(() => expect(create).toBeEnabled())
+    fireEvent.click(create)
+
+    await waitFor(() => expect(createEstimate).toHaveBeenCalledTimes(1))
+    expect(createEstimate).toHaveBeenCalledWith(
+      'appt-1',
+      [expect.objectContaining({ serviceId: 'svc-scale' })],
+      null,
+      'single'
+    )
+    expect(createStandaloneEstimate).not.toHaveBeenCalled()
+  })
 })
 
 describe('a surcharge that more than doubles a line', () => {

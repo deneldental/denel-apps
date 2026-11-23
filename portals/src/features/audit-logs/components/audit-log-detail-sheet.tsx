@@ -131,6 +131,11 @@ export function formatModule(module: string): string {
     .join(' ')
 }
 
+/** "sign_in" → "sign in": an action's stored name, said the way a person would. */
+export function formatAction(action: string): string {
+  return action.replace(/_/g, ' ')
+}
+
 export function getActionStyle(action: string) {
   const normalized = action.toLowerCase()
   return (
@@ -252,7 +257,7 @@ export function AuditLogDetailSheet({
                 className={`capitalize font-semibold gap-1.5 px-2.5 py-1 ${actionStyle.bg} ${actionStyle.border}`}
               >
                 <ActionIcon className="h-3.5 w-3.5" />
-                {log.action}
+                {formatAction(log.action)}
               </Badge>
               <Badge variant="secondary" className="font-medium">
                 {formatModule(log.module)}

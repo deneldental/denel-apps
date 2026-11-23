@@ -5,6 +5,7 @@
  * keep cost down), and is best-effort: failures are logged, never thrown.
  */
 
+import { SMS_TEMPLATE_REGISTRY } from '@denel/utils'
 import { inArray } from 'drizzle-orm'
 import type { getDb } from '../db'
 import { staff } from '../db/schema'
@@ -45,7 +46,6 @@ export async function notifyMemoStaff(
   const userIds = rows.map((r) => r.userId).filter((x): x is string => !!x)
   const highPriority = memo.level === 'important' || memo.level === 'critical'
 
-  const verb = opts.reminder ? 'Reminder' : 'New memo'
   const pushTitle = opts.reminder ? 'Memo reminder' : 'New memo'
 
   let pushed = 0
@@ -64,11 +64,8 @@ export async function notifyMemoStaff(
 
   let texted = 0
   if (highPriority) {
-    const template = await resolveSmsTemplate(
-      db,
-      opts.reminder ? 'memo:reminder' : 'memo:new',
-      `${verb}: {title}. Open the app to read.`
-    )
+    const key = opts.reminder ? 'memo:reminder' : 'memo:new'
+    const template = await resolveSmsTemplate(db, key, SMS_TEMPLATE_REGISTRY[key].defaultText)
     const message = renderSms(template, { title: memo.title })
     const smsRecipients = rows
       .map((r) => r.phone)

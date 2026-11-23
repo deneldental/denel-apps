@@ -68,10 +68,13 @@ export async function createService(data: {
   currency?: string
   isActive?: boolean
   discountEligible?: boolean
+  /** "Pays doctor commission": off for a service the doctor earns nothing from (X-ray, lab, the Consultation). */
+  earnsCommission?: boolean
   taxStatus?: 'exempt' | 'standard' | 'zero_rated'
   icd10Code?: string | null
   treatmentTypeId?: string
-  xrayTypeId?: string
+  /** The X-ray type an X-ray service prices (null = none). The server allows one active service per type. */
+  xrayTypeId?: string | null
   labServiceId?: string
   insuranceCompanyId?: string
   cdtCode?: string | null

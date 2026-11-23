@@ -20,7 +20,10 @@ vi.mock('@/lib/actions/branding', () => ({
     },
   })),
 }))
+// `generatePaymentReceipt` reads the payment's own receipt through the api client when it is given an id.
+vi.mock('@/lib/api-client', () => ({ api: { get: vi.fn() } }))
 
+import { api } from '@/lib/api-client'
 import { generatePaymentReceipt, generateReceipt } from '@/shared/utils/receipt'
 
 type ReceiptData = Parameters<typeof generateReceipt>[0]
@@ -275,5 +278,116 @@ describe('the receipt printed for a payment', () => {
     expect(html).toContain('0302 000 000')
     expect(html).toContain('12 Oxford St, Accra')
     expect(html).toContain('>deneldental.com</div>')
+  })
+})
+
+// Task 8.5 (P2-05). The printed receipt is made from the payment's OWN moment, which the server sends
+// as ISO-8601 (`payments.createdAt`), and written one way (`formatDateTime`: day month year, 24-hour,
+// clinic time). It used to print the browser's "now" as locale text and read it back with
+// `new Date(text)`: the wrong day for the 1st-12th, and the raw text from the 13th.
+describe('the date a printed receipt carries (P2-05)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.mocked(api.get).mockReset()
+  })
+
+  /** Print a payment's receipt into a stand-in window, with the clock at `now`. */
+  async function printedPayment(
+    params: Partial<Parameters<typeof generatePaymentReceipt>[0]> = {},
+    now = '2027-01-01T09:30:00Z'
+  ): Promise<string> {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(now))
+    let html = ''
+    const win = {
+      document: { open: vi.fn(), write: (s: string) => (html += s), close: vi.fn() },
+    } as unknown as Window
+    vi.spyOn(window, 'open').mockReturnValue(win)
+
+    await generatePaymentReceipt({
+      patientName: 'Ama Mensah',
+      amountPaid: 20000,
+      paymentMethod: 'cash',
+      autoPrint: false,
+      ...params,
+    })
+    return html
+  }
+
+  const serverReceipt = (extra: Record<string, unknown> = {}) => ({
+    success: true,
+    data: { generatedAt: '2026-11-10T18:05:00.000Z', amountPaid: 20000, ...extra },
+  })
+
+  it('generatePaymentReceipt with generatedAt 2026-11-10T18:05:00.000Z and the clock at 2027-01-01 prints Date: 10 Nov 2026, 18:05', async () => {
+    vi.mocked(api.get).mockResolvedValue(serverReceipt() as never)
+
+    const html = await printedPayment({ paymentId: 'pay-1' })
+
+    expect(html).toContain('Date: 10 Nov 2026, 18:05')
+    expect(html).not.toContain('2027')
+  })
+
+  it('without a paymentId prints now', async () => {
+    const html = await printedPayment({})
+
+    expect(api.get).not.toHaveBeenCalled()
+    expect(html).toContain('Date: 1 Jan 2027, 09:30')
+  })
+
+  it('prints now when the payment’s own receipt cannot be read (it was just made)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.mocked(api.get).mockRejectedValue(new Error('offline'))
+
+    const html = await printedPayment({ paymentId: 'pay-1' })
+
+    expect(html).toContain('Date: 1 Jan 2027, 09:30')
+  })
+
+  it('with no appointmentDate exactly one Date:', async () => {
+    vi.mocked(api.get).mockResolvedValue(serverReceipt() as never)
+
+    const html = await printedPayment({ paymentId: 'pay-1' })
+
+    expect(html.match(/Date:/g)).toHaveLength(1)
+    expect(html).not.toContain('Appointment:')
+  })
+
+  it('an appointment date is its own row, Appointment:, written the same way', async () => {
+    vi.mocked(api.get).mockResolvedValue(serverReceipt() as never)
+
+    const html = await printedPayment({
+      paymentId: 'pay-1',
+      appointmentDate: new Date('2026-11-12T09:00:00Z'),
+    })
+
+    expect(html.match(/Date:/g)).toHaveLength(1)
+    expect(html).toMatch(/Appointment:<\/span>\s*<span class="value">12 Nov 2026, 09:00</)
+  })
+
+  it('an appointment date that is not a date is left out, not printed as text', async () => {
+    const html = await printedPayment({ appointmentDate: 'soon' })
+
+    expect(html).not.toContain('Appointment:')
+  })
+
+  it('reads the same whichever way the browser writes dates', () => {
+    // A day-first locale text, as a Ghanaian browser would write "now": the receipt must not use it.
+    vi.spyOn(Date.prototype, 'toLocaleString').mockReturnValue('03/11/2026, 10:00:00')
+    vi.spyOn(Date.prototype, 'toLocaleDateString').mockReturnValue('03/11/2026')
+
+    expect(printed({ generatedAt: '2026-11-03T10:00:00.000Z' })).toContain(
+      'Date: 3 Nov 2026, 10:00'
+    )
+    expect(printed({ generatedAt: '2026-11-13T10:00:00.000Z' })).toContain(
+      'Date: 13 Nov 2026, 10:00'
+    )
+  })
+
+  it('writes the appointment date on a printed receipt the same way', () => {
+    const html = printed({ appointmentDate: '2026-11-13T09:00:00.000Z' })
+
+    expect(html).toMatch(/Appointment:<\/span>\s*<span class="value">13 Nov 2026, 09:00</)
   })
 })

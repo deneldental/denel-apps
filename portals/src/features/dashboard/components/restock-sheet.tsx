@@ -36,6 +36,7 @@ export function RestockSheet({ item, open, onOpenChange, onSuccess }: RestockShe
 
   const isDirty = addQty !== '' || location !== ''
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })

@@ -12,6 +12,10 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import {
+  RecareMessageField,
+  recareMessageNotice,
+} from '@/features/crm/components/recare-message-field'
 import { useCrmPolicies } from '@/features/crm/use-crm-policies'
 import { api } from '@/lib/api-client'
 import { DataTable } from '@/shared/components/data-table/data-table'
@@ -117,7 +121,7 @@ interface NewPlanSheetProps {
   onCreated: () => void
 }
 
-function NewPlanSheet({ open, onOpenChange, onCreated }: NewPlanSheetProps) {
+export function NewPlanSheet({ open, onOpenChange, onCreated }: NewPlanSheetProps) {
   const [patient, setPatient] = useState<PickerPatient | null>(null)
   const [scopeType, setScopeType] = useState<ScopeType>('patient')
   const [treatmentTypeId, setTreatmentTypeId] = useState('')
@@ -131,6 +135,8 @@ function NewPlanSheet({ open, onOpenChange, onCreated }: NewPlanSheetProps) {
   const [durationUnit, setDurationUnit] = useState<'days' | 'weeks' | 'months'>('months')
   const [recurrence, setRecurrence] = useState<'one_time' | 'recurring'>('one_time')
   const [customMessage, setCustomMessage] = useState('')
+  // A message the scheduler cannot fill is not saved: the notice under the box says why.
+  const messageNotice = recareMessageNotice(customMessage)
   const [notes, setNotes] = useState('')
   const { isSubmitting, submit } = useSubmitGuard()
 
@@ -190,6 +196,10 @@ function NewPlanSheet({ open, onOpenChange, onCreated }: NewPlanSheetProps) {
     }
     if (scopeType === 'service' && !serviceId) {
       toast.error('Select a service')
+      return
+    }
+    if (messageNotice) {
+      toast.error(messageNotice)
       return
     }
 
@@ -379,20 +389,9 @@ function NewPlanSheet({ open, onOpenChange, onCreated }: NewPlanSheetProps) {
             </Select>
           </div>
 
-          {/* Custom message */}
-          <div className="space-y-1.5">
-            <Label htmlFor="recare-msg">
-              Custom message <span className="text-muted-foreground font-normal">(optional)</span>
-            </Label>
-            <Textarea
-              id="recare-msg"
-              rows={3}
-              maxLength={500}
-              placeholder="Leave blank to use the default reminder template…"
-              value={customMessage}
-              onChange={(e) => setCustomMessage(e.target.value)}
-            />
-          </div>
+          {/* Custom message: the details it can use, how it reads, and no save for one the scheduler
+              cannot fill (batch B2, 3-8) */}
+          <RecareMessageField value={customMessage} onChange={setCustomMessage} />
 
           {/* Notes */}
           <div className="space-y-1.5">
@@ -414,7 +413,7 @@ function NewPlanSheet({ open, onOpenChange, onCreated }: NewPlanSheetProps) {
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isSubmitting}>
             Cancel
           </Button>
-          <Button onClick={handleSave} disabled={isSubmitting}>
+          <Button onClick={handleSave} disabled={isSubmitting || !!messageNotice}>
             {isSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Create Plan
           </Button>

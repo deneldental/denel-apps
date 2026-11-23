@@ -567,6 +567,7 @@ export default function BillDetailPage() {
             <div>
               <Label>Method</Label>
               <PaymentMethodSelect
+                purpose="cash_methods"
                 value={payMethod}
                 onValueChange={setPayMethod}
                 disabled={paying}

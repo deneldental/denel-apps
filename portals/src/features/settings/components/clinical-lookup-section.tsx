@@ -1,8 +1,10 @@
 import { toLookupSlug } from '@denel/utils'
+import { useQueryClient } from '@tanstack/react-query'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api-client'
+import { queryKeys } from '@/lib/query-keys'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import {
@@ -69,18 +71,29 @@ export function ClinicalLookupSection({
   const [formData, setFormData] = useState({ displayName: '' })
   const [mutatingId, setMutatingId] = useState<string | null>(null)
   const { isSubmitting, submit } = useSubmitGuard()
+  const queryClient = useQueryClient()
 
+  // One instance serves every tab of Clinical & Charting, so the loader follows `type` (it was built
+  // once, for the first tab's list: the others showed it, and Add / Edit then reloaded it).
   const load = useCallback(async () => {
     setLoading(true)
     const res = await api.get<LookupItem[]>(`/api/lookups/${type}/all`)
     if (res.success && res.data) setItems(res.data as LookupItem[])
     setLoading(false)
-  }, [])
+  }, [type])
 
   useEffect(() => {
     load()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load])
+
+  /**
+   * After a change this list is read again here, and so is every picker that reads it elsewhere
+   * (`useLookup(type)` keeps a list for five minutes).
+   */
+  async function reload() {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.settings.lookup(type) })
+    await load()
+  }
 
   async function handleSave() {
     const trimmedDisplay = formData.displayName.trim()
@@ -106,7 +119,7 @@ export function ClinicalLookupSection({
         })
         if (res.success) {
           toast.success(`${noun} updated`)
-          await load()
+          await reload()
           setShowDialog(false)
         } else {
           surfaceApiError(res, 'Failed to update')
@@ -118,7 +131,7 @@ export function ClinicalLookupSection({
         })
         if (res.success) {
           toast.success(`${noun} created`)
-          await load()
+          await reload()
           setShowDialog(false)
         } else {
           surfaceApiError(res, 'Failed to create')
@@ -133,7 +146,7 @@ export function ClinicalLookupSection({
       const res = await api.patch(`/api/lookups/${type}/${target.id}`, { isActive: false })
       if (res.success) {
         toast.success(`${noun} deactivated`)
-        await load()
+        await reload()
       } else {
         surfaceApiError(res, 'Failed to deactivate')
       }
@@ -150,7 +163,7 @@ export function ClinicalLookupSection({
     )
     if (res.success) {
       toast.success(`${noun} deleted`)
-      await load()
+      await reload()
     } else if (res.code === 'LOOKUP_IN_USE') {
       // Row is still referenced — offer deactivation as a fallback.
       toast.error(res.error ?? `${noun} is in use`, {
@@ -172,7 +185,7 @@ export function ClinicalLookupSection({
       const res = await api.patch(`/api/lookups/${type}/${target.id}`, { isActive: true })
       if (res.success) {
         toast.success(`${noun} reactivated`)
-        await load()
+        await reload()
       } else {
         surfaceApiError(res, 'Failed to reactivate')
       }

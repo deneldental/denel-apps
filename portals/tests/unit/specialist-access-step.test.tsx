@@ -106,4 +106,19 @@ describe('SpecialistAccessStep', () => {
     expect(screen.getByText('permissions for user-9')).toBeInTheDocument()
     expect(grantButton()).not.toBeInTheDocument()
   })
+
+  // UX-15 (F2a): the intro promised "role + scope + per-user bundle grants, the same controls HR
+  // uses". The tab shows what the person can do and offers Offboard; it has none of those controls.
+  it('says only what the tab holds: what the person can do, and Offboard', () => {
+    allow('update', 'create')
+    render({ specialistType: 'internal', userId: 'user-9' })
+    expect(
+      screen.getByText(
+        'What this specialist can do in the portal. Offboard removes their access when they leave the clinic.'
+      )
+    ).toBeInTheDocument()
+    expect(document.body.textContent).not.toMatch(
+      /role \+ scope|per-user bundle|same controls HR uses|Access summary/i
+    )
+  })
 })

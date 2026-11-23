@@ -15,6 +15,7 @@
  * associated user — so the stamp lives on the row itself.
  */
 
+import { clinicDate, SMS_TEMPLATE_REGISTRY } from '@denel/utils'
 import { and, eq, isNotNull } from 'drizzle-orm'
 import type { DB } from '../db'
 import { complianceDocuments } from '../db/schema'
@@ -40,15 +41,21 @@ function monthsBefore(date: Date, months: number): Date {
   return d
 }
 
+/** The expiry as the text writes it, e.g. `31 Dec 2026`: the clinic's calendar day (batch B1, 3-4). */
 function formatDate(d: Date): string {
-  return d.toLocaleDateString('en-GH', { day: 'numeric', month: 'short', year: 'numeric' })
+  return clinicDate(d)
 }
 
 /**
- * The SMS body for a renewal reminder. A custom `reminderMessage` may use the
- * `{documentName}` and `{dateExpired}` tokens (the add/edit form offers them);
- * otherwise a sensible default is built. Function replacers keep `$` in a
- * document name from being treated as a replacement pattern. Exported for tests.
+ * The SMS body for a renewal reminder. A document's own `reminderMessage` wins; with none (blank),
+ * the shared `compliance:renewal` template is used — the one edited in CRM → SMS Templates — and
+ * the shipped text when nothing is stored.
+ *
+ * Both are filled by `renderSms`, in one pass, with every detail either vocabulary can name
+ * (batch B2, 3-12): `{documentName}`, `{expiry}` and `{daysLabel}` — what the registry lists — and
+ * `{dateExpired}`, the older word for `{expiry}` that the add/edit dialog used to teach. Names match
+ * whatever their capitals, and a detail that looks like one in a value is not filled again. A detail
+ * nobody fills stays in the text, where `sendSMS` holds the text back. Exported for tests.
  */
 export function buildComplianceReminderMessage(
   doc: Pick<ComplianceReminderCandidate, 'documentName' | 'dateExpired' | 'reminderMessage'>,
@@ -58,18 +65,18 @@ export function buildComplianceReminderMessage(
   defaultTemplate?: string
 ): string {
   const expiry = formatDate(doc.dateExpired)
-  const custom = doc.reminderMessage?.trim()
-  if (custom) {
-    return custom
-      .replace(/\{documentName\}/g, () => doc.documentName)
-      .replace(/\{dateExpired\}/g, () => expiry)
-  }
   const days = Math.ceil((doc.dateExpired.getTime() - now.getTime()) / (24 * 60 * 60 * 1000))
   const daysLabel = `${days} day${days === 1 ? '' : 's'}`
-  const tpl =
+  const template =
+    doc.reminderMessage?.trim() ||
     defaultTemplate?.trim() ||
-    'Renewal reminder: "{documentName}" expires {expiry} ({daysLabel}). Please arrange renewal.'
-  return renderSms(tpl, { documentName: doc.documentName, expiry, daysLabel })
+    SMS_TEMPLATE_REGISTRY['compliance:renewal'].defaultText
+  return renderSms(template, {
+    documentName: doc.documentName,
+    expiry,
+    dateExpired: expiry,
+    daysLabel,
+  })
 }
 
 /**
@@ -134,17 +141,26 @@ export async function runComplianceRenewalCheck(
   const defaultTemplate = await resolveSmsTemplate(
     db,
     'compliance:renewal',
-    'Renewal reminder: "{documentName}" expires {expiry} ({daysLabel}). Please arrange renewal.'
+    SMS_TEMPLATE_REGISTRY['compliance:renewal'].defaultText
   )
   let sent = 0
   for (const doc of due) {
     const message = buildComplianceReminderMessage(doc, now, defaultTemplate)
     try {
-      await sendSMS(
+      const result = await sendSMS(
         doc.reminderPhones.map((phone) => ({ phone, message })),
         undefined,
         'bulk'
       )
+      // A text that was held back (a detail nobody fills) or refused by the provider was not sent:
+      // do not mark the document as reminded, so the next run tries again once the message is fixed.
+      if (!result?.success) {
+        logger.error(
+          { documentId: doc.id },
+          '[compliance-reminders] the renewal text was not sent; it will be retried'
+        )
+        continue
+      }
     } catch (err) {
       logError(err, { context: `[compliance-reminders] SMS send failed for ${doc.id}` })
       continue // leave lastReminderSentAt unset → retried on the next run

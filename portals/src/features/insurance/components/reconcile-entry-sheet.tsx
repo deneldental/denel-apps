@@ -38,6 +38,9 @@ export function ReconcileEntrySheet({ entry, onClose, onSaved }: Props) {
 
   const isDirty = amount !== initialAmount || notes !== initialNotes
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    // Mounted by the Reconciliation tab only while an entry is being reconciled, and the sheet below
+    // is `open` for as long as it exists: there is no closed state for this form to be in.
+    open: true,
     isDirty,
     onClose,
   })

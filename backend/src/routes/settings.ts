@@ -261,17 +261,6 @@ settingsApp.put('/kv/:key', async (c) => {
       target: clinicSettings.key,
       set: { value: parsed.data, updatedById: user.id, updatedAt: new Date() },
     })
-  if (entry.onWrite) {
-    try {
-      await entry.onWrite({ db, value: parsed.data, userId: user.id })
-    } catch (err) {
-      logError(err, { route: 'settings.kv.put.onWrite', key, userId: user.id })
-      return c.json(
-        { error: 'Setting saved, but applying it failed — see the server log and save again' },
-        500
-      )
-    }
-  }
   return c.json({ success: true })
 })
 

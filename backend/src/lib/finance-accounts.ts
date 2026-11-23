@@ -17,6 +17,7 @@ export const FINANCE_ACCOUNTS = {
   STAFF_LOAN_RECEIVABLE: '1230', // Staff Loan Receivable (payroll loan deductions settle this asset; migration 0144)
   AP: '2000', // Accounts Payable — Suppliers
   COMMISSION_PAYABLE: '2100', // Commission Payable — Specialists
+  LAB_FEES_PAYABLE: '2150', // Lab Fees Payable (a lab case's cost accrues here at order; paying the lab clears it; migration 0243)
   PATIENT_DEPOSITS: '2200', // Patient Deposits (unapplied patient credit)
   TAX_PAYABLE: '2300', // VAT / tax payable
   NHIL_GETFUND_PAYABLE: '2310', // NHIL/GETFund Payable
@@ -28,6 +29,7 @@ export const FINANCE_ACCOUNTS = {
   DISCOUNTS_GIVEN: '4900', // Discounts Given (contra-revenue)
   SALARIES_EXPENSE: '5100', // Salaries Expense
   COMMISSION_EXPENSE: '5110', // Specialist Commission Expense
+  LAB_FEES_EXPENSE: '5210', // Lab Fees (the lab_work expense category maps here; the fallback debit of the order-time accrual)
   BAD_DEBT_EXPENSE: '5900', // Bad Debt Expense
   LOSS_ON_DISPOSAL: '5810', // Loss on Asset Disposal
   // — admin-v1 Phase 4 (migration 0105) —

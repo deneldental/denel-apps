@@ -13,20 +13,24 @@
  *   cd backend && node scripts/dev-local.mjs vitest run tests/integration/service-stepped-pricing.test.ts
  */
 import { randomUUID } from 'node:crypto'
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import type { DB } from '../../src/db'
 import {
   applicationScopes,
+  doctors,
   invoiceLines,
   invoices,
   servicePrices,
   services,
+  specialists,
   treatmentTypes,
+  user,
 } from '../../src/db/schema'
 import { createEstimateDraft } from '../../src/lib/estimate-service'
+import { issueInvoice } from '../../src/lib/invoice-service'
 import { resolveServicePrice } from '../../src/lib/service-pricing'
-import { anyUserId, makePatient } from './_fixtures'
+import { anyUserId, makeAppointment, makePatient, makeSpecialist } from './_fixtures'
 import { noDb, withRollback } from './_setup'
 
 /** An application type; `stepped` is the toggle under test. */
@@ -294,6 +298,327 @@ describe.skipIf(noDb)('G01 — an estimate prices a stepped service on the serve
       const { invoice } = await estimateOf(tx, serviceId, 1, userId)
 
       expect(invoice.total).toBe(10000)
+    })
+  })
+})
+
+// Task 8.3 (P2-16, owner answer 4) — an estimate carries a doctor on every line without the browser
+// naming one. A visit's estimate takes the visit's doctor (`appointments.doctorId` is a `doctors.id`,
+// which is sourced from a specialist OR from a login); an estimate for a patient with no visit takes the
+// author's own specialist, else none. The rate is the doctor↔service link's, or NULL (the commission
+// engine reads the doctor's default when the invoice is issued).
+describe.skipIf(noDb)('Task 8.3 — an estimate puts the visit’s doctor on its lines', () => {
+  async function plainService(tx: DB, userId: string, over: { earnsCommission?: boolean } = {}) {
+    const [tt] = await tx
+      .insert(treatmentTypes)
+      .values({ name: `it-t83-${randomUUID().slice(0, 10)}`, adaGroup: 'Restorative' })
+      .returning({ id: treatmentTypes.id })
+    const [svc] = await tx
+      .insert(services)
+      .values({
+        category: 'clinic',
+        name: `IT T83 ${randomUUID().slice(0, 6)}`,
+        amount: 20000,
+        treatmentTypeId: tt.id,
+        earnsCommission: over.earnsCommission ?? true,
+        status: 'active',
+        createdById: userId,
+      })
+      .returning({ id: services.id })
+    return svc.id
+  }
+
+  /** A login of its own (an author must not be a login that already owns a specialist). */
+  async function makeLogin(tx: DB): Promise<string> {
+    const id = randomUUID()
+    await tx.insert(user).values({
+      id,
+      name: 'IT Author',
+      email: `it-t83-${id}@it.local`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    })
+    return id
+  }
+
+  async function linesOf(tx: DB, invoiceId: string) {
+    return tx
+      .select()
+      .from(invoiceLines)
+      .where(eq(invoiceLines.invoiceId, invoiceId))
+      .orderBy(invoiceLines.lineNumber)
+  }
+
+  /** A `doctors` row sourced from a fresh specialist whose default rate is `rate`. */
+  async function makeDoctorOf(tx: DB, rate: number) {
+    const specialistId = await makeSpecialist(tx, { commissionRate: rate })
+    const [doctor] = await tx
+      .insert(doctors)
+      .values({ specialistId, specialty: 'IT Dentistry' })
+      .returning({ id: doctors.id })
+    return { specialistId, doctorId: doctor.id }
+  }
+
+  it("an appointment estimate's lines carry the appointment doctor's specialist", async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const patientId = await makePatient(tx)
+      const { specialistId, doctorId } = await makeDoctorOf(tx, 40)
+      const appointmentId = await makeAppointment(tx, { patientId, doctorId })
+      const serviceId = await plainService(tx, userId)
+
+      const { invoice } = await createEstimateDraft(
+        tx,
+        { appointmentId, lines: [{ serviceId }] },
+        userId
+      )
+
+      const [line] = await linesOf(tx, invoice.id)
+      expect(line.specialistId).toBe(specialistId)
+      // The doctor's default is read when the invoice is issued; it is never copied onto the line.
+      expect(line.commissionRate).toBeNull()
+      // Credited through the specialist alone: a line that named the login too would be counted twice by
+      // the revenue-by-provider figures.
+      expect(line.providerId).toBeNull()
+    })
+  })
+
+  it('a doctor sourced from a login resolves to that login’s specialist', async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const patientId = await makePatient(tx)
+      const loginId = await makeLogin(tx)
+      const [specialist] = await tx
+        .insert(specialists)
+        .values({ name: 'IT Login Specialist', userId: loginId, defaultCommissionRate: 40 })
+        .returning({ id: specialists.id })
+      const [doctor] = await tx
+        .insert(doctors)
+        .values({ userId: loginId, specialty: 'IT Dentistry' })
+        .returning({ id: doctors.id })
+      const appointmentId = await makeAppointment(tx, { patientId, doctorId: doctor.id })
+      const serviceId = await plainService(tx, userId)
+
+      const { invoice } = await createEstimateDraft(
+        tx,
+        { appointmentId, lines: [{ serviceId }] },
+        userId
+      )
+
+      expect((await linesOf(tx, invoice.id))[0].specialistId).toBe(specialist.id)
+    })
+  })
+
+  it('a doctor sourced from a login that owns no specialist leaves the lines without a doctor', async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const patientId = await makePatient(tx)
+      const loginId = await makeLogin(tx)
+      const [doctor] = await tx
+        .insert(doctors)
+        .values({ userId: loginId, specialty: 'IT Dentistry' })
+        .returning({ id: doctors.id })
+      const appointmentId = await makeAppointment(tx, { patientId, doctorId: doctor.id })
+      const serviceId = await plainService(tx, userId)
+
+      const { invoice } = await createEstimateDraft(
+        tx,
+        { appointmentId, lines: [{ serviceId }] },
+        userId
+      )
+
+      const [line] = await linesOf(tx, invoice.id)
+      expect(line.specialistId).toBeNull()
+      expect(line.commissionRate).toBeNull()
+    })
+  })
+
+  it("a standalone estimate carries the author's specialist or none", async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const serviceId = await plainService(tx, userId)
+
+      // An author who is a doctor: their own specialist.
+      const doctorLogin = await makeLogin(tx)
+      const [specialist] = await tx
+        .insert(specialists)
+        .values({ name: 'IT Author Specialist', userId: doctorLogin, defaultCommissionRate: 40 })
+        .returning({ id: specialists.id })
+      const byDoctor = await createEstimateDraft(
+        tx,
+        { patientId: await makePatient(tx), lines: [{ serviceId }] },
+        doctorLogin
+      )
+      expect((await linesOf(tx, byDoctor.invoice.id))[0].specialistId).toBe(specialist.id)
+
+      // An author who owns no specialist (reception): no doctor.
+      const receptionLogin = await makeLogin(tx)
+      const byReception = await createEstimateDraft(
+        tx,
+        { patientId: await makePatient(tx), lines: [{ serviceId }] },
+        receptionLogin
+      )
+      expect((await linesOf(tx, byReception.invoice.id))[0].specialistId).toBeNull()
+    })
+  })
+
+  it('a doctor named on the line replaces the visit’s doctor, and null removes it', async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const patientId = await makePatient(tx)
+      const { doctorId } = await makeDoctorOf(tx, 40)
+      const appointmentId = await makeAppointment(tx, { patientId, doctorId })
+      const otherSpec = await makeSpecialist(tx, { commissionRate: 30 })
+      const first = await plainService(tx, userId)
+      const second = await plainService(tx, userId)
+
+      const { invoice } = await createEstimateDraft(
+        tx,
+        {
+          appointmentId,
+          lines: [
+            { serviceId: first, specialistId: otherSpec },
+            { serviceId: second, specialistId: null },
+          ],
+        },
+        userId
+      )
+
+      const [a, b] = await linesOf(tx, invoice.id)
+      expect(a.specialistId).toBe(otherSpec)
+      expect(b.specialistId).toBeNull()
+    })
+  })
+
+  it('a Consultation (earnsCommission=false) line keeps the visit’s doctor at rate 0', async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const patientId = await makePatient(tx)
+      const { specialistId, doctorId } = await makeDoctorOf(tx, 40)
+      const appointmentId = await makeAppointment(tx, { patientId, doctorId })
+      const serviceId = await plainService(tx, userId, { earnsCommission: false })
+
+      const { invoice } = await createEstimateDraft(
+        tx,
+        { appointmentId, lines: [{ serviceId }] },
+        userId
+      )
+
+      const [line] = await linesOf(tx, invoice.id)
+      expect(line.specialistId).toBe(specialistId)
+      expect(line.commissionRate).toBe(0)
+    })
+  })
+
+  it('a doctor that does not exist is refused with a sentence', async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const serviceId = await plainService(tx, userId)
+
+      const refused = createEstimateDraft(
+        tx,
+        { patientId: await makePatient(tx), lines: [{ serviceId, specialistId: randomUUID() }] },
+        userId
+      )
+
+      // The routes answer an EstimateValidationError with a 400 and its sentence.
+      await expect(refused).rejects.toMatchObject({
+        name: 'EstimateValidationError',
+        message: expect.stringMatching(/doctor/i),
+      })
+    })
+  })
+})
+
+// Task 8.6 (P2-22) — the doctor's note on an estimate is for the clinic. It used to be stored as the
+// invoice's own description, which the patient's statement printed and the patient app was sent. It has a
+// column of its own now (`invoices.internal_note`, migration 0242), and the invoice's description stays
+// empty for an estimate.
+describe.skipIf(noDb)('Task 8.6 — the doctor’s note on an estimate stays internal', () => {
+  async function plainService(tx: DB, userId: string) {
+    const [tt] = await tx
+      .insert(treatmentTypes)
+      .values({ name: `it-t86-${randomUUID().slice(0, 10)}`, adaGroup: 'Restorative' })
+      .returning({ id: treatmentTypes.id })
+    const [svc] = await tx
+      .insert(services)
+      .values({
+        category: 'clinic',
+        name: `IT T86 ${randomUUID().slice(0, 6)}`,
+        amount: 20000,
+        treatmentTypeId: tt.id,
+        status: 'active',
+        createdById: userId,
+      })
+      .returning({ id: services.id })
+    return svc.id
+  }
+
+  it("note 'secret' gives description null and internal_note 'secret'", async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const serviceId = await plainService(tx, userId)
+      const patientId = await makePatient(tx)
+
+      const { invoice } = await createEstimateDraft(
+        tx,
+        { patientId, lines: [{ serviceId }], note: 'secret' },
+        userId
+      )
+
+      expect(invoice.description).toBeNull()
+      expect(invoice.internalNote).toBe('secret')
+
+      // And in the table itself, under the column's own name.
+      const stored = await tx.execute<{ description: string | null; internal_note: string | null }>(
+        sql`SELECT description, internal_note FROM invoices WHERE id = ${invoice.id}`
+      )
+      expect(stored.rows[0]).toEqual({ description: null, internal_note: 'secret' })
+    })
+  })
+
+  it('trims the note, and spaces or no note at all is no note', async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const serviceId = await plainService(tx, userId)
+      const patientId = await makePatient(tx)
+
+      const padded = await createEstimateDraft(
+        tx,
+        { patientId, lines: [{ serviceId }], note: '  offer sedation  ' },
+        userId
+      )
+      const blank = await createEstimateDraft(
+        tx,
+        { patientId, lines: [{ serviceId }], note: '   ' },
+        userId
+      )
+      const none = await createEstimateDraft(tx, { patientId, lines: [{ serviceId }] }, userId)
+
+      expect(padded.invoice.internalNote).toBe('offer sedation')
+      expect(blank.invoice.internalNote).toBeNull()
+      expect(none.invoice.internalNote).toBeNull()
+      for (const made of [padded, blank, none]) expect(made.invoice.description).toBeNull()
+    })
+  })
+
+  it('the note stays on the invoice when reception issues the estimate', async () => {
+    await withRollback(async (tx) => {
+      const userId = await anyUserId(tx)
+      const serviceId = await plainService(tx, userId)
+      const patientId = await makePatient(tx)
+      const { invoice } = await createEstimateDraft(
+        tx,
+        { patientId, lines: [{ serviceId }], note: 'anxious patient' },
+        userId
+      )
+
+      const { invoice: issued } = await issueInvoice(tx, invoice.id, userId)
+
+      expect(issued.status).toBe('issued')
+      expect(issued.internalNote).toBe('anxious patient')
+      expect(issued.description).toBeNull()
     })
   })
 })

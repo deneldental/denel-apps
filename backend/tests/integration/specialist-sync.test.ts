@@ -35,6 +35,7 @@ vi.mock('../../src/lib/google-calendar', () => ({
 import type { DB } from '../../src/db'
 import {
   account,
+  auditLogs,
   doctors,
   session,
   specialists,
@@ -260,6 +261,156 @@ describe.skipIf(skip)('specialist e-mail and specialty stay in step (D17)', () =
       await asAdmin('PATCH', `/api/specialists/${id}`, { contactPhone: '0244000111' })
 
       expect((await doctorRowOf(id)).specialty).toBe('Set by hand')
+    })
+  })
+
+  /**
+   * Task 8.16 (P2-18, migration 0246): the doctor's registration number, printed on their prescriptions.
+   * It lives on `specialists.registration_number` and is typed by an administrator; an empty text is
+   * stored as NULL, "not entered yet", so the paper prints a blank line to write by hand.
+   */
+  describe('the registration number (Task 8.16)', () => {
+    const numberOf = async (id: string) =>
+      (
+        await db
+          .select({ n: specialists.registrationNumber })
+          .from(specialists)
+          .where(eq(specialists.id, id))
+      )[0].n
+    const patch = (id: string, body: Record<string, unknown>) =>
+      asAdmin('PATCH', `/api/specialists/${id}`, body)
+
+    it("PATCH saves registrationNumber trimmed and '' clears it", async () => {
+      const id = await newSpecialist({ name: `IT ${TAG} regno`, specialistType: 'external' })
+      // A new specialist has none yet.
+      expect(await numberOf(id)).toBeNull()
+
+      const saved = await patch(id, { registrationNumber: '  MDC/12345  ' })
+
+      expect(saved.status).toBe(200)
+      expect(await numberOf(id)).toBe('MDC/12345')
+      expect((saved.json?.data as { registrationNumber: string }).registrationNumber).toBe(
+        'MDC/12345'
+      )
+
+      // An empty text, spaces, or null clears it: NULL in the column, never an empty string.
+      for (const blank of ['', '   ', null]) {
+        expect((await patch(id, { registrationNumber: 'MDC/12345' })).status).toBe(200)
+        expect(await numberOf(id)).toBe('MDC/12345')
+
+        const cleared = await patch(id, { registrationNumber: blank })
+
+        expect(cleared.status, JSON.stringify(blank)).toBe(200)
+        expect(await numberOf(id), JSON.stringify(blank)).toBeNull()
+      }
+    })
+
+    it('a PATCH that does not mention it leaves it alone', async () => {
+      const id = await newSpecialist({ name: `IT ${TAG} regno-keep`, specialistType: 'external' })
+      await patch(id, { registrationNumber: 'MDC/777' })
+
+      const res = await patch(id, { contactPhone: '0244000222' })
+
+      expect(res.status).toBe(200)
+      expect(await numberOf(id)).toBe('MDC/777')
+    })
+
+    it('refuses more than 60 characters and changes nothing; 60 is accepted', async () => {
+      const id = await newSpecialist({ name: `IT ${TAG} regno-long`, specialistType: 'external' })
+      await patch(id, { registrationNumber: 'MDC/1' })
+
+      const tooLong = await patch(id, { registrationNumber: 'A'.repeat(61) })
+      expect(tooLong.status).toBe(400)
+      expect(await numberOf(id)).toBe('MDC/1')
+
+      expect((await patch(id, { registrationNumber: 'B'.repeat(60) })).status).toBe(200)
+      expect(await numberOf(id)).toBe('B'.repeat(60))
+    })
+
+    it('refuses a number that is not text, and changes nothing', async () => {
+      const id = await newSpecialist({ name: `IT ${TAG} regno-type`, specialistType: 'external' })
+      await patch(id, { registrationNumber: 'MDC/1' })
+
+      for (const bad of [12345, true, { n: 1 }]) {
+        expect((await patch(id, { registrationNumber: bad })).status).toBe(400)
+      }
+      expect(await numberOf(id)).toBe('MDC/1')
+    })
+
+    it('the detail and the list both carry it', async () => {
+      const id = await newSpecialist({ name: `IT ${TAG} regno-read`, specialistType: 'external' })
+      await patch(id, { registrationNumber: 'MDC/4242' })
+
+      const detail = await asAdmin('GET', `/api/specialists/${id}`)
+      const list = await asAdmin('GET', '/api/specialists')
+
+      expect((detail.json?.data as { registrationNumber: string }).registrationNumber).toBe(
+        'MDC/4242'
+      )
+      const row = (
+        list.json?.data as Array<{ id: string; registrationNumber: string | null }>
+      ).find((r) => r.id === id)
+      expect(row?.registrationNumber).toBe('MDC/4242')
+    })
+
+    it('the billing pickers do not carry it: the directory names only what a picker needs', async () => {
+      const id = await newSpecialist({ name: `IT ${TAG} regno-dir`, specialistType: 'external' })
+      await patch(id, { registrationNumber: 'MDC/9999' })
+
+      const res = await asAdmin('GET', '/api/specialists/directory')
+
+      const row = (res.json?.data as Array<Record<string, unknown>>).find((r) => r.id === id)
+      expect(row).toBeTruthy()
+      expect(row).not.toHaveProperty('registrationNumber')
+    })
+
+    it('is a change on the specialist only: the doctor row’s licence number is not touched', async () => {
+      const id = await newSpecialist({
+        name: `IT ${TAG} regno-doctor`,
+        specialistType: 'internal',
+      })
+      await asAdmin('GET', '/api/doctors') // provisions the doctor row an internal specialist gets
+      const before = (await doctorRowOf(id)).licenseNumber
+
+      await patch(id, { registrationNumber: 'MDC/5150' })
+
+      expect((await doctorRowOf(id)).licenseNumber).toBe(before)
+    })
+
+    it('is audited: the change names the field', async () => {
+      const id = await newSpecialist({ name: `IT ${TAG} regno-audit`, specialistType: 'external' })
+
+      await patch(id, { registrationNumber: 'MDC/31337' })
+
+      const rows = await db
+        .select({ fields: auditLogs.changedFields, after: auditLogs.afterJson })
+        .from(auditLogs)
+        .where(eq(auditLogs.entityId, id))
+      const change = rows.find((r) => r.fields?.includes('registrationNumber'))
+      expect(change, JSON.stringify(rows)).toBeTruthy()
+      expect((change?.after as { registrationNumber?: string }).registrationNumber).toBe(
+        'MDC/31337'
+      )
+    })
+
+    it('needs specialists:update: a receptionist is refused and the number is kept', async () => {
+      const id = await newSpecialist({ name: `IT ${TAG} regno-denied`, specialistType: 'external' })
+      await patch(id, { registrationNumber: 'MDC/1' })
+      const email = `recep-${TAG}@spsync.test`
+      const userId = await createLoginUser(db, {
+        email,
+        name: `SpSync recep ${TAG}`,
+        roleId: 'receptionist',
+      })
+      loginUserIds.push(userId)
+      const cookie = await signInAs(app, email, 'portal')
+
+      const res = await callAs(app, 'portal', cookie, 'PATCH', `/api/specialists/${id}`, {
+        registrationNumber: 'MDC/HACKED',
+      })
+
+      expect(res.status).toBe(403)
+      expect(await numberOf(id)).toBe('MDC/1')
     })
   })
 

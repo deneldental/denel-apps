@@ -11,10 +11,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   APPOINTMENT_STATUSES,
+  BOOKING_TIME_PAST,
   canChangeStatus,
   isCreatableStatus,
   isKnownAppointmentStatus,
   isPreArrivalStatus,
+  NO_SHOW_TOO_EARLY,
+  noShowTooEarly,
   pastDayDecision,
 } from '../../src/lib/appointment-status'
 
@@ -278,5 +281,36 @@ describe('F19 — the statuses a new visit may start in', () => {
     '',
   ])('%j: not a starting point', (s) => {
     expect(isCreatableStatus(s)).toBe(false)
+  })
+})
+
+/**
+ * Task 8.8 (P2-45): "Mark no-show" was accepted for an appointment that had not started, so a morning's
+ * bookings could be marked "no-show" before the patient was even late. The rule is the start itself: no
+ * grace (the cron that marks no-shows by itself waits a day).
+ */
+describe('P2-45 — a no-show waits for the visit to start', () => {
+  const NOW = new Date('2026-11-12T10:00:00.000Z')
+
+  it('+1 ms is too early; equal is not; an hour ago is not', () => {
+    expect(noShowTooEarly(new Date(NOW.getTime() + 1), NOW)).toBe(true)
+    expect(noShowTooEarly(new Date(NOW.getTime()), NOW)).toBe(false)
+    expect(noShowTooEarly(new Date(NOW.getTime() - 60 * 60 * 1000), NOW)).toBe(false)
+  })
+
+  it('a visit tomorrow is too early, and so is one an hour from now', () => {
+    expect(noShowTooEarly(new Date(NOW.getTime() + 60 * 60 * 1000), NOW)).toBe(true)
+    expect(noShowTooEarly(new Date(NOW.getTime() + 24 * 60 * 60 * 1000), NOW)).toBe(true)
+  })
+
+  it('answers in sentences, with a code each', () => {
+    expect(NO_SHOW_TOO_EARLY).toEqual({
+      error: "This appointment hasn't started yet, so it can't be marked as a no-show.",
+      code: 'APPOINTMENT_NOT_STARTED',
+    })
+    expect(BOOKING_TIME_PAST).toEqual({
+      error: 'That time has already passed. Choose a time from now on.',
+      code: 'APPOINTMENT_TIME_PAST',
+    })
   })
 })

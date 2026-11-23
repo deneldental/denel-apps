@@ -65,6 +65,7 @@ export function TreatmentPlanPresentDialog({ plan, open, onClose, onAccepted }: 
     relationship !== coerceRelationship(plan.signedRelationship)
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose,
   })

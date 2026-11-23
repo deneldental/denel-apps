@@ -5,9 +5,10 @@
  * Two receipts print from the same data, so what they show about an invoice, a reversal and
  * untrusted text is decided once, here.
  */
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   escapeHtml,
+  formatReceiptDate,
   hasInvoiceTotals,
   methodStatusSuffix,
   reversalBanner,
@@ -41,11 +42,7 @@ describe('hasInvoiceTotals', () => {
   })
 
   it('is true for an invoice that totals nothing, because there is still an invoice', () => {
-    expect(
-      hasInvoiceTotals([
-        { ...itemisedOnly, invoiceTotal: 0, invoiceSubtotal: 0, invoiceTaxTotal: 0 },
-      ])
-    ).toBe(true)
+    expect(hasInvoiceTotals([{ ...itemisedOnly, invoiceTotal: 0, invoiceSubtotal: 0 }])).toBe(true)
   })
 
   it.each([
@@ -104,5 +101,44 @@ describe('escapeHtml', () => {
   it('treats nothing as an empty string', () => {
     expect(escapeHtml(undefined)).toBe('')
     expect(escapeHtml(null)).toBe('')
+  })
+})
+
+// Task 8.5 (P2-05): a receipt used to carry its date as the server's (or the browser's) locale TEXT and
+// read it back with `new Date(text)`. A day-first text ("10/11/2026, 17:41:57") reads month-first for
+// the days 1-12 (the wrong day) and is no date at all from the 13th. The server now sends ISO-8601 and
+// every money document writes it the one way, in the clinic's zone, whatever the browser's language.
+describe('formatReceiptDate', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('writes a payment’s own moment as 10 Nov 2026, 18:05 (24-hour, clinic time)', () => {
+    expect(formatReceiptDate('2026-11-10T18:05:00Z')).toBe('10 Nov 2026, 18:05')
+  })
+
+  it('day 3 and day 13 print as dates, never swapped or raw', () => {
+    expect(formatReceiptDate('2026-11-03T09:30:00.000Z')).toBe('3 Nov 2026, 09:30')
+    expect(formatReceiptDate('2026-11-13T09:30:00.000Z')).toBe('13 Nov 2026, 09:30')
+    expect(formatReceiptDate('2026-12-01T09:30:00.000Z')).toBe('1 Dec 2026, 09:30')
+  })
+
+  it('reads the instant, not the machine’s zone: an offset moves the clock, not the day', () => {
+    // 23:30 at UTC-5 is 04:30 the next day in Accra (UTC).
+    expect(formatReceiptDate('2026-11-10T23:30:00-05:00')).toBe('11 Nov 2026, 04:30')
+  })
+
+  it('markup comes back unchanged, to be escaped by whoever prints it', () => {
+    expect(formatReceiptDate('<img src=x onerror=alert(1)>')).toBe('<img src=x onerror=alert(1)>')
+    expect(formatReceiptDate('not a date')).toBe('not a date')
+  })
+
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['an empty text', ''],
+  ])('%s is now (fake timers)', (_what, value) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2027-01-01T09:30:00Z'))
+
+    expect(formatReceiptDate(value)).toBe('1 Jan 2027, 09:30')
   })
 })

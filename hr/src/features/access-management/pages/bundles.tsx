@@ -1,3 +1,4 @@
+import { appScopeLabel, BUNDLE_SCOPE_OPTIONS } from '@denel/rbac'
 import {
   Button,
   Card,
@@ -33,7 +34,6 @@ import {
 } from '@/lib/actions/roles'
 import { TagBadge } from '@/shared/components/tag-badge'
 
-const SCOPE_OPTIONS: BundleScope[] = ['portal', 'pwa', 'all']
 const NEW = '__new__'
 
 export default function BundlesPage() {
@@ -58,7 +58,8 @@ export default function BundlesPage() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-sm text-muted-foreground">
-          Bundles are reusable sets of permissions. Attach them to roles (or grant per-user).
+          Bundles are reusable sets of permissions. Attach them to roles, or give them to one
+          person.
         </p>
         <Button size="sm" onClick={() => setEditId(NEW)}>
           <Plus className="mr-2 h-4 w-4" />
@@ -78,8 +79,8 @@ export default function BundlesPage() {
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-semibold">{b.name}</span>
-                    <TagBadge label={b.scope} className="text-[9px] uppercase">
-                      {b.scope}
+                    <TagBadge label={b.scope} className="text-[10px]">
+                      {appScopeLabel(b.scope)}
                     </TagBadge>
                     {b.isSystem && (
                       <TagBadge className="gap-1 text-[10px]">
@@ -237,19 +238,19 @@ function BundleSheet({
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>Scope</Label>
+                <Label htmlFor="b-app">App</Label>
                 <Select
                   value={scope}
                   onValueChange={(v) => setScope(v as BundleScope)}
                   disabled={isSystem}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger id="b-app">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {SCOPE_OPTIONS.map((s) => (
-                      <SelectItem key={s} value={s} className="uppercase">
-                        {s}
+                    {BUNDLE_SCOPE_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
                       </SelectItem>
                     ))}
                   </SelectContent>

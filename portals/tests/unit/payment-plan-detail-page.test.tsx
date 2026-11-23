@@ -25,7 +25,12 @@ vi.mock('@/lib/actions/payment-plans-v2', () => ({
   getPlanSchedule: vi.fn(async () => ({ success: true, data: [] })),
   recomputePlanSchedule: vi.fn(),
 }))
-vi.mock('@/lib/api-client', () => ({ api: { get: vi.fn() } }))
+// The client's `api` is stubbed (the receipt button reads through it); everything else it exports is real,
+// because the page asks `isForbiddenError` what a refusal looks like.
+vi.mock('@/lib/api-client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api-client')>()),
+  api: { get: vi.fn() },
+}))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('@/features/payments/components/receipt-view-dialog', () => ({
   ReceiptViewDialog: ({
@@ -39,7 +44,7 @@ vi.mock('@/features/payments/components/receipt-view-dialog', () => ({
 
 import { toast } from 'sonner'
 import { getPaymentPlanDetails } from '@/lib/actions/payment-plans'
-import { api } from '@/lib/api-client'
+import { api, FORBIDDEN_MESSAGE } from '@/lib/api-client'
 
 const load = vi.mocked(getPaymentPlanDetails)
 const getReceipt = vi.mocked(api.get)
@@ -196,9 +201,28 @@ describe('when it cannot be shown', () => {
   })
 
   it('says the role has no access', async () => {
+    // What the portal's client answers to the server's 403 (`{ error: 'Unauthorized' }`): its own
+    // permission sentence. The server's bare word never reaches a screen any more.
+    load.mockResolvedValue({ success: false, error: FORBIDDEN_MESSAGE })
+    renderPage()
+    expect(await screen.findByText("You don't have access to payment plans")).toBeInTheDocument()
+    // Not the error state: a retry could never succeed for a role that is refused.
+    expect(screen.queryByText('Could not load this payment plan')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
+  })
+
+  it('says the same for an answer shaped the old way (the bare word)', async () => {
     load.mockResolvedValue({ success: false, error: 'Unauthorized' })
     renderPage()
     expect(await screen.findByText("You don't have access to payment plans")).toBeInTheDocument()
+  })
+
+  it('does not say it for a refusal the server explained', async () => {
+    // A server sentence is kept by the client and is a failure to show, not a plain "no access".
+    load.mockResolvedValue({ success: false, error: 'This plan belongs to another clinic.' })
+    renderPage()
+    expect(await screen.findByText('Could not load this payment plan')).toBeInTheDocument()
+    expect(screen.getByText('This plan belongs to another clinic.')).toBeInTheDocument()
   })
 
   it('shows an error with a way to try again, and tries again', async () => {

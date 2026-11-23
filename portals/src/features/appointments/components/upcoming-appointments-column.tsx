@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { actionsFor, canCheckIn } from '@/features/appointments/appointment-actions'
+import { actionsFor } from '@/features/appointments/appointment-actions'
 import { AddAppointmentSheet } from '@/features/appointments/components/add-appointment-sheet'
 import { AddWalkInSheet } from '@/features/appointments/components/add-walk-in-sheet'
 import {
@@ -49,6 +49,7 @@ import {
 import { Label } from '@/shared/components/ui/label'
 import { ScrollArea } from '@/shared/components/ui/scroll-area'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { VisitPaidNotice } from '@/shared/components/visit-paid-notice'
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -67,6 +68,10 @@ type AppointmentLike = {
     phone?: string | null
     address?: string | null
     profileImage?: string | null
+    /** A child's reminder goes to the guardian: the dialog names and gates on that number (Task 8.9). */
+    isChild?: boolean | null
+    guardianName?: string | null
+    guardianPhone?: string | null
   }
   patientId?: string
   doctor?: {
@@ -125,7 +130,8 @@ const STATUS_TONE: Record<string, string> = {
   rescheduled: 'text-amber-600 dark:text-amber-400',
 }
 
-const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'no_show', 'no-show'])
+/** Visits that never happened: not on the day's list at all. (A `completed` one is listed, under Done.) */
+const HIDDEN_STATUSES = new Set(['cancelled', 'no_show', 'no-show'])
 
 // No shared query-key group exists for website bookings yet — a local,
 // module-scoped literal shared by the read below and the cache write in
@@ -281,7 +287,7 @@ export function UpcomingAppointmentsColumn({
         <BlockedList
           unavailability={unavailability}
           onUnavailabilityClick={onUnavailabilityClick}
-          isClinicalUser={isClinicalUser}
+          canBlockTime={canBlockTime}
         />
       )}
     </div>
@@ -350,33 +356,21 @@ function TodayTab({
   )
   const today = useMemo(() => startOfDay(new Date()), [])
 
-  // Sidebar shows ACTIONABLE items only:
-  //   • drops terminal-status rows (cancelled / no_show / completed) — those
-  //     are history, viewable on the calendar grid for context but never
-  //     actionable here.
-  //   • drops past-time items on today's view once the patient has arrived —
-  //     they are in the clinic flow, and stale items push real upcoming work
-  //     below the fold. A visit whose time has passed but who has NOT arrived
-  //     stays: that is a late patient, and the receptionist still has to check
-  //     them in (or mark them a no-show). Dropping them hid exactly the people
-  //     who needed attention.
-  // Past/historical inspection still happens on the calendar by clicking the
-  // appointment dot → detail dialog.
-  const dayAppointments = useMemo(() => {
-    const now = Date.now()
-    const isTodaySelected = isSameDay(selectedDate, today)
-    return appointments
+  // The day's list keeps every visit of the day except the ones that never happened (cancelled /
+  // no_show): the visits still to do, in time order, then a "Done" section with the completed ones
+  // (P2-24). A visit that has ARRIVED is no longer dropped once its slot time has passed — that hid a
+  // late patient's visit and a walk-in (created checked_in with date = now) the moment it was recorded
+  // (E2). Done visits are read-only history and never count as "appointments to do".
+  const { todo, done } = useMemo(() => {
+    const day = appointments
       .filter((a) => isSameDay(new Date(a.date), selectedDate))
-      .filter((a) => {
-        const status = (a.status ?? 'scheduled') as string
-        return !TERMINAL_STATUSES.has(status)
-      })
-      .filter((a) => {
-        if (!isTodaySelected) return true
-        return new Date(a.date).getTime() >= now || canCheckIn(a.status)
-      })
+      .filter((a) => !HIDDEN_STATUSES.has((a.status ?? 'scheduled') as string))
       .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
-  }, [appointments, selectedDate, today])
+    return {
+      todo: day.filter((a) => a.status !== 'completed'),
+      done: day.filter((a) => a.status === 'completed'),
+    }
+  }, [appointments, selectedDate])
 
   const [checkInAppt, setCheckInAppt] = useState<AppointmentLike | null>(null)
   const [noShowAppt, setNoShowAppt] = useState<AppointmentLike | null>(null)
@@ -494,13 +488,13 @@ function TodayTab({
       <div className="px-4 pb-2 text-xs text-muted-foreground shrink-0">
         {format(selectedDate, 'EEEE, MMMM d, yyyy')} ·{' '}
         <span className="text-foreground">
-          {dayAppointments.length} appointment{dayAppointments.length === 1 ? '' : 's'}
+          {`${todo.length} appointment${todo.length === 1 ? '' : 's'}${done.length > 0 ? ` · ${done.length} done` : ''}`}
         </span>
       </div>
 
       {/* Appointment cards */}
       <ScrollArea className="flex-1 min-h-0">
-        {dayAppointments.length === 0 ? (
+        {todo.length === 0 && done.length === 0 ? (
           <div className="px-5 py-10 text-center text-sm text-muted-foreground">
             No appointments on {format(selectedDate, 'MMM d')}.
             {isSameDay(selectedDate, weekEnd) && (
@@ -509,7 +503,7 @@ function TodayTab({
           </div>
         ) : (
           <div className="px-2 pb-3">
-            {dayAppointments.map((a) => (
+            {todo.map((a) => (
               <AppointmentCard
                 key={a.id}
                 appointment={a}
@@ -523,6 +517,25 @@ function TodayTab({
                 onReschedule={() => setRescheduleAppt(a)}
               />
             ))}
+            {/* Done: finished visits, read-only. A click still opens the details; there is nothing to
+                check in, cancel or mark here. */}
+            {done.length > 0 && (
+              <>
+                <p className="px-3 pb-1 pt-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  Done ({done.length})
+                </p>
+                {done.map((a) => (
+                  <AppointmentCard
+                    key={a.id}
+                    appointment={a}
+                    done
+                    isBusy={false}
+                    isClinicalUser={isClinicalUser}
+                    onView={() => onAppointmentClick?.(a)}
+                  />
+                ))}
+              </>
+            )}
           </div>
         )}
       </ScrollArea>
@@ -625,6 +638,9 @@ function TodayTab({
               freed.
             </DialogDescription>
           </DialogHeader>
+          {/* What was paid for the visit stays paid: said here, read as the dialog opens (the rows
+              carry no billing data). Nothing for someone who may not read payments. */}
+          {cancelAppt && <VisitPaidNotice appointmentId={cancelAppt.id} />}
           <div className="space-y-2">
             <Label htmlFor="cancel-note">Reason (optional)</Label>
             <Textarea
@@ -660,6 +676,7 @@ function TodayTab({
 
 function AppointmentCard({
   appointment,
+  done = false,
   isBusy,
   isClinicalUser,
   onView,
@@ -670,29 +687,34 @@ function AppointmentCard({
   onReschedule,
 }: {
   appointment: AppointmentLike
+  /** A finished visit in the Done section: muted, and with no actions at all — only a click to look. */
+  done?: boolean
   isBusy: boolean
   // H5 — the Appointment Detail Dialog already hides these same actions
   // (readOnly={isClinicalUser}) for a clinical-only role; this card exposed
   // Check-in/Reschedule/Send reminder/Mark no-show/Cancel with zero gating.
   isClinicalUser?: boolean
   onView: () => void
-  onCheckIn: () => void
-  onCancel: () => void
-  onNoShow: () => void
-  onSendReminder: () => void
-  onReschedule: () => void
+  onCheckIn?: () => void
+  onCancel?: () => void
+  onNoShow?: () => void
+  onSendReminder?: () => void
+  onReschedule?: () => void
 }) {
   const dt = new Date(appointment.date)
   const time = format(dt, 'h:mm a')
   const patientName = appointment.patient?.name ?? 'Unknown patient'
   const doctorName = appointment.doctor?.user?.name ?? 'Unassigned'
   const status = (appointment.status ?? 'scheduled') as string
-  const actions = actionsFor(status)
+  // A done card offers nothing; a booking that has not started offers no no-show (P2-45).
+  const actions = actionsFor(done ? 'completed' : status, { startsAt: dt })
   const hasMenu = actions.reschedule || actions.sendReminder || actions.noShow || actions.cancel
   const tone = STATUS_TONE[status] ?? 'text-muted-foreground'
 
   return (
-    <div className="px-2 py-2 border-b last:border-b-0 border-border/40">
+    <div
+      className={`px-2 py-2 border-b last:border-b-0 border-border/40${done ? ' opacity-70' : ''}`}
+    >
       <button
         type="button"
         onClick={onView}
@@ -796,11 +818,12 @@ function AppointmentCard({
 function BlockedList({
   unavailability,
   onUnavailabilityClick,
-  isClinicalUser,
+  canBlockTime,
 }: {
   unavailability: UnavailabilityLike[]
   onUnavailabilityClick?: (u: UnavailabilityLike) => void
-  isClinicalUser?: boolean
+  /** The Block Time button is on screen (appointments:create). The hint follows the button. */
+  canBlockTime: boolean
 }) {
   const upcoming = useMemo(() => {
     const now = Date.now()
@@ -814,9 +837,16 @@ function BlockedList({
       <div className="px-5 py-10 text-center text-sm text-muted-foreground">
         <Slash className="mx-auto mb-2 h-6 w-6 text-muted-foreground/40" />
         No upcoming blocked periods.
+        {/* The hint names the button only where the button is: a doctor lacks appointments:create, so
+            there is no "Block Time above" for him and he is pointed to reception instead. */}
         <p className="mt-1 text-xs">
-          Use <strong>Block Time</strong> above to mark{' '}
-          {isClinicalUser ? 'yourself unavailable' : "a doctor's time unavailable"}.
+          {canBlockTime ? (
+            <>
+              Use <strong>Block Time</strong> above to mark a doctor&apos;s time unavailable.
+            </>
+          ) : (
+            'Times when you are marked unavailable appear here. Ask reception to block your time.'
+          )}
         </p>
       </div>
     )

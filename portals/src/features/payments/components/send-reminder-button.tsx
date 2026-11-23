@@ -5,32 +5,17 @@ import { sendPaymentReminder } from '@/lib/actions/reminders'
 import { Button } from '@/shared/components/ui/button'
 
 interface SendReminderButtonProps {
-  patientName: string
-  patientPhone: string
-  guardianPhone?: string | null
-  isChild: boolean
-  amountDue: number
+  /** The server reads the name, the number and the amount owed from the patient (3-10). */
+  patientId: string
 }
 
-export function SendReminderButton({
-  patientName,
-  patientPhone,
-  guardianPhone,
-  isChild,
-  amountDue,
-}: SendReminderButtonProps) {
+export function SendReminderButton({ patientId }: SendReminderButtonProps) {
   const [isSending, setIsSending] = useState(false)
 
   const handleSendReminder = async () => {
     setIsSending(true)
     try {
-      const result = await sendPaymentReminder({
-        patientName,
-        patientPhone,
-        guardianPhone,
-        isChild,
-        amountDue,
-      })
+      const result = await sendPaymentReminder({ patientId })
 
       if (result.success) {
         toast.success('Reminder sent successfully')

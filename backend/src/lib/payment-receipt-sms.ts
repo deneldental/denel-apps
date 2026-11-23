@@ -9,10 +9,12 @@
  * back and surface it next to a success, as the portal's "Payment recorded, but
  * SMS failed" message expects.
  */
+import { formatAmount, SMS_TEMPLATE_REGISTRY, textAudience } from '@denel/utils'
 import type { DB } from '../db'
 import { logError } from './logger'
+import { contactPhoneOf } from './patient-contact'
 import { sendSMS } from './sms'
-import { resolveSmsTemplate } from './sms-templates'
+import { renderSms, resolveSmsTemplate } from './sms-templates'
 
 export interface PaymentReceiptSmsInput {
   patient: {
@@ -20,15 +22,20 @@ export interface PaymentReceiptSmsInput {
     name: string
     phone: string | null
     isChild: boolean | null
+    /** Who a child's text is addressed to (Task 8.9); a caller with the whole patient row has it. */
+    guardianName?: string | null
     guardianPhone: string | null
   }
   /** Integer cents, as stored. */
   amount: number | string
-  /** Outstanding balance after this payment, in cents, when it is known. */
+  /**
+   * Outstanding balance after this payment, in cents, when it is known. `null` is "could not be
+   * read", which is not zero: the "with balance" text is only sent for a balance that is known.
+   */
   balance: number | null
   /** The payment description; the text before " - " names the treatments. */
   description?: string | null
-  /** A plan payment uses the "with balance" wording. */
+  /** A plan payment uses the "with balance" wording — when its balance is known. */
   paymentPlanId?: string | null
   userId: string
 }
@@ -44,40 +51,40 @@ export async function sendPaymentReceiptSms(
   input: PaymentReceiptSmsInput
 ): Promise<PaymentReceiptSmsResult> {
   const { patient } = input
-  const contactPhone =
-    patient.isChild && patient.guardianPhone ? patient.guardianPhone : patient.phone
+  // A child is reached through the guardian.
+  const contactPhone = contactPhoneOf(patient)
   if (!contactPhone) return { sent: false }
 
   try {
-    // Both are integer CENTS; the SMS shows cedis.
-    const amountGHS = (Number(input.amount) / 100).toFixed(2)
-    const balanceGHS = input.balance !== null ? (Number(input.balance) / 100).toFixed(2) : '0.00'
+    // Both are integer CENTS; the SMS shows cedis, written the way every money text does
+    // (`formatAmount`: 1,250.00 — the templates carry the "GHS ").
+    const amountGHS = formatAmount(input.amount)
     const treatmentTypes = (input.description || '').split(' - ')[0] || 'Service Payment'
+    // The placeholders SMS_TEMPLATE_REGISTRY lists for each of the two texts. The text goes to a
+    // child's guardian, so it is addressed to the guardian and says whom the payment is for (Task 8.9).
+    const paid = {
+      patientName: patient.name,
+      ...textAudience(patient),
+      amount: amountGHS,
+      treatmentTypes,
+    }
 
     let message: string
-    if (input.paymentPlanId) {
+    // A balance nobody could read is not "GHS 0.00": the plain confirmation says nothing about it.
+    if (input.paymentPlanId && input.balance !== null) {
       const template = await resolveSmsTemplate(
         db,
         'payment:with_balance',
-        process.env.PAYMENT_PLAN_SMS ||
-          'Dear {Patientname}, thank you for your payment of GHS {amount} for {treatmenttypes}. Your current balance is GHS {balance}. Thank you!'
+        process.env.PAYMENT_PLAN_SMS || SMS_TEMPLATE_REGISTRY['payment:with_balance'].defaultText
       )
-      message = template
-        .replace(/{Patientname}/g, patient.name)
-        .replace(/{amount}/g, amountGHS)
-        .replace(/{treatmenttypes}/g, treatmentTypes)
-        .replace(/{balance}/g, balanceGHS)
+      message = renderSms(template, { ...paid, balance: formatAmount(input.balance) })
     } else {
       const template = await resolveSmsTemplate(
         db,
         'payment:confirmation',
-        process.env.PAYMENT_SMS ||
-          'Dear {Patientname}, thank you for your payment of GHS {amount} for {treatmenttypes}. Thank you!'
+        process.env.PAYMENT_SMS || SMS_TEMPLATE_REGISTRY['payment:confirmation'].defaultText
       )
-      message = template
-        .replace(/{Patientname}/g, patient.name)
-        .replace(/{amount}/g, amountGHS)
-        .replace(/{treatmenttypes}/g, treatmentTypes)
+      message = renderSms(template, paid)
     }
 
     const result = await sendSMS(

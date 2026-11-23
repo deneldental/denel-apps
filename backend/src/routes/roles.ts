@@ -5,12 +5,21 @@
  * The admin bypass in PermissionEngine means admin users pass all checks.
  */
 
+import { MATRIX_ROLE_CHANGED, roleLabel } from '@denel/rbac'
 import { and, eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
-import { permissions, rolePermissions, user } from '../db/schema'
+import {
+  permissionBundles,
+  permissions,
+  roleBundles,
+  rolePermissions,
+  roleScopes,
+  roles,
+} from '../db/schema'
 import { createAuditLog } from '../lib/audit'
 import { getCurrentUser, isAdmin } from '../lib/rbac'
+import { applicableBundleCount, buildRoleMatrixView } from '../lib/role-matrix-view'
 import type { HonoEnv } from '../lib/types'
 import { type AppScope, resolveRolePermissions } from '../rbac/engine/BundleResolver'
 import { PermissionEngine } from '../rbac/engine/PermissionEngine'
@@ -20,6 +29,11 @@ import { RoleService } from '../services/RoleService'
 const rolesApp = new Hono<HonoEnv>()
 
 // ─── Admin gate ───────────────────────────────────────────────────────────────
+
+/** A matrix save from a page loaded before the role was moved on or off the matrix (409). */
+class RoleChangedError extends Error {}
+/** The app was turned off for the role after the first look, before the role was locked (400). */
+class RoleAppRemovedError extends Error {}
 
 async function requireAdmin(c: any): Promise<string | null> {
   const authUser = await getCurrentUser(c)
@@ -356,92 +370,124 @@ rolesApp.get('/permissions/all', async (c) => {
 
 // ─── Role permission matrix ───────────────────────────────────────────────────
 
+const MATRIX_APPS: readonly AppScope[] = ['portal', 'pwa', 'hr']
+
+/** The app a matrix request is about (`?scope=`, the portal when absent), or null when unknown. */
+function matrixApp(raw: string | undefined): AppScope | null {
+  const scope = raw ?? 'portal'
+  return (MATRIX_APPS as readonly string[]).includes(scope) ? (scope as AppScope) : null
+}
+
+/** A role's name, built-in flag, apps and the scopes of its bundles; null for an unknown role. */
+async function loadRoleAccess(db: ReturnType<typeof getDb>, roleId: string) {
+  const [role] = await db
+    .select({ id: roles.id, name: roles.name, isSystem: roles.isSystem })
+    .from(roles)
+    .where(eq(roles.id, roleId))
+  if (!role) return null
+  const [scopeRows, bundleRows] = await Promise.all([
+    db
+      .select({ scope: roleScopes.interfaceScope })
+      .from(roleScopes)
+      .where(eq(roleScopes.roleId, roleId)),
+    db
+      .select({ scope: permissionBundles.scope })
+      .from(roleBundles)
+      .innerJoin(permissionBundles, eq(roleBundles.bundleId, permissionBundles.id))
+      .where(eq(roleBundles.roleId, roleId)),
+  ])
+  return {
+    ...role,
+    scopes: scopeRows.map((r) => r.scope),
+    bundleScopes: bundleRows.map((r) => r.scope),
+  }
+}
+
 // GET /api/roles/:id/permissions?scope=portal|pwa|hr
-// Returns every known permission with `granted` flag.
-// mode: 'matrix'    — role has explicit rows for this scope
-//       'bundle'    — no matrix rows; using bundle-resolved grants
-//       'inherited' — scope=pwa requested but no pwa rows exist; returns portal grants as fallback
+// Every known permission with `granted` = what that app really grants the role:
+// resolveRolePermissions for the app asked about, never another app's grants (P1-24 — the Team
+// app used to be filled from the portal's, as mode 'inherited'). See lib/role-matrix-view.ts.
+// mode: 'matrix' — the role has rows for this app and follows them there
+//       'bundle' — no rows; the role follows its bundles that apply to this app
 rolesApp.get('/:id/permissions', async (c) => {
   const adminId = await requireAdmin(c)
   if (!adminId) return c.json({ error: 'Admin access required' }, 403)
 
   const roleId = c.req.param('id')
-  const rawScope = c.req.query('scope') ?? 'portal'
-  if (rawScope !== 'portal' && rawScope !== 'pwa' && rawScope !== 'hr') {
-    return c.json({ error: 'Invalid scope. Use: portal | pwa | hr' }, 400)
-  }
-  // 'hr' used to be rejected here — role_scopes accepted it but the matrix
-  // editor did not, so an admin could grant HR interface access and then had no
-  // way to see or edit what that role could do in HR.
-  const scope: AppScope = rawScope
+  const scope = matrixApp(c.req.query('scope'))
+  if (!scope) return c.json({ error: 'Invalid scope. Use: portal | pwa | hr' }, 400)
   const db = getDb(process.env.DATABASE_URL!)
 
-  // All available permissions
-  const allPerms = await db
-    .select({
-      id: permissions.id,
-      module: permissions.module,
-      action: permissions.action,
-      description: permissions.description,
-    })
-    .from(permissions)
-    .orderBy(permissions.module, permissions.action)
+  const role = await loadRoleAccess(db, roleId)
+  if (!role) return c.json({ error: 'Role not found' }, 404)
 
-  // Check if role has matrix rows for the requested scope
-  const scopedMatrixRows = await db
-    .select({ permissionId: rolePermissions.permissionId })
-    .from(rolePermissions)
-    .where(and(eq(rolePermissions.roleId, roleId), eq(rolePermissions.scope, scope)))
+  const [allPermissions, matrixRows, effective] = await Promise.all([
+    db
+      .select({
+        id: permissions.id,
+        module: permissions.module,
+        action: permissions.action,
+        description: permissions.description,
+      })
+      .from(permissions)
+      .orderBy(permissions.module, permissions.action),
+    db
+      .select({ permissionId: rolePermissions.permissionId })
+      .from(rolePermissions)
+      .where(and(eq(rolePermissions.roleId, roleId), eq(rolePermissions.scope, scope))),
+    resolveRolePermissions(db, roleId, scope),
+  ])
 
-  let mode: 'matrix' | 'bundle' | 'inherited'
-  let effectiveSet: Set<string>
-
-  if (scope === 'pwa' && scopedMatrixRows.length === 0) {
-    // No PWA-specific rows yet — fall back to portal effective grants
-    mode = 'inherited'
-    const portalEffective = await resolveRolePermissions(db, roleId, 'portal')
-    effectiveSet = new Set(portalEffective.map((p) => `${p.module}:${p.action}`))
-  } else if (scopedMatrixRows.length > 0) {
-    mode = 'matrix'
-    const scopedEffective = await resolveRolePermissions(db, roleId, scope)
-    effectiveSet = new Set(scopedEffective.map((p) => `${p.module}:${p.action}`))
-  } else {
-    // Portal scope, no matrix rows — bundle mode
-    mode = 'bundle'
-    const effective = await resolveRolePermissions(db, roleId, 'portal')
-    effectiveSet = new Set(effective.map((p) => `${p.module}:${p.action}`))
-  }
-
-  const result = allPerms.map((p) => ({
-    id: p.id,
-    module: p.module,
-    action: p.action,
-    description: p.description,
-    granted: effectiveSet.has(`${p.module}:${p.action}`),
-  }))
-
-  return c.json({ success: true, data: { roleId, mode, scope, permissions: result } })
+  const view = buildRoleMatrixView({
+    roleId,
+    scope,
+    allPermissions,
+    matrixRowCount: matrixRows.length,
+    effective: new Set(effective.map((p) => `${p.module}:${p.action}`)),
+    roleScopes: role.scopes,
+    bundleCount: applicableBundleCount(role.bundleScopes, scope),
+    isSystem: role.isSystem,
+  })
+  return c.json({ success: true, data: view })
 })
 
-// PUT /api/roles/:id/permissions?scope=portal|pwa
+// PUT /api/roles/:id/permissions?scope=portal|pwa|hr
 // Body: { permissions: string[] }  where each entry is "module:action"
-// Replaces all rolePermissions rows for this (role, scope) and switches to matrix mode.
+// Replaces the role's rows for that app in one transaction. Any row puts the role on the matrix
+// there (its bundles stop applying in that app); an empty list deletes the rows, so the role
+// follows its bundles again ("Return to bundles"). Refused for an app the role does not use.
 rolesApp.put('/:id/permissions', async (c) => {
   const adminId = await requireAdmin(c)
   if (!adminId) return c.json({ error: 'Admin access required' }, 403)
 
   const roleId = c.req.param('id')
-  const scope = (c.req.query('scope') ?? 'portal') as 'portal' | 'pwa'
-  const body = await c.req.json()
+  const scope = matrixApp(c.req.query('scope'))
+  if (!scope) return c.json({ error: 'Invalid scope. Use: portal | pwa | hr' }, 400)
 
-  if (!Array.isArray(body.permissions)) {
+  const body = await c.req.json().catch(() => null)
+  if (!body || !Array.isArray(body.permissions)) {
     return c.json({ error: 'permissions must be an array of "module:action" strings' }, 400)
+  }
+  // The mode the page was loaded in (review M7). Optional, so an older page still saves.
+  const expectedMode: unknown = body.expectedMode
+  if (expectedMode !== undefined && expectedMode !== 'matrix' && expectedMode !== 'bundle') {
+    return c.json({ error: 'expectedMode must be "matrix" or "bundle"' }, 400)
   }
 
   const db = getDb(process.env.DATABASE_URL!)
 
+  const role = await loadRoleAccess(db, roleId)
+  if (!role) return c.json({ error: 'Role not found' }, 404)
+  // Refused for any list, the empty one (Return to bundles) included. Accepted consequence (Task
+  // 4.5a review): rows left on a custom role whose app was later turned off stay until the app is
+  // turned back on — harmless meanwhile, since the role cannot sign in there.
+  if (!role.scopes.includes(scope)) {
+    return c.json({ error: `${roleLabel(role.id, role.name)} does not use that app.` }, 400)
+  }
+
   // Resolve permission IDs for the given module:action pairs
-  const pairs = (body.permissions as string[])
+  const pairs = (body.permissions as unknown[])
+    .filter((s): s is string => typeof s === 'string')
     .map((s) => {
       const [module, action] = s.split(':')
       return { module, action }
@@ -456,22 +502,56 @@ rolesApp.put('/:id/permissions', async (c) => {
       : []
 
   const pairSet = new Set(pairs.map((p) => `${p.module}:${p.action}`))
-  const matchedIds = permRows.filter((r) => pairSet.has(`${r.module}:${r.action}`)).map((r) => r.id)
+  const matched = permRows.filter((r) => pairSet.has(`${r.module}:${r.action}`))
+  const matchedIds = matched.map((r) => r.id)
 
-  // Atomic replace: delete existing rows for this (role, scope), then insert new ones
-  await db
-    .delete(rolePermissions)
-    .where(and(eq(rolePermissions.roleId, roleId), eq(rolePermissions.scope, scope)))
-  if (matchedIds.length > 0) {
-    await db
-      .insert(rolePermissions)
-      .values(matchedIds.map((permissionId) => ({ roleId, permissionId, scope })))
+  // One transaction: a failed insert must not leave the role with its rows deleted.
+  try {
+    await db.transaction(async (tx) => {
+      // Review M5: the role's row is locked first, so two saves of the same role (two
+      // administrators, a double click) take turns instead of both deleting what they can see and
+      // then colliding on the insert.
+      await tx.select({ id: roles.id }).from(roles).where(eq(roles.id, roleId)).for('update')
+      // Audit 2, L2-12(a): the check above, that the role uses this app, was made before the role
+      // was locked. RoleService.setRoleScopes takes the same lock to turn an app off (and delete
+      // that app's rows), so asking again now, under the lock, is what keeps rows from being
+      // written for an app the role no longer uses: the two take turns, and the second sees the first.
+      const apps = await tx
+        .select({ scope: roleScopes.interfaceScope })
+        .from(roleScopes)
+        .where(eq(roleScopes.roleId, roleId))
+      if (!apps.some((a) => a.scope === scope)) throw new RoleAppRemovedError()
+      // Review M7: the page decided whether to ask first from the mode it loaded. If the role has
+      // been moved on or off the matrix since, nothing is written and the page reloads.
+      if (expectedMode !== undefined) {
+        const [row] = await tx
+          .select({ permissionId: rolePermissions.permissionId })
+          .from(rolePermissions)
+          .where(and(eq(rolePermissions.roleId, roleId), eq(rolePermissions.scope, scope)))
+          .limit(1)
+        if ((row ? 'matrix' : 'bundle') !== expectedMode) throw new RoleChangedError()
+      }
+      await tx
+        .delete(rolePermissions)
+        .where(and(eq(rolePermissions.roleId, roleId), eq(rolePermissions.scope, scope)))
+      if (matchedIds.length > 0) {
+        await tx
+          .insert(rolePermissions)
+          .values(matchedIds.map((permissionId) => ({ roleId, permissionId, scope })))
+      }
+    })
+  } catch (err) {
+    if (err instanceof RoleChangedError) {
+      return c.json({ code: 'ROLE_CHANGED', error: MATRIX_ROLE_CHANGED }, 409)
+    }
+    if (err instanceof RoleAppRemovedError) {
+      return c.json({ error: `${roleLabel(role.id, role.name)} does not use that app.` }, 400)
+    }
+    throw err
   }
 
   // Invalidate cache for all users holding this role
-  const usersWithRole = await db.select({ id: user.id }).from(user).where(eq(user.roleId, roleId))
-  const engine = new PermissionEngine(db)
-  await Promise.all(usersWithRole.map((u) => engine.invalidateCache(u.id)))
+  await new PermissionEngine(db).invalidateCacheForRole(roleId)
 
   c.set('skipAudit', true)
   await createAuditLog(db, {
@@ -479,8 +559,13 @@ rolesApp.put('/:id/permissions', async (c) => {
     action: 'role_permissions_updated',
     module: 'access_management',
     entityId: roleId,
-    entityName: `Role: ${roleId}`,
-    changes: { scope, permissionCount: matchedIds.length, permissions: body.permissions },
+    entityName: `Role: ${role.name}`,
+    // Review M6: the pairs that were saved, never the array the client sent.
+    changes: {
+      scope,
+      permissionCount: matchedIds.length,
+      permissions: matched.map((r) => `${r.module}:${r.action}`),
+    },
   })
 
   return c.json({ success: true, data: { permissionCount: matchedIds.length, scope } })

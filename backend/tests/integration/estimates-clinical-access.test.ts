@@ -281,8 +281,9 @@ describe.skipIf(skip)('estimates without payment access (D2, D7)', () => {
       expect(mine, 'the estimate is listed').toBeTruthy()
       // Pinned on purpose: a new field has to be added here on purpose, so nothing
       // that describes money already paid can slip into the clinical surface.
+      // `note` is the doctor's own note (Task 8.6, P2-22): the clinic's, kept off the invoice's description.
       expect(Object.keys(mine as object).sort()).toEqual(
-        ['createdAt', 'description', 'id', 'invoiceNumber', 'status', 'total'].sort()
+        ['createdAt', 'description', 'id', 'invoiceNumber', 'note', 'status', 'total'].sort()
       )
       expect(mine?.status).toBe('draft')
       expect(Number(mine?.total)).toBeGreaterThan(0)
@@ -315,6 +316,7 @@ describe.skipIf(skip)('estimates without payment access (D2, D7)', () => {
           'id',
           'invoiceNumber',
           'lines',
+          'note',
           'patientId',
           'status',
           'subtotal',
@@ -346,6 +348,26 @@ describe.skipIf(skip)('estimates without payment access (D2, D7)', () => {
       for (const forbidden of ['payments', 'patient', 'paidAmount', 'balance', 'plan']) {
         expect(e, `must not expose ${forbidden}`).not.toHaveProperty(forbidden)
       }
+    })
+
+    it('GET /api/estimates/:id returns note', async () => {
+      // Task 8.6 (P2-22): the note the doctor typed is the estimate's `note`, kept in its own column. The
+      // invoice's `description` stays empty: that is the text a statement and the patient app would show.
+      const { status, json } = await call('doctorA', 'GET', `/api/estimates/${estimateId}`)
+      expect(status, JSON.stringify(json)).toBe(200)
+      const e = data(json) as Json
+      expect(e.note).toBe('estimate by doctorA')
+      expect(e.description).toBeNull()
+
+      const stored = await invoiceRow(estimateId)
+      expect(stored.internalNote).toBe('estimate by doctorA')
+      expect(stored.description).toBeNull()
+
+      // The list carries it too, for the doctor's own estimates tab.
+      const list = await call('doctorA', 'GET', `/api/estimates/patient/${patientA}`)
+      const mine = rows(list.json).find((x) => x.id === estimateId)
+      expect(mine?.note).toBe('estimate by doctorA')
+      expect(mine?.description).toBeNull()
     })
 
     it('shows an estimate reception has already issued, with its real status', async () => {
@@ -661,6 +683,45 @@ describe.skipIf(skip)('estimates without payment access (D2, D7)', () => {
     it('a doctor still sees their own scheduled visits', async () => {
       const { visits } = await visitsOf('doctorB')
       expect(visits.map((v) => v.appointmentId)).toContain(apptB)
+    })
+
+    // Task 8.8 (P2-24): a completed visit vanished from Activity the moment it was completed, and a
+    // RESCHEDULED one was missing until check-in (the old list named four statuses). The day's list keeps
+    // every visit of the day except the ones that never happened; the screens split off the done ones.
+    it('GET /api/worklist/doctor and /reception list a completed and a rescheduled visit of the day', async () => {
+      const made: Record<string, string> = {}
+      for (const status of ['completed', 'rescheduled', 'cancelled', 'no_show', 'scheduled']) {
+        const [a] = await db
+          .insert(appointments)
+          .values({
+            patientId: patientB,
+            doctorId: doctorRowOf.doctorB,
+            date: new Date(),
+            status,
+            type: 'consultation',
+          })
+          .returning({ id: appointments.id })
+        made[status] = a.id
+        apptIds.push(a.id)
+      }
+
+      const doctor = await visitsOf('doctorB')
+      const reception = await call('receptionist', 'GET', '/api/worklist/reception')
+      expect(doctor.status).toBe(200)
+      expect(reception.status).toBe(200)
+
+      for (const [which, visits] of [
+        ['doctor', doctor.visits],
+        ['reception', (data(reception.json)?.visits ?? []) as Json[]],
+      ] as const) {
+        const byId = new Map(visits.map((v) => [v.appointmentId as string, v]))
+        expect(byId.get(made.completed)?.status, `${which}: completed`).toBe('completed')
+        expect(byId.get(made.rescheduled)?.status, `${which}: rescheduled`).toBe('rescheduled')
+        expect(byId.get(made.scheduled)?.status, `${which}: scheduled`).toBe('scheduled')
+        // The ones that never happened stay off the day's list.
+        expect(byId.has(made.cancelled), `${which}: cancelled`).toBe(false)
+        expect(byId.has(made.no_show), `${which}: no_show`).toBe(false)
+      }
     })
   })
 

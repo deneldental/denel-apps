@@ -22,7 +22,8 @@
 
 import { validateBackendEnv } from '../src/config/env'
 import { DEFAULT_SMS_TEMPLATES } from '../src/lib/constants'
-import { sendSMS } from '../src/lib/sms'
+import { devTextsRealRecipients, sendSMS } from '../src/lib/sms'
+import { renderSms } from '../src/lib/sms-templates'
 
 validateBackendEnv()
 
@@ -42,15 +43,23 @@ const ONLY = (args.get('only') ?? '')
 
 const TEST_PHONE = '0553424972'
 const CLINIC = 'Framada'
+
+// TEST_PHONE is not ours. In local development it is only reachable while the
+// machine texts real recipients — then refuse rather than text a stranger.
+if (!DRY && devTextsRealRecipients()) {
+  console.error(
+    `Refusing to run: this machine sends texts to real numbers (SMS_DEV_SEND_TO_REAL_RECIPIENTS) and ${TEST_PHONE} is not ours. Use --dry, or turn the switch off.`
+  )
+  process.exit(1)
+}
 const PATIENT_NAME = 'Smoke Test Patient'
 const PATIENT_ID = 'FDM999'
 
-// Templates — substitute the same tokens the runtime substitutes.
-const fill = (t: string, vars: Record<string, string | number>) =>
-  Object.entries(vars).reduce(
-    (acc, [k, v]) => acc.replaceAll(`{${k}}`, String(v)),
-    t
-  )
+// Templates — filled by the runtime's own renderer (placeholder names match whatever their capitals).
+const fill = renderSms
+// Who the shipped texts are addressed to (Task 8.9): the smoke patient is an adult, so the reader is
+// the patient and nothing says whom the text is about.
+const AUDIENCE = { recipientName: PATIENT_NAME, forPatient: '' }
 
 type Scenario = {
   name: string
@@ -68,6 +77,7 @@ const scenarios: Scenario[] = [
     message: fill(DEFAULT_SMS_TEMPLATES.welcome, {
       ClinicName: CLINIC,
       Patientname: PATIENT_NAME,
+      ...AUDIENCE,
       PatientID: PATIENT_ID,
     }),
   },
@@ -79,6 +89,7 @@ const scenarios: Scenario[] = [
     category: 'Appointment created',
     message: fill(DEFAULT_SMS_TEMPLATES.appointment, {
       Patientname: PATIENT_NAME,
+      ...AUDIENCE,
       date: 'Mon 02 Jun 2026',
       time: '10:30 AM',
     }),
@@ -109,6 +120,7 @@ const scenarios: Scenario[] = [
     category: 'Payment received confirmation',
     message: fill(DEFAULT_SMS_TEMPLATES.payment, {
       Patientname: PATIENT_NAME,
+      ...AUDIENCE,
       amount: '450.00',
       treatmenttypes: 'Scaling and Polishing',
     }),
@@ -119,6 +131,7 @@ const scenarios: Scenario[] = [
     category: 'Payment plan installment payment',
     message: fill(DEFAULT_SMS_TEMPLATES.paymentPlan, {
       Patientname: PATIENT_NAME,
+      ...AUDIENCE,
       amount: '200.00',
       treatmenttypes: 'Orthodontic Treatment',
       balance: '1800.00',
@@ -130,6 +143,7 @@ const scenarios: Scenario[] = [
     category: 'Payment plan created',
     message: fill(DEFAULT_SMS_TEMPLATES.paymentPlanCreated, {
       Patientname: PATIENT_NAME,
+      ...AUDIENCE,
       ClinicName: CLINIC,
       total: '2000.00',
       installments: '5',
@@ -141,7 +155,7 @@ const scenarios: Scenario[] = [
     name: 'payment_overdue',
     type: 'bulk',
     category: 'Payment overdue dunning (dashboard Remind button)',
-    message: `Dear ${PATIENT_NAME}, this is a gentle reminder about your outstanding payment of GHS 450.00. Please contact Framada Dental Clinic to arrange payment. Thank you!`,
+    message: `Dear ${PATIENT_NAME}, this is a gentle reminder about your outstanding payment of GHS 450.00. Please contact Denel Dental to arrange payment. Thank you!`,
   },
 
   // ── CRM / lifecycle (cron) ───────────────────────────────────────────────

@@ -32,9 +32,14 @@ export function isPastAppointmentDate(date: Date, now: Date = new Date()): boole
 
 /**
  * Guard for appointment dates. Rejects any date that falls **before today**
- * (clinic-local 00:00). Same-day past times are allowed — a receptionist
- * documenting a 9 AM walk-in at 11 AM is legitimate, but back-dating to
- * yesterday or earlier is not.
+ * (clinic-local 00:00): back-dating to yesterday or earlier is not allowed.
+ *
+ * It judges the DAY only. The TIME of a new booking is `isBookingTimePast`
+ * in `@denel/utils` (at most five minutes back), which the routes that book
+ * a visit ask on top of this (Task 8.8, P2-04) — it is deliberately not in
+ * this file, whose exports two route tests replace with a fixed list. A
+ * walk-in who is already here (`checked_in`), documented at 11 AM for 9 AM,
+ * is recorded as it happens and is not time-checked.
  *
  * Returns null when the date is acceptable, or an error tuple suitable for
  * `return c.json(...)` when it isn't.

@@ -22,6 +22,7 @@ import {
   permanentlyDeletePaymentPlan,
   unarchivePaymentPlan,
 } from '@/lib/actions/payment-plans'
+import { useCan } from '@/lib/permissions-context'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { AdminPasswordDialog } from '@/shared/components/ui/admin-password-dialog'
@@ -93,6 +94,10 @@ type TypeFilter = 'all' | 'invoice' | 'plan'
 export function ArchivedTab({ patientId, isAdmin, onRefresh }: ArchivedTabProps) {
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null)
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all')
+  // Restoring an invoice or a plan asks payments:delete (`POST /api/invoices/:id/unarchive`,
+  // `POST /api/payment-plans/:id/unarchive`), the same permission as archiving it. The permanent Delete
+  // beside it keeps its own rule (`isAdmin`, the admin password): this gate is not its business.
+  const canRestore = useCan('payments', 'delete')
 
   const ARCHIVED_KEY = queryKeys.patients.archived(patientId)
   const archivedQuery = useApiQuery<{ invoices: ArchivedInvoice[]; plans: ArchivedPlan[] }>(
@@ -313,10 +318,12 @@ export function ArchivedTab({ patientId, isAdmin, onRefresh }: ArchivedTabProps)
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-2">
-                      <Button size="sm" variant="outline" onClick={() => handleRestore(row)}>
-                        <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-                        Restore
-                      </Button>
+                      {canRestore && (
+                        <Button size="sm" variant="outline" onClick={() => handleRestore(row)}>
+                          <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+                          Restore
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="destructive"

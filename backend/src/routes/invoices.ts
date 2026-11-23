@@ -1,7 +1,8 @@
+import { formatAmount } from '@denel/utils'
 import { and, asc, count, desc, eq, gt, isNotNull, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { getDb } from '../db'
+import { type DB, getDb } from '../db'
 import {
   invoiceLines,
   invoices,
@@ -13,6 +14,7 @@ import {
 } from '../db/schema'
 import { verifyAdminPassword } from '../lib/archive'
 import { recordDiffAudit } from '../lib/audit'
+import { COMMISSION_RATE_MESSAGE, commissionRateSchema } from '../lib/commission-rate'
 import { lockInvoice } from '../lib/db-locks'
 import { errMessage } from '../lib/error-message'
 import { EstimateValidationError } from '../lib/estimate-service'
@@ -22,7 +24,7 @@ import {
   recomputeInvoiceTotals,
   voidInvoice,
 } from '../lib/invoice-service'
-import { writeTimeline } from '../lib/ledger-service'
+import { getWalletBalance, writeTimeline } from '../lib/ledger-service'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { applyCreditToInvoice } from '../lib/payment-service'
@@ -57,7 +59,8 @@ const addLineSchema = z.object({
   providerId: z.string().nullish(),
   specialistId: z.string().uuid().nullish(),
   deferRevenue: z.boolean().optional(),
-  commissionRate: z.coerce.number().nullish(),
+  // 0–100 percent of the line (batch B2, 3-13); null = the specialist's default.
+  commissionRate: commissionRateSchema.nullish(),
   // F2: tax classification propagated from services.taxStatus at line creation
   taxStatus: z.enum(['exempt', 'standard', 'zero_rated']).optional(),
 })
@@ -339,6 +342,21 @@ invoicesApp.post('/:id/send-to-reception', async (c) => {
 
 // ── Phase 2: invoice composition, issue, void ────────────────────────────────
 
+/**
+ * The columns an invoice line read carries of its specialist and its revenue account (Task 8.18, fix round
+ * 1). The read used to load `with: { revenueAccount: true, specialist: true }`, so every `payments:read`
+ * holder (the receptionist) was sent the WHOLE `specialists` row of each line's doctor: the TIN, the payout
+ * method and account, the commission and withholding-tax rates, the calendar id and the contact e-mail and
+ * phone (since Task 8.3 every billed line carries a specialist). The lists are explicit so that a column
+ * added to either table later is not sent by default, in the style of `LAB_CASE_PATIENT_COLUMNS`; a column
+ * goes on one only with a screen that shows it (`tests/routes/invoice-lines-read-named-columns.test.ts`
+ * pins both). The screens read the account's `code` (the composer) and nothing of the specialist; the
+ * portal's `InvoiceLine` type declares `{ id, name }` for the specialist and `{ id, code, name }` for the
+ * account, which is what is kept. The line's own columns are not narrowed.
+ */
+export const INVOICE_LINE_SPECIALIST_COLUMNS = { id: true, name: true } as const
+export const INVOICE_LINE_ACCOUNT_COLUMNS = { id: true, code: true, name: true } as const
+
 // GET /api/invoices/:id/lines — fetch line items for an invoice
 invoicesApp.get('/:id/lines', async (c) => {
   const user = await getCurrentUser(c)
@@ -350,7 +368,10 @@ invoicesApp.get('/:id/lines', async (c) => {
   const db = getDb(process.env.DATABASE_URL!)
   const lines = await db.query.invoiceLines.findMany({
     where: eq(invoiceLines.invoiceId, id),
-    with: { revenueAccount: true, specialist: true },
+    with: {
+      revenueAccount: { columns: INVOICE_LINE_ACCOUNT_COLUMNS },
+      specialist: { columns: INVOICE_LINE_SPECIALIST_COLUMNS },
+    },
     orderBy: [asc(invoiceLines.lineNumber)],
   })
   return c.json({ success: true, data: lines })
@@ -367,7 +388,12 @@ invoicesApp.post('/:id/lines', async (c) => {
   const db = getDb(process.env.DATABASE_URL!)
   const parsed = addLineSchema.safeParse(await c.req.json().catch(() => null))
   if (!parsed.success) {
-    return c.json({ error: 'Invalid request', issues: parsed.error.issues }, 400)
+    // A commission outside 0–100 says so in a sentence the screen can show.
+    const badRate = parsed.error.issues.some((issue) => issue.path[0] === 'commissionRate')
+    return c.json(
+      { error: badRate ? COMMISSION_RATE_MESSAGE : 'Invalid request', issues: parsed.error.issues },
+      400
+    )
   }
   const body = parsed.data
 
@@ -553,9 +579,9 @@ invoicesApp.post('/:id/void', async (c) => {
   }
 })
 
-// POST /api/invoices/:id/apply-credit — auto-apply patient unallocated credit
-// FIFO across their posted payments. Returns the total applied + list of
-// allocations created.
+// POST /api/invoices/:id/apply-credit — auto-apply patient credit FIFO across
+// the payments they made, never more than their wallet holds. Returns the total
+// applied + list of allocations created.
 invoicesApp.post('/:id/apply-credit', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -580,12 +606,16 @@ invoicesApp.post('/:id/apply-credit', async (c) => {
     )
   }
 
-  // Oldest unallocated credits first.
+  const patientId = invoice.patientId
+
+  // Oldest unallocated credits first. Only payments the patient MADE count: a posted refund
+  // (direction 'outgoing') carries `unallocated_amount = amount` and would be picked up as credit.
   const credits = await db.query.payments.findMany({
     where: and(
       eq(payments.partyType, 'patient'),
-      eq(payments.partyId, invoice.patientId),
+      eq(payments.partyId, patientId),
       eq(payments.status, 'posted'),
+      eq(payments.direction, 'incoming'),
       gt(payments.unallocatedAmount, 0)
     ),
     orderBy: [asc(payments.paymentDate), asc(payments.createdAt)],
@@ -596,16 +626,21 @@ invoicesApp.post('/:id/apply-credit', async (c) => {
   // mid-loop left the earlier allocations permanently applied while the
   // caller got a 400 — a partial, non-atomic credit application.
   type Applied = { paymentId: string; amount: number; journalEntryId: string }
-  let result: { applied: Applied[]; remaining: number }
+  let result: { applied: Applied[]; remaining: number; walletAtStart: number }
   try {
     result = await db.transaction(async (tx) => {
       let remaining = Number(invoice.balance)
+      // The wallet is the credit that is spent. A payment's `unallocated_amount` is history (a
+      // wallet-method payment or a refund lowers the wallet without touching it), so the payments
+      // can add up to more than the wallet holds: never apply more than the wallet has left.
+      const walletAtStart = await getWalletBalance(tx, patientId)
+      let walletLeft = walletAtStart
       const applied: Applied[] = []
       for (const pmt of credits) {
-        if (remaining <= 0) break
+        if (remaining <= 0 || walletLeft <= 0) break
         const credit = Number(pmt.unallocatedAmount)
         if (credit <= 0) continue
-        const applyAmount = Math.min(credit, remaining)
+        const applyAmount = Math.min(credit, remaining, walletLeft)
         const res = await applyCreditToInvoice(tx, pmt.id, invoice.id, applyAmount, user.id)
         applied.push({
           paymentId: pmt.id,
@@ -613,15 +648,29 @@ invoicesApp.post('/:id/apply-credit', async (c) => {
           journalEntryId: res.journalEntry.id,
         })
         remaining -= applyAmount
+        walletLeft -= applyAmount
       }
-      return { applied, remaining }
+      return { applied, remaining, walletAtStart }
     })
   } catch (err: unknown) {
     const pgErr = err as { message?: string }
     return c.json({ error: pgErr.message ?? 'Failed to apply credit' }, 400)
   }
 
-  if (result.applied.length === 0) return c.json({ error: 'No patient credit available' }, 400)
+  if (result.applied.length === 0) {
+    // The composer's button offers the whole wallet, so a wallet that HOLDS credit gets the reason:
+    // credit no payment the patient made backs (a credit note's, a top-up from the wallet route) is
+    // not something this route can draw on. Receive payment's Wallet credit source can spend it.
+    if (result.walletAtStart > 0) {
+      return c.json(
+        {
+          error: `The patient's wallet holds GHS ${formatAmount(result.walletAtStart)}, but none of it was paid in as a payment that can be applied from here (credit from a credit note, for example). Use Receive payment and choose Wallet credit.`,
+        },
+        400
+      )
+    }
+    return c.json({ error: 'No patient credit available' }, 400)
+  }
   return c.json({
     success: true,
     data: {
@@ -791,36 +840,42 @@ invoicesApp.post('/', async (c) => {
   }
   const body = parsed.data
 
+  // The number and the insert are ONE transaction: the number is read under a transaction lock
+  // (`generateInvoiceNumber`) that is released only when the invoice is committed, so two invoices
+  // raised at the same moment cannot take the same number. Asked for on the pool, the lock would be
+  // released at once, before the insert.
   const { generateInvoiceNumber } = await import('../lib/ledger-service')
-  const invoiceNumber = await generateInvoiceNumber(db)
-
-  const [invoice] = await db
-    .insert(invoices)
-    .values({
-      invoiceNumber,
-      patientId: body.patientId,
-      planId: body.planId ?? null,
-      type: body.type ?? 'one_time',
-      status: 'draft',
-      // A header with no lines genuinely totals zero. From the first line
-      // write on, these columns are re-derived by `recomputeInvoiceTotals`
-      // (D5), so they stay in step with the lines while the invoice is a draft.
-      amount: 0,
-      paidAmount: 0,
-      subtotal: 0,
-      discountTotal: 0,
-      taxableAmount: 0,
-      taxTotal: 0,
-      total: 0,
-      balance: 0,
-      currency: body.currency ?? 'GHS',
-      dueDate: body.dueDate ? new Date(body.dueDate) : null,
-      issueDate: body.issueDate ?? null,
-      description: body.description ?? null,
-      treatmentPlanId: body.treatmentPlanId ?? null,
-      createdBy: user.id,
-    })
-    .returning()
+  const invoice = await db.transaction(async (tx) => {
+    const invoiceNumber = await generateInvoiceNumber(tx as unknown as DB)
+    const [created] = await tx
+      .insert(invoices)
+      .values({
+        invoiceNumber,
+        patientId: body.patientId,
+        planId: body.planId ?? null,
+        type: body.type ?? 'one_time',
+        status: 'draft',
+        // A header with no lines genuinely totals zero. From the first line
+        // write on, these columns are re-derived by `recomputeInvoiceTotals`
+        // (D5), so they stay in step with the lines while the invoice is a draft.
+        amount: 0,
+        paidAmount: 0,
+        subtotal: 0,
+        discountTotal: 0,
+        taxableAmount: 0,
+        taxTotal: 0,
+        total: 0,
+        balance: 0,
+        currency: body.currency ?? 'GHS',
+        dueDate: body.dueDate ? new Date(body.dueDate) : null,
+        issueDate: body.issueDate ?? null,
+        description: body.description ?? null,
+        treatmentPlanId: body.treatmentPlanId ?? null,
+        createdBy: user.id,
+      })
+      .returning()
+    return created
+  })
 
   return c.json({ success: true, data: invoice })
 })

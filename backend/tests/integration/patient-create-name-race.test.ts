@@ -11,6 +11,14 @@
  * instead of hoping two `Promise.all`-fired requests happen to race at the
  * DB level, which isn't guaranteed by anything.
  *
+ * The check itself no longer lives in the route: `claimPatientName`
+ * (lib/patient-name.ts) is the one place that decides it, and both
+ * POST /api/patients (this file) and a rename through PATCH /api/patients/:id
+ * (patient-rename-name.test.ts) call it inside the transaction that writes the
+ * name. The third test below does not call it, it repeats its SQL, so it
+ * proves the mechanism; patient-rename-name.test.ts forces the same
+ * interleave through the real helper.
+ *
  *   DATABASE_URL=postgresql://framada:framada@localhost:5433/framada \
  *     npx vitest run tests/integration/patient-create-name-race.test.ts
  */
@@ -18,9 +26,10 @@
 import { Hono } from 'hono'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
+import { isLocalDatabaseUrl } from '../_local-db'
 
 const RAW_DB_URL = process.env.DATABASE_URL ?? ''
-const IS_LOCAL = /@(localhost|127\.0\.0\.1|host\.docker\.internal)([:/]|$)/.test(RAW_DB_URL)
+const IS_LOCAL = isLocalDatabaseUrl(RAW_DB_URL)
 /** Never run against Neon/production — this suite commits rows. */
 const skip = !IS_LOCAL
 

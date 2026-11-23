@@ -33,6 +33,7 @@ import { PaymentPlanSheet } from '@/features/payment-plans/components/payment-pl
 import { createPaymentPlanWithLines } from '@/lib/actions/payment-plans'
 import { api } from '@/lib/api-client'
 import { formatAmount, formatCurrency } from '@/shared/utils/currency'
+import { browserAsks } from './_browser-asks'
 import { installRadixPolyfills } from './_service-lines-kit'
 import { renderWithRouter } from './_test-utils'
 
@@ -134,5 +135,170 @@ describe('a plan built from an estimate', () => {
       )
     )
     expect(createPaymentPlanWithLines).not.toHaveBeenCalled()
+  })
+})
+
+// Task 8.13 (P2-23, P1-59) — the sheet reset its fields only when it was opened again, so after the
+// plan was created, or the form thrown away with Discard, what had been typed still counted as
+// unsaved and the browser asked "Leave site?". Here `open` stays true (the parent has not closed the
+// sheet yet), so the fields themselves must be clean.
+describe('the leave-page prompt (Task 8.13)', () => {
+  function mountWithSpies() {
+    const onOpenChange = vi.fn()
+    const onSuccess = vi.fn()
+    renderWithRouter(
+      <PaymentPlanSheet
+        patientId="pat-1"
+        sourceInvoiceId="inv-1"
+        open
+        onOpenChange={onOpenChange}
+        onSuccess={onSuccess}
+      />
+    )
+    return { onOpenChange, onSuccess }
+  }
+
+  it('after success the browser does not ask', async () => {
+    const { onOpenChange, onSuccess } = mountWithSpies()
+    await screen.findByText('Night Guard')
+    fireEvent.change(perInstallment(), { target: { value: '155' } })
+    expect(browserAsks()).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: /create|save/i }))
+
+    await waitFor(() => expect(createPaymentPlanWithLines).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+    await waitFor(() => expect(browserAsks()).toBe(false))
+  })
+
+  // P1-59: "After choosing Discard on a portal form the browser can still ask Leave site?".
+  it('after Discard the browser does not ask', async () => {
+    const { onOpenChange } = mountWithSpies()
+    await screen.findByText('Night Guard')
+    fireEvent.change(perInstallment(), { target: { value: '155' } })
+    fireEvent.change(screen.getByLabelText(/additional notes/i), {
+      target: { value: 'Pays on the 5th' },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(await screen.findByText('Discard unsaved changes?')).toBeInTheDocument()
+    expect(onOpenChange).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    await waitFor(() => expect(browserAsks()).toBe(false))
+    expect(createPaymentPlanWithLines).not.toHaveBeenCalled()
+  })
+
+  it('keeps asking when the plan was refused: what was typed is still unsaved', async () => {
+    vi.mocked(createPaymentPlanWithLines).mockResolvedValue({
+      success: false,
+      error: 'The estimate was already converted.',
+    } as never)
+    const { onOpenChange, onSuccess } = mountWithSpies()
+    await screen.findByText('Night Guard')
+    fireEvent.change(perInstallment(), { target: { value: '155' } })
+
+    fireEvent.click(screen.getByRole('button', { name: /create|save/i }))
+
+    await waitFor(() => expect(createPaymentPlanWithLines).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.getByRole('button', { name: /create|save/i })).toBeEnabled())
+    expect(onSuccess).not.toHaveBeenCalled()
+    expect(onOpenChange).not.toHaveBeenCalled()
+    expect(perInstallment()).toHaveValue(155)
+    expect(browserAsks()).toBe(true)
+  })
+})
+
+// Task 8.13, fix round 1 — the guard asks about what the PERSON changed. A plan opened from an estimate
+// starts with the estimate's lines (read-only: it bills the estimate exactly), which are where the form
+// starts, not work; the "Create plan" button still reads `isDirty`, which also counts them (a flexible
+// plan from an estimate needs nothing typed, so that button must stay enabled).
+describe('the leave-page prompt on a plan opened from an estimate (Task 8.13, fix round 1)', () => {
+  function mountWithClose() {
+    const onOpenChange = vi.fn()
+    renderWithRouter(
+      <PaymentPlanSheet
+        patientId="pat-1"
+        sourceInvoiceId="inv-1"
+        open
+        onOpenChange={onOpenChange}
+      />
+    )
+    return { onOpenChange }
+  }
+
+  it('an untouched plan sheet opened from an estimate does not ask', async () => {
+    const { onOpenChange } = mountWithClose()
+    await screen.findByText('Night Guard')
+    expect(browserAsks()).toBe(false)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(screen.queryByText('Discard unsaved changes?')).not.toBeInTheDocument()
+    expect(createPaymentPlanWithLines).not.toHaveBeenCalled()
+  })
+
+  it('notes typed on it are work: the browser asks, and so does Cancel', async () => {
+    const { onOpenChange } = mountWithClose()
+    await screen.findByText('Night Guard')
+
+    fireEvent.change(screen.getByLabelText(/additional notes/i), {
+      target: { value: 'Pays on the 5th' },
+    })
+    expect(browserAsks()).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    expect(await screen.findByText('Discard unsaved changes?')).toBeInTheDocument()
+    expect(onOpenChange).not.toHaveBeenCalled()
+  })
+
+  it('an installment amount, a start date and a flexible total typed on it are work too', async () => {
+    mountWithClose()
+    await screen.findByText('Night Guard')
+    expect(browserAsks()).toBe(false)
+
+    fireEvent.change(perInstallment(), { target: { value: '100' } })
+    expect(browserAsks()).toBe(true)
+    fireEvent.change(perInstallment(), { target: { value: '' } })
+    expect(browserAsks()).toBe(false)
+
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2099-01-05' } })
+    expect(browserAsks()).toBe(true)
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '' } })
+    expect(browserAsks()).toBe(false)
+
+    fireEvent.click(screen.getByLabelText('Flexible Installments'))
+    fireEvent.change(await screen.findByLabelText(/total amount/i), { target: { value: '310' } })
+    expect(browserAsks()).toBe(true)
+  })
+
+  it('a treatment added to a new plan is work: its lines differ from where the form started', async () => {
+    renderWithRouter(<PaymentPlanSheet patientId="pat-1" open onOpenChange={() => {}} />)
+    const add = await screen.findByRole('button', { name: /add treatment/i })
+    expect(browserAsks()).toBe(false)
+
+    fireEvent.click(add)
+
+    expect(browserAsks()).toBe(true)
+  })
+
+  it('the Create plan button does not read the guard: a flexible plan from an estimate needs nothing typed', async () => {
+    mountWithClose()
+    await screen.findByText('Night Guard')
+    expect(browserAsks()).toBe(false)
+
+    fireEvent.click(screen.getByLabelText('Flexible Installments'))
+
+    const create = screen.getByRole('button', { name: /create|save/i })
+    await waitFor(() => expect(create).toBeEnabled())
+    fireEvent.click(create)
+    await waitFor(() => expect(createPaymentPlanWithLines).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(createPaymentPlanWithLines).mock.calls[0][0]).toMatchObject({
+      sourceInvoiceId: 'inv-1',
+      scheduleType: 'flexible',
+    })
   })
 })

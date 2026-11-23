@@ -15,7 +15,9 @@
  * Port: the container publishes on FRAMADA_DB_PORT (default 5433 — NOT 5432,
  * so it can't collide with a system Postgres or another project's container).
  * docker-compose.dev.yml reads the same variable, so the two never drift.
- * Override the whole URL with LOCAL_DATABASE_URL if your local DB differs.
+ * A Postgres you run yourself replaces the container: put its whole URL in
+ * LOCAL_DATABASE_URL or backend/.db-local-url (see own-postgres.mjs). Every run
+ * prints which database it uses, on stderr.
  *
  * Container engine: `db:local:up` uses Podman if present, else Docker; force it
  * with FRAMADA_CONTAINER_ENGINE. This script only needs the DB reachable on the
@@ -25,6 +27,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { describeUrl, ownPostgres } from './own-postgres.mjs'
 
 const backendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = path.resolve(backendDir, '..')
@@ -38,7 +41,7 @@ const binDirs = [
 
 const PORT = process.env.FRAMADA_DB_PORT ?? '5433'
 
-// Host resolution: LOCAL_DATABASE_URL (full override) > FRAMADA_DB_HOST >
+// Container host resolution (when no own Postgres is set): FRAMADA_DB_HOST >
 // `.db-local-host` (pinned by `db:local:up` — a Podman/WSL machine IP when
 // localhost isn't forwarded) > "localhost".
 function localDbHost() {
@@ -52,9 +55,14 @@ function localDbHost() {
   return 'localhost'
 }
 
-const LOCAL_DB =
-  process.env.LOCAL_DATABASE_URL ??
-  `postgresql://framada:framada@${localDbHost()}:${PORT}/framada`
+const own = ownPostgres()
+const LOCAL_DB = own?.url ?? `postgresql://framada:framada@${localDbHost()}:${PORT}/framada`
+
+// Name the database up front: pointed at the wrong one, every query fails far
+// from here (ECONNREFUSED in the backend's startup log).
+console.error(
+  `[dev-local] database: ${describeUrl(LOCAL_DB)} (${own ? own.source : 'the docker-compose.dev.yml container'})`
+)
 
 // Windows env vars are case-insensitive, so patch whichever key is actually set.
 const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'

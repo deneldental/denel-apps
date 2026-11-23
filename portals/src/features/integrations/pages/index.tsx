@@ -17,6 +17,15 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
+import {
+  emailTileNote,
+  emailTileStatus,
+  type HubStatus,
+  providerNames,
+  STATUS_LABEL,
+  storageWarning,
+  visibleTiles,
+} from '@/features/integrations/lib/hub-tiles'
 import { listApiKeys } from '@/lib/actions/api-keys'
 import { getGoogleOAuthConfig } from '@/lib/actions/google-calendar'
 import { getGoogleContactsStatus } from '@/lib/actions/google-contacts'
@@ -26,6 +35,7 @@ import {
   getCloudinaryStatus,
   getCronEngineStatus,
   getDoSpacesStatus,
+  getEmailIntegrationStatus,
   getHubtelStatus,
   getR2Status,
   getStorageRouting,
@@ -35,7 +45,13 @@ import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import { Card, CardContent } from '@/shared/components/ui/card'
 
-type StatusKind = 'connected' | 'disconnected' | 'needs_config' | 'checking'
+/**
+ * `not_set_up` and `unknown` are what the page can truthfully say about something it cannot
+ * configure itself (e-mail): the server has no key, or the page could not find out. A status call
+ * that FAILED is `unknown` ("Couldn't check") — never `needs_config`, which claims a setup problem
+ * the page did not see.
+ */
+type StatusKind = HubStatus
 
 type Integration = {
   id: string
@@ -69,13 +85,15 @@ const STATUS_RESOLVERS: Record<string, () => Promise<StatusKind>> = {
   },
   'hubtel-sms': async () => {
     const res = await getHubtelStatus()
-    return res.success && res.data?.hasClientId && res.data?.hasClientSecret
-      ? 'connected'
-      : 'needs_config'
+    if (!res.success || !res.data) return 'unknown'
+    return res.data.hasClientId && res.data.hasClientSecret ? 'connected' : 'needs_config'
   },
+  // E-mail is set on the server, not on this page: the server says only whether it holds the key.
+  'resend-email': async () => emailTileStatus(await getEmailIntegrationStatus()),
   'cloudflare-r2': async () => {
     const res = await getR2Status()
-    return res.success && res.data?.hasAccessKey && res.data?.hasSecretKey && res.data?.bucket
+    if (!res.success || !res.data) return 'unknown'
+    return res.data.hasAccessKey && res.data.hasSecretKey && res.data.bucket
       ? 'connected'
       : 'needs_config'
   },
@@ -93,9 +111,8 @@ const STATUS_RESOLVERS: Record<string, () => Promise<StatusKind>> = {
   },
   'db-backup': async () => {
     const res = await getBackupStatus()
-    return res.success && res.data?.hasConnectionString && res.data?.enabled
-      ? 'connected'
-      : 'needs_config'
+    if (!res.success || !res.data) return 'unknown'
+    return res.data.hasConnectionString && res.data.enabled ? 'connected' : 'needs_config'
   },
   upstash: async () => {
     const res = await getUpstashStatus()
@@ -105,14 +122,14 @@ const STATUS_RESOLVERS: Record<string, () => Promise<StatusKind>> = {
   },
   'cron-engine': async () => {
     const res = await getCronEngineStatus()
-    if (!res.success || !res.data) return 'needs_config'
+    if (!res.success || !res.data) return 'unknown'
     return res.data.config.nodeCronEnabled || res.data.config.qstashEnabled
       ? 'connected'
       : 'needs_config'
   },
   'storage-routing': async () => {
     const res = await getStorageRouting()
-    if (!res.success || !res.data) return 'needs_config'
+    if (!res.success || !res.data) return 'unknown'
     const configured = new Set(res.data.providers.filter((p) => p.configured).map((p) => p.id))
     const missing = Object.values(res.data.routing).filter((id) => !configured.has(id))
     return missing.length === 0 ? 'connected' : 'needs_config'
@@ -146,7 +163,8 @@ const INTEGRATIONS: Integration[] = [
   {
     id: 'hubtel-sms',
     name: 'Hubtel SMS',
-    description: 'SMS gateway for appointment reminders, recalls, and patient confirmations.',
+    description:
+      "Sends the clinic's text messages to patients: appointment reminders, recalls and confirmations.",
     icon: <Phone className="h-5 w-5" />,
     status: 'connected',
     configHref: '/integrations/hubtel',
@@ -154,14 +172,14 @@ const INTEGRATIONS: Integration[] = [
   {
     id: 'resend-email',
     name: 'Resend',
-    description: 'Transactional email (receipts, reports, notifications).',
+    description: 'Sends receipts, reports and notifications by email.',
     icon: <Mail className="h-5 w-5" />,
     status: 'needs_config',
   },
   {
     id: 'cloudflare-r2',
     name: 'Cloudflare R2',
-    description: 'Object storage for photos, documents, X-rays, and backups.',
+    description: 'Where the clinic keeps photos, documents, X-rays and backups.',
     icon: <Cloud className="h-5 w-5" />,
     status: 'connected',
     configHref: '/integrations/r2',
@@ -185,7 +203,8 @@ const INTEGRATIONS: Integration[] = [
   {
     id: 'db-backup',
     name: 'Database Backup',
-    description: 'Scheduled pg_dump backups uploaded to your configured storage provider.',
+    description:
+      "Copies of the clinic's database, made on a schedule and saved to your file storage.",
     icon: <Database className="h-5 w-5" />,
     status: 'needs_config',
     configHref: '/integrations/backup',
@@ -201,9 +220,9 @@ const INTEGRATIONS: Integration[] = [
   },
   {
     id: 'cron-engine',
-    name: 'Cron Engine',
+    name: 'Scheduled jobs',
     description:
-      'Pick the scheduler (in-process node-cron, QStash, or both), see job history, trigger jobs manually.',
+      "Runs the clinic's timed tasks, such as sending reminders. See when each last ran.",
     icon: <Clock className="h-5 w-5" />,
     status: 'needs_config',
     configHref: '/integrations/cron-engine',
@@ -212,7 +231,7 @@ const INTEGRATIONS: Integration[] = [
     id: 'storage-routing',
     name: 'Storage Routing',
     description:
-      'Map each file category (patient records, staff, system, misc) to a storage provider.',
+      'Choose where each kind of file is kept: patient records, staff files, system documents and the rest.',
     icon: <Folder className="h-5 w-5" />,
     status: 'needs_config',
     configHref: '/integrations/storage-routing',
@@ -281,53 +300,65 @@ const STATUS_STYLES: Record<StatusKind, string> = {
   disconnected:
     'bg-muted text-foreground border-border dark:bg-gray-800/50 dark:text-muted-foreground',
   needs_config:
-    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/20 dark:text-amber-300',
+    'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-900/20 dark:text-amber-300',
+  not_set_up:
+    'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-900/20 dark:text-amber-300',
+  unknown: 'bg-muted text-foreground border-dashed border-border dark:bg-gray-800/50',
   checking:
     'bg-muted text-muted-foreground border-border dark:bg-gray-800/30 dark:text-muted-foreground dark:border-gray-700',
 }
 
-const STATUS_LABEL: Record<StatusKind, string> = {
-  connected: 'Connected',
-  disconnected: 'Not Connected',
-  needs_config: 'Needs Config',
-  checking: 'Checking…',
-}
+/** The tiles the page shows (see `HUB_TILE_IDS`); the rest stay defined above and come back by id. */
+const TILES = visibleTiles(INTEGRATIONS)
+/** Only the shown tiles are asked about — nothing is requested for an integration the page hides. */
+const CHECKED_IDS = TILES.map((t) => t.id).filter((id) => id in STATUS_RESOLVERS)
 
 export default function IntegrationsHubPage() {
-  const [storageWarning, setStorageWarning] = useState<string | null>(null)
+  // A problem the page SAW (a provider that is not set up) or one it could not look into: the heading
+  // says which, so it never claims a setup problem it did not see.
+  const [storageNotice, setStorageNotice] = useState<{ title: string; text: string } | null>(null)
   const [liveStatuses, setLiveStatuses] = useState<Record<string, StatusKind>>(() => {
     const initial: Record<string, StatusKind> = {}
-    for (const id of Object.keys(STATUS_RESOLVERS)) initial[id] = 'checking'
+    for (const id of CHECKED_IDS) initial[id] = 'checking'
     return initial
   })
 
   useEffect(() => {
     // Storage routing — keep the warning banner separate from the badge logic.
-    getStorageRouting().then((res) => {
-      if (!res.success || !res.data) {
-        setStorageWarning('Could not load storage routing. Configure storage providers below.')
-        return
-      }
-      const { routing, providers } = res.data
-      const configuredIds = new Set(providers.filter((p) => p.configured).map((p) => p.id))
-      const usedProviders = new Set(Object.values(routing))
-      const missing = [...usedProviders].filter((id) => !configuredIds.has(id))
-      if (missing.length > 0) {
-        setStorageWarning(
-          `Storage routing references unconfigured provider(s): ${missing.join(', ')}. Uploads to those categories will fail until you configure them.`
-        )
-      } else {
-        setStorageWarning(null)
-      }
-    })
+    const couldNotCheck = {
+      title: 'Storage not checked',
+      text: 'Could not check where files are stored. Open storage setup to look.',
+    }
+    getStorageRouting()
+      .then((res) => {
+        if (!res.success || !res.data) {
+          setStorageNotice(couldNotCheck)
+          return
+        }
+        const { routing, providers } = res.data
+        const configuredIds = new Set(providers.filter((p) => p.configured).map((p) => p.id))
+        const usedProviders = new Set(Object.values(routing))
+        const missing = [...usedProviders].filter((id) => !configuredIds.has(id))
+        if (missing.length > 0) {
+          // By the providers' display names, not "r2, do-spaces".
+          setStorageNotice({
+            title: 'Storage is not fully set up',
+            text: storageWarning(providerNames(missing, providers)),
+          })
+        } else {
+          setStorageNotice(null)
+        }
+      })
+      // A request that breaks outright is the same story: the page could not check.
+      .catch(() => setStorageNotice(couldNotCheck))
 
     // Per-integration live status — all fetched in parallel so the page
-    // doesn't wait on the slowest one. Failures resolve to needs_config so
-    // a flaky endpoint never leaves a card stuck on "Checking…".
-    const entries = Object.entries(STATUS_RESOLVERS)
-    for (const [id, resolve] of entries) {
-      resolve()
-        .catch(() => 'needs_config' as StatusKind)
+    // doesn't wait on the slowest one. A check that fails resolves to
+    // "Couldn't check" (never "Needs Config": the page did not see a setup
+    // problem), so a flaky endpoint never leaves a card stuck on "Checking…".
+    for (const id of CHECKED_IDS) {
+      STATUS_RESOLVERS[id]()
+        .catch(() => 'unknown' as StatusKind)
         .then((status) => {
           setLiveStatuses((prev) => ({ ...prev, [id]: status }))
         })
@@ -343,25 +374,26 @@ export default function IntegrationsHubPage() {
         </p>
       </div>
 
-      {storageWarning && (
+      {storageNotice && (
         <div className="flex items-start gap-3 rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
           <AlertTriangle className="h-5 w-5 shrink-0 mt-0.5" />
           <div className="flex-1 space-y-1">
-            <p className="font-semibold">Storage not fully configured</p>
-            <p className="text-xs leading-relaxed">{storageWarning}</p>
+            <p className="font-semibold">{storageNotice.title}</p>
+            <p className="text-xs leading-relaxed">{storageNotice.text}</p>
           </div>
           <Button size="sm" variant="outline" asChild>
-            <Link to="/integrations/storage-routing">Fix</Link>
+            <Link to="/integrations/storage-routing">Open storage setup</Link>
           </Button>
         </div>
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {INTEGRATIONS.map((intg) => {
+        {TILES.map((intg) => {
           const status: StatusKind = liveStatuses[intg.id] ?? intg.status
           return (
             <Card
               key={intg.id}
+              data-testid={`integration-${intg.id}`}
               className="hover:border-primary/50 transition-colors h-full flex flex-col"
             >
               <CardContent className="p-6 space-y-3 flex-1 flex flex-col justify-center">
@@ -374,7 +406,8 @@ export default function IntegrationsHubPage() {
                       <h3 className="font-semibold text-sm truncate">{intg.name}</h3>
                       <Badge
                         variant="outline"
-                        className={`text-[10px] mt-0.5 ${STATUS_STYLES[status]}`}
+                        data-status={status}
+                        className={`text-xs mt-0.5 ${STATUS_STYLES[status]}`}
                       >
                         {STATUS_LABEL[status]}
                       </Badge>
@@ -388,9 +421,11 @@ export default function IntegrationsHubPage() {
                       <Link to={intg.configHref}>Configure</Link>
                     </Button>
                   ) : (
-                    <Button size="sm" variant="outline" className="flex-1" disabled>
-                      Configure
-                    </Button>
+                    // Nothing to configure on this page (e-mail is set on the server): say what to
+                    // do and who to ask rather than show a button that can never work.
+                    <p className="flex flex-1 items-center text-xs text-muted-foreground">
+                      {emailTileNote(status)}
+                    </p>
                   )}
                   {intg.docsHref && (
                     <Button size="sm" variant="ghost" asChild>

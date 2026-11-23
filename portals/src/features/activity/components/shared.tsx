@@ -13,21 +13,39 @@ export function fmtTime(iso: string): string {
   }
 }
 
+// `rescheduled` and the two legacy pre-arrival statuses are on the day's list since Task 8.8 (the old
+// list named four statuses and missed them).
 const STATUS_LABEL: Record<string, string> = {
   scheduled: 'Scheduled',
   confirmed: 'Confirmed',
+  rescheduled: 'Rescheduled',
+  booked: 'Booked',
+  unconfirmed: 'Unconfirmed',
   checked_in: 'Checked in',
   in_chair: 'In chair',
   completed: 'Completed',
 }
 
+/** A visit's status as the day's list words it ("In chair"); one it does not know is shown as it is. */
+export function statusLabel(status: string): string {
+  return STATUS_LABEL[status] ?? status
+}
+
 export function StatusBadge({ status }: { status: string }) {
   return (
     <Badge variant="outline" className="text-[10px] font-medium">
-      {STATUS_LABEL[status] ?? status}
+      {statusLabel(status)}
     </Badge>
   )
 }
+
+/**
+ * An invoice that is no longer anyone's to collect on: the server never chooses one as a visit's
+ * invoice (the day's list ranks them out), and a screen must not offer to collect on one if it ever
+ * arrives.
+ */
+export const isClosedInvoiceStatus = (status: string | null | undefined) =>
+  status === 'void' || status === 'written_off'
 
 /** The estimate-routing state of a visit (only for requires-estimate visits). */
 export function EstimateBadge({ visit }: { visit: WorklistVisit }) {
@@ -38,7 +56,12 @@ export function EstimateBadge({ visit }: { visit: WorklistVisit }) {
       </Badge>
     )
   }
-  if (visit.estimateInvoiceStatus === 'partial') {
+  // The server's word for a part-paid invoice is `partially_paid`; `partial` is the shorter spelling
+  // this badge used to test for alone, which no invoice ever carried.
+  if (
+    visit.estimateInvoiceStatus === 'partially_paid' ||
+    visit.estimateInvoiceStatus === 'partial'
+  ) {
     return (
       <Badge className="bg-teal-100 text-teal-800 hover:bg-teal-100 text-[10px]">
         Partially Paid

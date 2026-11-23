@@ -11,6 +11,7 @@ import { eq } from 'drizzle-orm'
 import { type DB, getDb } from '../../src/db'
 import { account, session, user as userTable } from '../../src/db/schema'
 import { hashPassword } from '../../src/lib/password'
+import { isLocalDatabaseUrl } from '../_local-db'
 
 export const TEST_PASSWORD = 'Correct-Horse-Battery-93'
 
@@ -28,8 +29,11 @@ export type TestApp = {
 
 export const RAW_DB_URL = process.env.DATABASE_URL ?? ''
 
-/** True only for a database on this machine: these suites commit rows. */
-export const isLocalDb = /@(localhost|127\.0\.0\.1|host\.docker\.internal)([:/]|$)/.test(RAW_DB_URL)
+/**
+ * True only for a database on this machine that is this project's own (`denel` or `denel_*`, never
+ * another project's on the same server): these suites commit rows. See `../_local-db.ts`.
+ */
+export const isLocalDb = isLocalDatabaseUrl(RAW_DB_URL)
 
 /** True when the backend's own secrets are present (run via `scripts/dev-local.mjs`). */
 export const hasBackendSecrets = Boolean(

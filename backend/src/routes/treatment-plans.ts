@@ -14,7 +14,11 @@ import {
 } from '../db/schema'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { ACTIONS, MODULES } from '../lib/modules'
-import { ensureCaseForPlan } from '../lib/patient-case-service'
+import {
+  attachPlanToVisitCase,
+  ensureCaseForPlan,
+  visitClinicDay,
+} from '../lib/patient-case-service'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { gateByPlan } from '../lib/treatment-gate'
 import type { HonoEnv } from '../lib/types'
@@ -597,6 +601,9 @@ treatmentPlansApp.post('/from-invoice', async (c) => {
           invoiceNumber: invoices.invoiceNumber,
           status: invoices.status,
           type: invoices.type,
+          appointmentId: invoices.appointmentId,
+          issuedAt: invoices.issuedAt,
+          createdAt: invoices.createdAt,
         })
         .from(invoices)
         .where(eq(invoices.id, invoiceId.data))
@@ -679,10 +686,18 @@ treatmentPlansApp.post('/from-invoice', async (c) => {
         }))
       )
 
-      const patientCase = await ensureCaseForPlan(tx, {
+      // One visit, one case (Task 8.15, P2-17): the plan joins the case of the day the estimate was for
+      // — the day of the visit it is linked to, else the day it was issued — and opens one only when
+      // that day has none.
+      const patientCase = await attachPlanToVisitCase(tx, {
         planId: plan.id,
         patientId: plan.patientId,
         createdById: user.id,
+        visitDay: await visitClinicDay(
+          tx,
+          invoice.appointmentId,
+          invoice.issuedAt ?? invoice.createdAt
+        ),
       })
       return {
         ok: true as const,

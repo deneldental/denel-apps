@@ -6,6 +6,7 @@ import { useNavigate } from 'react-router-dom'
 import { useAuth } from '@/lib/auth'
 import { useBranding } from '@/lib/branding'
 import { getHomeForRole } from '@/shared/lib/role-routing'
+import { CANNOT_SIGN_IN_WITH_NUMBER } from './sign-in-copy'
 
 // Team app — staff sign in with their phone number + a one-time SMS code
 // (passwordless; mirrors the patient app). One phone = one staff. Presentation
@@ -55,10 +56,7 @@ export function LoginForm() {
     const res = await startLogin(phone.trim())
     if (res.enabled === false) {
       setSubmitting(false)
-      setError(
-        res.error ??
-          "This phone number isn't set up for staff sign-in. Please contact your administrator."
-      )
+      setError(res.error ?? CANNOT_SIGN_IN_WITH_NUMBER)
       return
     }
     if (!res.ok) {
@@ -113,7 +111,7 @@ export function LoginForm() {
       setPhoneHint(res.phoneHint ?? phoneHint)
       setResendIn(RESEND_COOLDOWN_S)
     } else if (res.enabled === false) {
-      setError(res.error ?? 'This phone number is no longer set up for sign-in.')
+      setError(res.error ?? CANNOT_SIGN_IN_WITH_NUMBER)
     } else {
       setError(res.error ?? 'Could not resend the code.')
     }

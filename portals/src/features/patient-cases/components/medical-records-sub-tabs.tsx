@@ -45,7 +45,9 @@ export function MedicalRecordsSubTabs({ patientId, patientName, canEdit = false 
         ))}
       </div>
 
-      {activeTab === 'cases' && <PatientCasesTab patientId={patientId} canEdit={canEdit} />}
+      {activeTab === 'cases' && (
+        <PatientCasesTab patientId={patientId} patientName={patientName} canEdit={canEdit} />
+      )}
       {activeTab === 'prescriptions' && (
         <PatientPrescriptionsTab
           patientId={patientId}

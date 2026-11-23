@@ -51,7 +51,7 @@ import { Skeleton } from '@/shared/components/ui/skeleton'
 import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { localDateISO } from '@/shared/lib/dates'
-import { formatCurrency, parseCurrency } from '@/shared/utils/currency'
+import { centsToInput, formatCurrency, parseCurrency } from '@/shared/utils/currency'
 import { openReceiptWindow, printOutstandingBalanceSlip } from '@/shared/utils/receipt'
 
 type Props = {
@@ -60,13 +60,34 @@ type Props = {
   patientId: string
   patientName?: string
   onPosted?: () => void
-  /** The visit this payment is for (at check-in); every payment posted names it. */
+  /**
+   * A check-in's visit. It links the visit (every payment posted names it) AND defers to the
+   * check-in flow: the check-in follows the payment as a request of its own and must not wait for a
+   * receipt to be closed, so no receipt is shown. Pass it only from a check-in; any other payment that
+   * belongs to a visit uses `linkAppointmentId`.
+   */
   appointmentId?: string
   /** Scope to a plan's invoices when set. */
   planId?: string
   /** Scope to a single invoice when set. The user can still add other open
    *  invoices for the same patient via "+ Add another invoice". */
   invoiceId?: string
+  /**
+   * The visit this payment is for when it is NOT part of a check-in: Collect Payment on a visit's
+   * invoice, a walk-in's payment of its own invoice. Every payment posted names it, so what was paid
+   * for the visit adds up (the cancel notice and the day's list read that figure). The pair, in the
+   * words `AcceptPaymentSheet` and `OneTimePaymentSheet` already use: `appointmentId` links the visit
+   * AND defers to the check-in flow (no receipt); `linkAppointmentId` only links the visit, and the
+   * receipt still shows, because nothing follows this payment that must not wait for it.
+   * `appointmentId` wins when both are given.
+   */
+  linkAppointmentId?: string
+  /**
+   * The amount, in pesewas, the first source starts at (the invoice's balance, so paying it in full
+   * is one click). A starting point only: it is not something the cashier has typed, so it does not
+   * make the dialog "changed". Nothing or 0 leaves the box empty.
+   */
+  initialAmount?: number
 }
 
 /** Minimal invoice shape the per-invoice rows render against. */
@@ -186,8 +207,12 @@ export function ReceivePaymentDialog({
   appointmentId,
   planId,
   invoiceId,
+  linkAppointmentId,
+  initialAmount,
 }: Props) {
   const [paymentDate, setPaymentDate] = useState(localDateISO())
+  // What the first source starts as: the amount it was told to start at, else empty.
+  const seedAmount = initialAmount != null && initialAmount > 0 ? centsToInput(initialAmount) : ''
 
   /** Invoice IDs the user has selected for this payment. Order matters —
    *  auto-allocation distributes source money in this order (oldest first
@@ -195,7 +220,13 @@ export function ReceivePaymentDialog({
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([])
 
   /** Sources funding this payment (split-payment support). */
-  const [sources, setSources] = useState<PaymentSource[]>([newSource('cash', '')])
+  const [sources, setSources] = useState<PaymentSource[]>([newSource('cash', seedAmount)])
+
+  /** A payment of this form has posted: what is still in `sources` is money taken, not work waiting
+   *  to be saved. The dialog stays open (and mounted) behind the receipt it then shows, so without
+   *  this the browser kept asking "Leave site?" about a payment that was already posted. Cleared when
+   *  the dialog is opened again. */
+  const [posted, setPosted] = useState(false)
 
   /** Print a "total outstanding balance" slip after the payment posts. Separate from the
    *  per-payment receipt, which is unaffected. */
@@ -270,9 +301,15 @@ export function ReceivePaymentDialog({
         return { success: false, error: invRes.error ?? 'Failed to load invoices' }
       }
       // Keep only invoices that actually have an outstanding balance and are
-      // in a payable state.
+      // in a payable state. A draft is not: it has no receivable entry to settle (an estimate is
+      // issued by Confirm & pay first), and the server refuses a payment posted against one.
       const payable = invRes.rows.filter(
-        (r) => r.balance > 0 && !r.archived && r.status !== 'void' && r.status !== 'written_off'
+        (r) =>
+          r.balance > 0 &&
+          !r.archived &&
+          r.status !== 'void' &&
+          r.status !== 'written_off' &&
+          r.status !== 'draft'
       )
       // Sort oldest-first by due date so auto-allocation walks them in
       // chronological order.
@@ -300,11 +337,12 @@ export function ReceivePaymentDialog({
   // Reset the per-open form fields whenever the dialog (re)opens.
   useEffect(() => {
     if (!open) return
-    setSources([newSource('cash', '')])
+    setSources([newSource('cash', seedAmount)])
     setPaymentDate(localDateISO())
     setPrintOutstanding(false)
     setSendSms(true)
-  }, [open])
+    setPosted(false)
+  }, [open, seedAmount])
 
   // Seed the initial invoice selection once the invoice list loads (or
   // changes) while open. Structural sharing keeps `dataQuery.data` the same
@@ -413,13 +451,18 @@ export function ReceivePaymentDialog({
   const sourcesUnderfunded = sourceTotal <= 0
 
   // ── Dirty guard ─────────────────────────────────────────────────────────
-  /** Form is considered dirty once any source has an amount or reference. */
+  /** Form is considered dirty once any source has an amount or reference of its own: the first
+   *  source STARTS at the seeded amount (if any), which is not something the cashier typed. Not once
+   *  a payment has posted (`posted`): then nothing in the form is waiting to be saved. */
   const isDirty = useMemo(
-    () => sources.some((s) => s.amount !== '' || s.externalRef !== ''),
-    [sources]
+    () =>
+      !posted &&
+      sources.some((s, i) => s.amount !== (i === 0 ? seedAmount : '') || s.externalRef !== ''),
+    [posted, sources, seedAmount]
   )
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })
@@ -661,7 +704,8 @@ export function ReceivePaymentDialog({
             paymentDate,
             externalReference: src.externalRef.trim() || null,
             allocations: sourceAllocs,
-            appointmentId: appointmentId ?? null,
+            // A check-in's visit, else the visit this payment is for outside a check-in.
+            appointmentId: appointmentId ?? linkAppointmentId ?? null,
             paymentPlanId: planId ?? null,
             paymentGroupId,
           }
@@ -680,6 +724,9 @@ export function ReceivePaymentDialog({
           if (postRes.smsError) smsError = postRes.smsError
           postedSourceIndices.push(srcIdx)
           postedPaymentIds.push(draftRes.data.id)
+          // From the first payment that posted the dialog only finishes (its receipt, then closing):
+          // the fields are no longer unsaved work, even when a later source fails.
+          setPosted(true)
         }
 
         toast.success(
@@ -737,6 +784,7 @@ export function ReceivePaymentDialog({
     patientId,
     planId,
     appointmentId,
+    linkAppointmentId,
     sourceTotal,
     sendSms,
     showReceiptThenFinish,

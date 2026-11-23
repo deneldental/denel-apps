@@ -71,6 +71,7 @@ export function CreateAssetSheet({
   }
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: closeAndReset,
   })

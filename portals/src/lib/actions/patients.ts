@@ -59,6 +59,16 @@ export async function getPatient(id: string) {
   return { success: res.success, data: res.data, error: res.error }
 }
 
+/**
+ * `GET /api/patients/:id/ledger`: the patient's money as the server works it out (wallet credit, what
+ * is owed and on which invoices, the transactions). The same read, under the same query key
+ * (`queryKeys.patients.balance`), as the ledger tab on the patient's page, so the two share a cache.
+ * `data` is left untyped: a reader checks the parts it needs (see `outstandingOf`).
+ */
+export async function getPatientLedger(id: string) {
+  return api.get<unknown>(`/api/patients/${id}/ledger`)
+}
+
 // §2.7 — create/update accept `tagIds` alongside the patient fields. The base
 // insert type comes from Drizzle's $inferInsert; `tagIds` is an API-layer
 // extension (junction write), so it's added on top of the schema type.

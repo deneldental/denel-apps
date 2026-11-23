@@ -1,3 +1,4 @@
+import type { EstimateLineInput } from '@/lib/actions/worklist'
 import { api } from '@/lib/api-client'
 import type { appointments } from '@/lib/db/schema'
 
@@ -53,24 +54,37 @@ export async function createAppointment(
   data: typeof appointments.$inferInsert,
   sendSMS: boolean = false,
   dateStr?: string,
-  timeStr?: string,
-  sendDoctorEmail: boolean = false
+  timeStr?: string
 ) {
   const res = await api.post<any>('/api/appointments', {
     data,
     sendSMS,
     dateStr,
     timeStr,
-    sendDoctorEmail,
   })
   return res
 }
 
-/** A one-time payment taken as part of the check-in request. Amounts are integer cents. */
+/**
+ * A one-time payment taken as part of the check-in request. Amounts are integer cents.
+ *
+ * The check-in raises an invoice for the services this payment is for and pays it (all in the
+ * check-in's own transaction), so `lines` is required: the server refuses a payment that names none
+ * (400 `CHECKIN_PAYMENT_NEEDS_SERVICES`), which is also what an old browser tab sending the old body
+ * gets until it is reloaded.
+ */
 export type CheckInPaymentPayload = {
+  /**
+   * A check value, not the price: it must equal what the server works the services out to (tax
+   * included), or the check-in is refused with both figures named and nothing is kept.
+   */
   amount: number
   method: string
+  /** The services the payment is for, in the shape an estimate takes (`toEstimateLineInput`). */
+  lines: EstimateLineInput[]
+  /** Receipt and text wording. The invoice's own lines carry the plain service names. */
   description?: string
+  /** Ignored by the server (the invoice's lines are the record); kept for the screen's own wording. */
   treatments?: unknown[]
   sendNotification?: boolean
 }
@@ -89,6 +103,14 @@ export type CheckInRequest = (
 export type CheckInData = {
   appointment: Record<string, unknown>
   payment: { id: string } | null
+  /** The paid invoice the check-in raised; null for the no-payment modes and for an already checked-in visit. */
+  invoice?: {
+    id: string
+    invoiceNumber: string
+    status: string
+    total: number
+    balance: number
+  } | null
   /** True when the visit was already checked in: nothing was changed or charged. */
   alreadyCheckedIn: boolean
 }

@@ -29,6 +29,7 @@ import {
   payments,
 } from '../db/schema'
 import { logError } from './logger'
+import { contactPhoneOf } from './patient-contact'
 import { sendPaymentReceiptSms } from './payment-receipt-sms'
 
 export interface PaymentConfirmationSmsResult {
@@ -121,9 +122,8 @@ export async function sendPaymentConfirmationSms(
     const [patient] = patientId
       ? await db.select().from(patients).where(eq(patients.id, patientId)).limit(1)
       : []
-    const contactPhone =
-      patient?.isChild && patient.guardianPhone ? patient.guardianPhone : patient?.phone
-    if (!patient || !contactPhone) return { sent: false, skipped: 'no_phone' }
+    // The one phone rule every text to a patient uses: a child's guardian, else their own number.
+    if (!patient || !contactPhoneOf(patient)) return { sent: false, skipped: 'no_phone' }
 
     // Claimed before anything is sent: whoever inserts the key texts; everyone else finds it taken.
     const dedupeKey = payment.paymentGroupId

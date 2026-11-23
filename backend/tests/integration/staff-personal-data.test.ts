@@ -30,6 +30,7 @@ import { eq, inArray, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
+import { TEST_PASSWORD } from './_session'
 import { getTestDb, noDb } from './_setup'
 
 // ── Module mocks ─────────────────────────────────────────────────────────────
@@ -133,7 +134,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const { res, json } = await createStaff({
       name: 'Birthday Persist',
       email,
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       birthDay: 14,
       birthMonth: 7,
       annualLeaveEntitlement: 21,
@@ -161,7 +162,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const { res } = await createStaff({
       name: 'No Birthday',
       email,
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
     })
     expect(res.status).toBe(200)
 
@@ -181,7 +182,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const onlyDay = await createStaff({
       name: 'Half Birthday',
       email: uniqueEmail(),
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       birthDay: 14,
     })
     expect(onlyDay.res.status).toBe(400)
@@ -190,7 +191,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const badMonth = await createStaff({
       name: 'Bad Month',
       email: uniqueEmail(),
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       birthDay: 14,
       birthMonth: 13,
     })
@@ -200,7 +201,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const negativeLeave = await createStaff({
       name: 'Negative Leave',
       email: uniqueEmail(),
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       annualLeaveEntitlement: -5,
     })
     expect(negativeLeave.res.status).toBe(400)
@@ -216,7 +217,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const { res } = await createStaff({
       name: 'Intern Person',
       email,
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       employmentType: 'intern',
     })
     expect(res.status).toBe(200)
@@ -251,7 +252,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const bogus = await createStaff({
       name: 'Bogus Type',
       email: uniqueEmail(),
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       employmentType: 'wizard',
     })
     expect(bogus.res.status).toBe(400)
@@ -270,7 +271,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const { res } = await createStaff({
       name: 'No Force Change',
       email,
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       forcePasswordChange: false,
     })
     expect(res.status).toBe(200)
@@ -290,7 +291,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     await createStaff({
       name: 'Default Force Change',
       email,
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
     })
 
     const db = getDb(process.env.DATABASE_URL!)
@@ -316,7 +317,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const created = await createStaff({
       name: 'Full Record',
       email,
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       // biographical
       dateOfBirth: '1988-03-09',
       gender: 'female',
@@ -409,7 +410,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
       // Step 1 — Identity
       name: 'Wizard Full',
       email,
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       phone: '+233207654321',
       deviceUserId: `dev-${randomUUID().slice(0, 6)}`,
       staffType: 'internal',
@@ -510,7 +511,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     await createStaff({
       name: 'Derived Birthday',
       email,
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
       dateOfBirth: '1988-03-09',
       birthDay: 1,
       birthMonth: 1,
@@ -544,7 +545,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
   it('still honours a direct birthDay/birthMonth when no DOB is given (legacy Identity-sheet path)', async () => {
     authAsAdmin()
     const email = uniqueEmail()
-    await createStaff({ name: 'Legacy BD', email, defaultPassword: 'a-long-enough-password' })
+    await createStaff({ name: 'Legacy BD', email, defaultPassword: TEST_PASSWORD })
 
     const db = getDb(process.env.DATABASE_URL!)
     const row = await db.query.staff.findFirst({
@@ -580,7 +581,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
   it('accepts ISO date strings on every date column (B8)', async () => {
     authAsAdmin()
     const email = uniqueEmail()
-    await createStaff({ name: 'Dates', email, defaultPassword: 'a-long-enough-password' })
+    await createStaff({ name: 'Dates', email, defaultPassword: TEST_PASSWORD })
 
     const db = getDb(process.env.DATABASE_URL!)
     const row = await db.query.staff.findFirst({
@@ -613,7 +614,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
   it('masks identifying numbers in the audit log but keeps readable fields (B6)', async () => {
     authAsAdmin()
     const email = uniqueEmail()
-    await createStaff({ name: 'Audit Redact', email, defaultPassword: 'a-long-enough-password' })
+    await createStaff({ name: 'Audit Redact', email, defaultPassword: TEST_PASSWORD })
 
     const db = getDb(process.env.DATABASE_URL!)
     const row = await db.query.staff.findFirst({
@@ -664,7 +665,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
   it('keeps the payroll:update gate on financial fields, but not on personal ones', async () => {
     authAsAdmin()
     const email = uniqueEmail()
-    await createStaff({ name: 'Gate Check', email, defaultPassword: 'a-long-enough-password' })
+    await createStaff({ name: 'Gate Check', email, defaultPassword: TEST_PASSWORD })
 
     const db = getDb(process.env.DATABASE_URL!)
     const row = await db.query.staff.findFirst({
@@ -700,7 +701,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
   it('silently drops system columns from a crafted payload', async () => {
     authAsAdmin()
     const email = uniqueEmail()
-    await createStaff({ name: 'Crafted', email, defaultPassword: 'a-long-enough-password' })
+    await createStaff({ name: 'Crafted', email, defaultPassword: TEST_PASSWORD })
 
     const db = getDb(process.env.DATABASE_URL!)
     const row = await db.query.staff.findFirst({
@@ -739,7 +740,7 @@ describe.skipIf(noDb)('POST /api/staff — personal data persistence', () => {
     const { res, json } = await createStaff({
       name: 'Scope Default',
       email: uniqueEmail(),
-      defaultPassword: 'a-long-enough-password',
+      defaultPassword: TEST_PASSWORD,
     })
     expect(res.status).toBe(200)
     const userId: string | undefined = json?.data?.userId

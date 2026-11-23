@@ -19,9 +19,10 @@ import { type DB, getDb } from '../../src/db'
 import { smsMessages } from '../../src/db/schema'
 import { purgeSensitiveSms } from '../../src/lib/sms-purge'
 import { REDACTED_SMS_BODY, REDACTED_TOKEN_MARKER } from '../../src/lib/sms-redaction'
+import { isLocalDatabaseUrl } from '../_local-db'
 
 const RAW_DB_URL = process.env.DATABASE_URL ?? ''
-const IS_LOCAL = /@(localhost|127\.0\.0\.1|host\.docker\.internal)([:/]|$)/.test(RAW_DB_URL)
+const IS_LOCAL = isLocalDatabaseUrl(RAW_DB_URL)
 const skip = !IS_LOCAL
 
 const PHONE = '0240000095'

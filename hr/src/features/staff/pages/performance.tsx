@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { getMonthlyPerformance, type MonthlyPerformanceRow } from '@/lib/actions/staff'
+import { roleLabel } from '@/lib/modules'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { TagBadge } from '@/shared/components/tag-badge'
@@ -71,9 +72,7 @@ export default function PerformancePage() {
         accessorKey: 'role',
         header: ({ column }) => <DataTableColumnHeader column={column} title="Role" />,
         cell: ({ row }) => (
-          <TagBadge label={row.original.role} className="capitalize">
-            {row.original.role}
-          </TagBadge>
+          <TagBadge label={row.original.role}>{roleLabel(row.original.role)}</TagBadge>
         ),
       },
       {

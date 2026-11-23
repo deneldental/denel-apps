@@ -56,7 +56,6 @@ const IFACE: Record<Role, Interface> = {
 let app: TestApp
 const userIds: string[] = []
 const cookies = {} as Record<Role, string>
-let patientId: string
 const caseIds: string[] = []
 
 const call = (role: Role, method: string, path: string, body?: unknown) =>
@@ -87,17 +86,6 @@ describe.skipIf(skip)('patient cases: who may open and archive one (D3)', () => 
       )
       cookies[role] = await signInAs(app, email, IFACE[role])
     }
-
-    const [p] = await db
-      .insert(patients)
-      .values({
-        name: `IT Cases ${TAG}`,
-        dob: new Date('1990-01-01'),
-        gender: 'other',
-        phone: '0240000061',
-      })
-      .returning({ id: patients.id })
-    patientId = p.id
   }, 120_000)
 
   afterAll(async () => {
@@ -108,19 +96,32 @@ describe.skipIf(skip)('patient cases: who may open and archive one (D3)', () => 
     await deleteLoginUsers(db, userIds)
   })
 
+  let patientCount = 0
   const open = async (role: Role) => {
-    const res = await call(role, 'POST', '/api/patient-cases', { patientId })
+    // A patient of its own for each press: "New case" hands a patient's empty case of the day back
+    // instead of opening a second one (Task 8.15, P2-17), so the second role to press for the SAME
+    // patient would be given the first one's case, and this file is about who may open one.
+    const [p] = await db
+      .insert(patients)
+      .values({
+        name: `IT Cases ${TAG} ${role} ${++patientCount}`,
+        dob: new Date('1990-01-01'),
+        gender: 'other',
+        phone: '0240000061',
+      })
+      .returning({ id: patients.id })
+    const res = await call(role, 'POST', '/api/patient-cases', { patientId: p.id })
     const id = (res.json?.data as { id?: string } | undefined)?.id
     if (id) caseIds.push(id)
-    return { ...res, id }
+    return { ...res, id, forPatient: p.id }
   }
 
   it('a doctor can open a case (medical_records:create)', async () => {
-    const { status, json, id } = await open('doctor')
+    const { status, json, id, forPatient } = await open('doctor')
     expect(status, JSON.stringify(json)).toBe(201)
     expect(id).toBeTruthy()
     expect(await caseOf(id as string)).toMatchObject({
-      patientId,
+      patientId: forPatient,
       status: 'open',
     })
     // The case is recorded as the doctor's, not someone else's.

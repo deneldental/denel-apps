@@ -13,7 +13,8 @@
  *   • employmentType was hard-coded 'permanent', so a self-registered
  *     contractor/intern/consultant was silently filed as permanent.
  *
- * Gated on DATABASE_URL like every other integration test.
+ * Gated on a database on this machine whose name is `denel` or
+ * `denel_*` (`isLocalDb`: these tests COMMIT rows).
  */
 
 import { randomUUID } from 'node:crypto'
@@ -21,7 +22,8 @@ import { eq, inArray, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
-import { getTestDb, noDb } from './_setup'
+import { isLocalDb } from './_session'
+import { getTestDb } from './_setup'
 
 vi.mock('../../src/lib/rbac')
 vi.mock('../../src/lib/audit', () => ({ createAuditLog: vi.fn() }))
@@ -102,7 +104,7 @@ async function seedSubmittedInvite(over: Record<string, unknown> = {}) {
   return inv
 }
 
-describe.skipIf(noDb)('POST /invites/:id/approve — personal data', () => {
+describe.skipIf(!isLocalDb)('POST /invites/:id/approve — personal data', () => {
   beforeAll(async () => {
     const db = getDb(process.env.DATABASE_URL!)
     const admin = await db.query.user.findFirst({

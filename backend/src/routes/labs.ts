@@ -2,9 +2,14 @@
  * Labs module — Phase 4
  *
  * Vendors (internal + external), services catalog, lab cases, photos.
- * External lab cases auto-create an expenses entry (lab_work) that gates day-sheet submission.
+ *
+ * What a case costs the clinic is booked when the case is ordered (Task 8.7, `lib/lab-cost-accrual.ts`):
+ * DR the lab_work expense account / CR 2150 Lab Fees Payable. An edit of the cost adjusts it, a
+ * cancellation takes it back, deleting the case takes it back, and paying the lab (`clear-expense`)
+ * settles it. No report waits for it: `GET /cases/expense-ready` is only the list of bills still to pay.
  */
 
+import { defaultPatientCharge } from '@denel/utils'
 import {
   and,
   asc,
@@ -13,10 +18,11 @@ import {
   eq,
   ilike,
   inArray,
-  isNotNull,
   isNull,
+  ne,
   or,
   type SQL,
+  sql,
 } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { type DB, getDb } from '../db'
@@ -33,18 +39,22 @@ import {
   labVendors,
   patientReminders,
   patients,
-  reminderTemplates,
   serviceChangeRequests,
   user as userTable,
 } from '../db/schema'
 import { createAuditLog } from '../lib/audit'
-import { ensureExpensePosted, reverseExpenseGL } from '../lib/expense-service'
-import {
-  applyTwoWeekFallback,
-  createExternalLabInvoice,
-  createInternalLabInvoice,
-} from '../lib/lab-case-billing'
+import { lockLabCase } from '../lib/db-locks'
+import { reverseExpenseGL } from '../lib/expense-service'
+import { createExternalLabInvoice, createInternalLabInvoice } from '../lib/lab-case-billing'
 import { insertLabCase } from '../lib/lab-case-service'
+import {
+  bookLabCaseCost,
+  clearLabCaseExpense,
+  type LabCostSync,
+  reverseLabCaseCost,
+  syncLabCaseCostAfterEdit,
+} from '../lib/lab-cost-accrual'
+import { composeLabUpdateMessage } from '../lib/lab-sms'
 import { getLabDailySummary } from '../lib/lab-summary'
 import { resolveTurnaroundDays } from '../lib/lab-turnaround'
 import { logError } from '../lib/logger'
@@ -56,6 +66,26 @@ import { sendSMS } from '../lib/sms'
 import type { HonoEnv } from '../lib/types'
 
 const labsApp = new Hono<HonoEnv>()
+
+/** A delete found part-way to be impossible: thrown inside its transaction so everything rolls back. */
+class LabDeleteBlocked extends Error {}
+
+/**
+ * Said when a closed (or not yet opened) accounting month stopped the books from following the case, in
+ * the words of what was being done: the cost is booked (an order, or an edit of a case never booked),
+ * adjusted (a changed cost) or taken back (a cancellation, where the cost is booked and the TAKING BACK
+ * is what failed). The case itself is always saved and nothing is half-posted. A booking or an
+ * adjustment is retried by the next edit of the cost or the status; a cancellation by saving the
+ * cancellation again (a repeated PATCH of the same `cancelled` status).
+ */
+const COST_WARNINGS = {
+  booked:
+    "The lab's cost could not be booked because the accounting month is closed or not open yet. It is booked the next time the case's cost or status is edited.",
+  adjusted:
+    "The change to the lab's cost could not be booked because the accounting month is closed or not open yet. It is booked the next time the case's cost or status is edited.",
+  reversed:
+    "The case is cancelled, but the lab's cost is still on the books because the accounting month is closed or not open yet. It is taken back when the cancellation is saved again once the month is open.",
+} as const
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Vendors
@@ -431,6 +461,8 @@ labsApp.get('/service-catalog', async (c) => {
         vendorName: vs.vendor.name,
         vendorType: vs.vendor.type,
         regularCost: Number(vs.regularCost ?? 0),
+        // "Price to patient" for ONE unit, the price a new internal case starts at (null = none set).
+        clinicPrice: vs.clinicPrice ?? null,
         regularTurnaroundDays: vs.regularTurnaroundDays ?? b.standardTurnaroundDays ?? 7,
         expressOptions: vs.expressOptions
           .filter((eo) => eo.isActive)
@@ -666,6 +698,35 @@ labsApp.delete('/categories/:id', async (c) => {
 // Cases
 // ═════════════════════════════════════════════════════════════════════════════
 
+/**
+ * The patient and vendor columns the lab case reads carry (P2-86): the list behind `GET /cases`,
+ * `GET /cases/expense-ready` and `GET /cases/:id`. They used to load `with: { patient: true, vendor: true }`,
+ * so every `labs:read` holder (the doctor, the lab technician through the Team app, reception) was sent
+ * whole patient rows (date of birth, address, guardian, insurance, the patient-app password hash...) and
+ * whole vendor rows. The lists are explicit so that a column added to either table later is not sent to
+ * them by default; they hold exactly what the screens read, and a column goes on one only with a screen
+ * that shows it (`tests/routes/labs-case-reads-named-columns.test.ts` pins both):
+ *
+ *   patient: `id`, `name` (every screen), `phone` (the case page; the Team app's job page) and
+ *            `doNotContact` (the Team app's job page hides the phone and says "Do not contact")
+ *   vendor:  `id`, `name` and `type` (the case dialog shows "type — name"; the others show the name)
+ *
+ * The lab case's own columns are not narrowed.
+ */
+export const LAB_CASE_PATIENT_COLUMNS = {
+  id: true,
+  name: true,
+  phone: true,
+  doNotContact: true,
+} as const
+export const LAB_CASE_VENDOR_COLUMNS = { id: true, name: true, type: true } as const
+
+/** The relations every lab case read loads: the named columns of its patient and its vendor. */
+const LAB_CASE_RELATIONS = {
+  patient: { columns: LAB_CASE_PATIENT_COLUMNS },
+  vendor: { columns: LAB_CASE_VENDOR_COLUMNS },
+} as const
+
 // §8.2 — lab-case list search/filter + pagination, extracted so it's testable
 // against a real DB (the route parses params, gates auth, runs the lazy fallback).
 export interface LabCaseSearchOpts {
@@ -728,7 +789,7 @@ export async function searchLabCases(db: DB, opts: LabCaseSearchOpts) {
   const [rows, totalRows] = await Promise.all([
     db.query.labCases.findMany({
       where,
-      with: { patient: true, vendor: true },
+      with: LAB_CASE_RELATIONS,
       orderBy: [desc(labCases.createdAt)],
       limit,
       offset,
@@ -763,16 +824,13 @@ labsApp.get('/cases', async (c) => {
     offset: Number.parseInt(c.req.query('offset') || '0', 10),
   })
 
-  // Lazy 2-week fallback: cases older than 14 days with labCost>0 and no
-  // expenseReadyAt get backfilled here so the next read shows them as ready.
-  await applyTwoWeekFallback(db, result.data as any)
-
   return c.json({ success: true, ...result })
 })
 
-// GET /cases/expense-ready — cases with expenseReadyAt set and not yet cleared
-// (no externalExpenseId yet). Used by the daily report "Lab Expenses to Record"
-// section.
+// GET /cases/expense-ready — the lab bills still to pay: every case that costs something, is not
+// cancelled and has no payment recorded yet (no externalExpenseId), oldest first. The daily report
+// lists them as "Lab bills to pay"; paying one is POST /cases/:id/clear-expense. Nothing waits on the
+// list any more (the cost is booked when the case is ordered), and a read writes nothing.
 labsApp.get('/cases/expense-ready', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -782,19 +840,14 @@ labsApp.get('/cases/expense-ready', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
 
-  // First sweep: apply the 2-week fallback so any newly-due cases surface.
-  const all = await db.query.labCases.findMany({
-    where: isNull(labCases.expenseReadyAt),
-    columns: { id: true, createdAt: true, labCost: true, cost: true, expenseReadyAt: true },
-    limit: 1000,
-  })
-  await applyTwoWeekFallback(db, all as any)
-
-  // Now fetch all cases that are ready but not yet expensed.
   const rows = await db.query.labCases.findMany({
-    where: and(isNotNull(labCases.expenseReadyAt), isNull(labCases.externalExpenseId)),
-    with: { patient: true, vendor: true },
-    orderBy: [asc(labCases.expenseReadyAt)],
+    where: and(
+      isNull(labCases.externalExpenseId),
+      ne(labCases.status, 'cancelled'),
+      sql`COALESCE(${labCases.labCost}, ${labCases.cost}, 0) > 0`
+    ),
+    with: LAB_CASE_RELATIONS,
+    orderBy: [asc(labCases.createdAt)],
     limit: 500,
   })
 
@@ -812,7 +865,7 @@ labsApp.get('/cases/:id', async (c) => {
   const id = c.req.param('id')
   const caseRow = await db.query.labCases.findFirst({
     where: eq(labCases.id, id),
-    with: { patient: true, vendor: true },
+    with: LAB_CASE_RELATIONS,
   })
   if (!caseRow) return c.json({ error: 'Not found' }, 404)
 
@@ -901,9 +954,25 @@ labsApp.post('/cases', async (c) => {
     const labCost = units.reduce((s, u) => s + (Number.isFinite(u.cost) ? u.cost : 0), 0)
 
     // patientCharge:
-    //  internal → defaults to labCost, receptionist can override on the form.
+    //  internal → what the form sent; with none, the offering's clinic price per unit × the units (plus
+    //             the express tier's extra per unit), else the lab cost (`defaultPatientCharge`, the
+    //             same function the case form uses). Only a NEW case is priced here: a saved case keeps
+    //             its charge.
     //  external → ALWAYS equals labCost (no markup).
-    const patientCharge = domain === 'external' ? labCost : Number(body.patientCharge ?? labCost)
+    const expressExtraPerUnit = expressOption
+      ? expressOption.cost - Number(vendorService.regularCost ?? 0)
+      : 0
+    const patientCharge =
+      domain === 'external'
+        ? labCost
+        : body.patientCharge != null
+          ? Number(body.patientCharge)
+          : defaultPatientCharge({
+              clinicPricePerUnit: vendorService.clinicPrice ?? null,
+              unitCount: units.length,
+              labCost,
+              expressExtraPerUnit,
+            })
 
     // Auto-compute expectedReturn from turnaround if the client didn't send one.
     // The final fallback is Settings → Clinical → Charting Preferences
@@ -946,11 +1015,28 @@ labsApp.post('/cases', async (c) => {
       notes: body.notes ?? null,
     })
 
+    // Book what the lab charges the clinic: the clinic owes it from the moment the case is ordered
+    // (DR the lab_work expense account / CR 2150 Lab Fees Payable), whatever the patient has paid.
+    // Non-fatal, like the invoice step: a failure books nothing and the case is booked by its next
+    // edit of the cost or the status. A closed accounting month books nothing and says so.
+    let costWarning: string | undefined
+    if (caseRow.status !== 'cancelled') {
+      try {
+        const booked = await bookLabCaseCost(db, caseRow.id, user.id)
+        if (booked.posted) {
+          caseRow.costBookedAt = booked.bookedAt ?? new Date()
+          caseRow.costBookedAmount = booked.amount ?? 0
+        } else if (booked.reason === 'closed_period') {
+          costWarning = COST_WARNINGS.booked
+        }
+      } catch (err: unknown) {
+        logError(err, { context: '[labs] cost accrual failed' })
+      }
+    }
+
     // Auto-create the billing invoice for this case.
     //   Internal  → patient-billed   (Phase 2)
     //   External  → specialist-billed (Phase 3)
-    // The payment-threshold check (in payment-service) sets expenseReadyAt
-    // once cumulative payments cover labCost, regardless of debtor type.
     if ((caseRow.patientCharge ?? 0) > 0) {
       try {
         if (domain === 'internal' && body.patientId) {
@@ -960,6 +1046,7 @@ labsApp.post('/cases', async (c) => {
             patientId: body.patientId,
             serviceName: caseRow.serviceName,
             patientCharge: caseRow.patientCharge ?? 0,
+            labCost: caseRow.labCost ?? null,
             createdBy: user.id,
             assignedDoctorId: body.assignedDoctorId ?? null,
           })
@@ -972,6 +1059,7 @@ labsApp.post('/cases', async (c) => {
             externalPatientName: body.externalPatientName.trim(),
             serviceName: caseRow.serviceName,
             patientCharge: caseRow.patientCharge ?? 0,
+            labCost: caseRow.labCost ?? null,
             createdBy: user.id,
             assignedDoctorId: body.assignedDoctorId ?? null,
           })
@@ -1013,7 +1101,11 @@ labsApp.post('/cases', async (c) => {
       changes: body,
     })
 
-    return c.json({ success: true, data: caseRow })
+    return c.json({
+      success: true,
+      data: caseRow,
+      ...(costWarning ? { warning: costWarning } : {}),
+    })
   } catch (err: unknown) {
     logError(err, { context: '[labs POST /cases]' })
     const pgErr = err as { code?: string; message?: string }
@@ -1061,7 +1153,7 @@ labsApp.patch('/cases/:id', async (c) => {
     updates.labCost = Number(body.labCost)
     if (body.cost === undefined) updates.cost = Number(body.labCost)
   }
-  for (const k of ['sentAt', 'expectedReturn', 'receivedAt', 'insertedAt', 'expenseReadyAt']) {
+  for (const k of ['sentAt', 'expectedReturn', 'receivedAt', 'insertedAt']) {
     if (body[k] !== undefined) updates[k] = body[k] ? new Date(body[k]) : null
   }
 
@@ -1139,15 +1231,52 @@ labsApp.patch('/cases/:id', async (c) => {
     }
   }
 
+  // The lab's cost follows the case (lib/lab-cost-accrual.ts): a changed cost is adjusted, a cancelled
+  // case that has not been paid takes it back, and a case never booked (it predates the accrual, or its
+  // booking at order failed) is booked in full. Once the lab is paid the books follow the payment and an
+  // edit moves nothing. Non-fatal: the case is saved, and the next edit of the cost or the status puts
+  // the books right (saving the cancellation again, for a cancellation a closed month stopped).
+  let costSync: LabCostSync = { action: 'none' }
+  try {
+    costSync = await syncLabCaseCostAfterEdit(db, id, user.id, {
+      costTouched:
+        Array.isArray(body.units) || body.labCost !== undefined || body.cost !== undefined,
+      statusTouched: body.status !== undefined,
+    })
+  } catch (err: unknown) {
+    logError(err, { context: '[labs] cost accrual after edit failed' })
+  }
+  // A closed month stopped the books from following the edit: say so, in the words of what it was doing.
+  const costWarning =
+    costSync.action !== 'none' && costSync.result.reason === 'closed_period'
+      ? COST_WARNINGS[costSync.action]
+      : undefined
+  // What the books did (or why they did not move) goes into the audit row.
+  const costAccrual =
+    costSync.action === 'none'
+      ? costSync.reason
+        ? { action: costSync.action, reason: costSync.reason }
+        : null
+      : { action: costSync.action, ...costSync.result }
+  // Show the saved case with the books' columns it now has.
+  const saved =
+    costSync.action !== 'none' && costSync.result.posted
+      ? ((await db.select().from(labCases).where(eq(labCases.id, id)).limit(1))[0] ?? row)
+      : row
+
   await createAuditLog(db, {
     userId: user.id,
     action: 'update',
     module: 'labs',
     entityId: id,
     entityName: `Lab case ${row.caseNumber}`,
-    changes: updates,
+    changes: costAccrual ? { ...updates, costAccrual } : updates,
   })
-  return c.json({ success: true, data: row })
+  return c.json({
+    success: true,
+    data: saved,
+    ...(costWarning ? { warning: costWarning } : {}),
+  })
 })
 
 // GET /cases/:id/status-history — paginated progress-change log (newest first),
@@ -1188,9 +1317,11 @@ labsApp.get('/cases/:id/status-history', async (c) => {
 })
 
 // POST /cases/:id/clear-expense — receptionist confirms paying the lab.
-// Creates an expense record (status='paid' by default), links it to the case
-// via externalExpenseId so it stops appearing in /cases/expense-ready, and
-// returns the new expense for attachment to today's daily report.
+// Records the payment as an expense (status='paid'), links it to the case via externalExpenseId so it
+// stops appearing in /cases/expense-ready, and returns it. The cost was booked when the case was ordered,
+// so the payment settles it (DR 2150 / CR cash) instead of expensing it a second time; see
+// `clearLabCaseExpense` (lib/lab-cost-accrual.ts) for the whole rule, including a case never booked, an
+// amount that differs from the cost, and the methods that are refused (wallet, insurance).
 labsApp.post('/cases/:id/clear-expense', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -1199,60 +1330,38 @@ labsApp.post('/cases/:id/clear-expense', async (c) => {
   }
 
   const id = c.req.param('id')
-  const body = await c.req.json().catch(() => ({}))
+  const body = ((await c.req.json().catch(() => ({}))) ?? {}) as {
+    amount?: number | string | null
+    paymentMethod?: string | null
+    date?: string | null
+  }
   const db = getDb(process.env.DATABASE_URL!)
 
-  const caseRow = await db.query.labCases.findFirst({
-    where: eq(labCases.id, id),
-    with: { vendor: true },
+  const result = await clearLabCaseExpense(db, {
+    labCaseId: id,
+    userId: user.id,
+    amount: body.amount,
+    paymentMethod: body.paymentMethod,
+    date: body.date,
   })
-  if (!caseRow) return c.json({ error: 'Not found' }, 404)
-  if (caseRow.externalExpenseId) {
-    return c.json({ error: 'Lab expense already cleared for this case' }, 400)
-  }
-
-  const amount = Number(body.amount ?? caseRow.labCost ?? caseRow.cost ?? 0)
-  if (amount <= 0) return c.json({ error: 'Amount must be > 0' }, 400)
-
-  const [expense] = await db
-    .insert(expenses)
-    .values({
-      date: body.date ? new Date(body.date) : new Date(),
-      category: 'lab_work',
-      description: `Lab case ${caseRow.caseNumber} — ${caseRow.vendor?.name ?? 'Lab'}: ${caseRow.serviceName}`,
-      amount,
-      paidTo: caseRow.vendor?.name ?? 'Lab',
-      paymentMethod: body.paymentMethod ?? null,
-      status: 'paid',
-      linkedEntityType: 'lab_case',
-      linkedEntityId: caseRow.id,
-      createdById: user.id,
-    })
-    .returning()
-
-  await db
-    .update(labCases)
-    .set({ externalExpenseId: expense.id, updatedAt: new Date() })
-    .where(eq(labCases.id, id))
-
-  // Phase 4: put the lab fee on the books (best-effort; surfaces on the unposted
-  // list if the 'lab_work' category isn't mapped to a GL account yet).
-  try {
-    await ensureExpensePosted(db, expense, user.id)
-  } catch (glError) {
-    logError(glError, { context: 'lab expense GL posting (non-fatal)' })
-  }
+  if (!result.ok) return c.json({ error: result.error }, result.status)
 
   await createAuditLog(db, {
     userId: user.id,
     action: 'clear_lab_expense',
     module: 'labs',
     entityId: id,
-    entityName: `Lab case ${caseRow.caseNumber}`,
-    changes: { amount, paymentMethod: body.paymentMethod, expenseId: expense.id },
+    entityName: `Lab case ${result.caseNumber}`,
+    changes: {
+      amount: result.expense.amount,
+      paymentMethod: body.paymentMethod,
+      expenseId: result.expense.id,
+      costWasBooked: result.accrued,
+      trueUp: result.trueUp,
+    },
   })
 
-  return c.json({ success: true, data: { expense, caseId: id } })
+  return c.json({ success: true, data: { expense: result.expense, caseId: id } })
 })
 
 labsApp.delete('/cases/:id', async (c) => {
@@ -1265,37 +1374,58 @@ labsApp.delete('/cases/:id', async (c) => {
   const id = c.req.param('id')
   const db = getDb(process.env.DATABASE_URL!)
 
-  const [caseRow] = await db.select().from(labCases).where(eq(labCases.id, id)).limit(1)
-  if (!caseRow) return c.json({ error: 'Not found' }, 404)
+  // One transaction: the payment is reversed, the cost taken back and the case deleted together, or
+  // none of it. A refusal found part-way (the cost cannot be taken back in a closed month) rolls back
+  // the payment's reversal too, so a refused delete leaves the books as they were.
+  try {
+    const outcome = await db.transaction(
+      async (tx): Promise<{ status: 200 | 404 | 409; error?: string }> => {
+        const caseRow = await lockLabCase(tx, id)
+        if (!caseRow) return { status: 404, error: 'Not found' }
 
-  // §8.4: if a lab expense was recorded for this case, reverse it (in its original
-  // month) + remove it BEFORE deleting the case, so no orphan expense / GL entry is
-  // left. A closed month blocks the delete.
-  if (caseRow.externalExpenseId) {
-    try {
-      await reverseExpenseGL(db, caseRow.externalExpenseId, user.id)
-    } catch (glErr) {
-      const msg = String((glErr as Error)?.message ?? glErr).toLowerCase()
-      // ONLY a genuine closed-period error should block the delete. An
-      // already-reversed / no-live-entry error means the GL needs no further
-      // reversal — proceed so the delete isn't permanently wedged.
-      if (msg.includes('closed') || msg.includes('period')) {
-        logError(glErr, { context: 'lab case delete: reversal blocked (closed period)' })
-        return c.json(
-          {
-            error:
-              'This case has a recorded lab expense in a closed accounting month. Reopen the month or remove the expense first.',
-          },
-          409
-        )
+        // §8.4: if a lab expense was recorded for this case, reverse it (in its original
+        // month) + remove it BEFORE deleting the case, so no orphan expense / GL entry is
+        // left. A closed month blocks the delete.
+        if (caseRow.externalExpenseId) {
+          try {
+            await reverseExpenseGL(tx, caseRow.externalExpenseId, user.id)
+          } catch (glErr) {
+            const msg = String((glErr as Error)?.message ?? glErr).toLowerCase()
+            // ONLY a genuine closed-period error should block the delete. An
+            // already-reversed / no-live-entry error means the GL needs no further
+            // reversal — proceed so the delete isn't permanently wedged.
+            if (msg.includes('closed') || msg.includes('period')) {
+              logError(glErr, { context: 'lab case delete: reversal blocked (closed period)' })
+              return {
+                status: 409,
+                error:
+                  'This case has a recorded lab expense in a closed accounting month. Reopen the month or remove the expense first.',
+              }
+            }
+            logError(glErr, { context: 'lab case delete: reversal skipped (non-blocking)' })
+          }
+          await tx.delete(expenses).where(eq(expenses.id, caseRow.externalExpenseId))
+        }
+
+        // The cost booked when the case was ordered comes back with it (after the payment's reversal, so
+        // a paid case nets to nothing). A case never booked has nothing to take back.
+        const taken = await reverseLabCaseCost(tx, id, user.id)
+        if (!taken.posted && taken.reason === 'closed_period') {
+          throw new LabDeleteBlocked(
+            "This case's cost is on the books and the accounting month is closed or not open yet, so it cannot be taken back. Open the month, or delete the case once it is open."
+          )
+        }
+
+        await tx.delete(labCases).where(eq(labCases.id, id))
+        return { status: 200 }
       }
-      logError(glErr, { context: 'lab case delete: reversal skipped (non-blocking)' })
-    }
-    await db.delete(expenses).where(eq(expenses.id, caseRow.externalExpenseId))
+    )
+    if (outcome.status !== 200) return c.json({ error: outcome.error }, outcome.status)
+    return c.json({ success: true })
+  } catch (err: unknown) {
+    if (err instanceof LabDeleteBlocked) return c.json({ error: err.message }, 409)
+    throw err
   }
-
-  await db.delete(labCases).where(eq(labCases.id, id))
-  return c.json({ success: true })
 })
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1345,61 +1475,7 @@ labsApp.delete('/photos/:id', async (c) => {
 // ═════════════════════════════════════════════════════════════════════════════
 // Phase 2 — per-status patient-update SMS
 // ═════════════════════════════════════════════════════════════════════════════
-
-function labFirstName(name?: string | null): string {
-  return name?.trim()?.split(/\s+/)[0] || 'there'
-}
-
-function labFmtDate(d: string | Date | null | undefined): string {
-  if (!d) return 'TBD'
-  const dt = new Date(d)
-  if (Number.isNaN(dt.getTime())) return 'TBD'
-  return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
-}
-
-function renderLabTemplate(
-  tpl: string,
-  vars: { firstName: string; service: string; expectedDate: string }
-): string {
-  return tpl
-    .replace(/\{firstName\}/g, vars.firstName)
-    .replace(/\{service\}/g, vars.service)
-    .replace(/\{expectedDate\}/g, vars.expectedDate)
-}
-
-// Compose the per-status patient-update SMS for a case. Returns { noTemplate }
-// when the target status has no template (e.g. Ordered) → no SMS is sent.
-async function composeLabUpdateMessage(db: DB, caseId: string, statusName: string) {
-  const row = await db.query.labCases.findFirst({
-    where: eq(labCases.id, caseId),
-    with: { patient: true },
-  })
-  if (!row) return { error: 'Case not found' as const }
-  // Resolve the SMS body from the central CRM SMS Templates store by key
-  // (`lab_status:<status>`). One edit there applies everywhere. An absent or
-  // inactive template means this status sends no SMS (e.g. Ordered).
-  const [stage] = await db
-    .select({ messageTemplate: reminderTemplates.messageTemplate })
-    .from(reminderTemplates)
-    .where(
-      and(
-        eq(reminderTemplates.key, `lab_status:${statusName}`),
-        eq(reminderTemplates.isActive, true)
-      )
-    )
-    .limit(1)
-  const patient = row.patient
-    ? { id: row.patient.id, phone: row.patient.phone, doNotContact: row.patient.doNotContact }
-    : null
-  const tpl = stage?.messageTemplate?.trim()
-  if (!tpl) return { noTemplate: true as const, patient }
-  const message = renderLabTemplate(tpl, {
-    firstName: labFirstName(row.patient?.name),
-    service: row.serviceName ?? 'lab case',
-    expectedDate: labFmtDate(row.expectedReturn),
-  })
-  return { message, patient }
-}
+// The text itself is composed by composeLabUpdateMessage (lib/lab-sms.ts).
 
 // PATCH /case-statuses/:id — admin edits a stage's display config + SMS
 // template. The canonical `name` (which billing keys off) is NOT editable.

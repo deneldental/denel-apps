@@ -9,8 +9,9 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/shared/components/ui/sheet'
+import { stageLabel } from '../stage-labels'
 import type { CaseStage } from './case-detail-sheet'
-import { STAGE_LABEL, StageDataView } from './stage-detail-sheet'
+import { StageDataView } from './stage-detail-sheet'
 
 interface CasePrintSheetProps {
   caseData: {
@@ -99,7 +100,7 @@ export function CasePrintSheet({ caseData, patientName, open, onOpenChange }: Ca
               <p className="text-sm text-muted-foreground italic">No stages recorded.</p>
             ) : (
               caseData.stages.map((stage) => {
-                const label = STAGE_LABEL[stage.stageType] ?? stage.stageType
+                const label = stageLabel(stage.stageType)
                 return (
                   <div key={stage.id} className="border rounded-lg overflow-hidden">
                     <div className="bg-muted/40 px-4 py-2.5 flex items-center justify-between">

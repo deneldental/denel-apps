@@ -143,7 +143,250 @@ describe('a specialist with no login', () => {
     await user.type(email, 'nonsense')
     await user.click(screen.getByRole('button', { name: /save/i }))
 
-    expect(toast.error).toHaveBeenCalledWith('That email address looks invalid.')
+    // Written under the box, not in a toast that marks nothing (UX-27).
+    expect(await screen.findByRole('alert')).toHaveTextContent('That email address looks invalid.')
+    expect(email).toHaveAttribute('aria-invalid', 'true')
+    expect(email).toHaveFocus()
+    expect(toast.error).not.toHaveBeenCalled()
     expect(update).not.toHaveBeenCalled()
+  })
+})
+
+// The same rule as Add specialist (OQ-6a, fix round 1 of Task 4.6): an emptied Commission % used to
+// be saved as 0%, so the doctor silently earned nothing. The box starts with the stored rate, so only
+// someone who empties it meets the rule; 0 is allowed once it is typed.
+describe('the commission rate', () => {
+  const REQUIRED = "Commission % is required: enter the clinic's usual rate, or 0."
+  const commission = () => screen.getByLabelText(/Commission %/) as HTMLInputElement
+  const save = () => screen.getByRole('button', { name: /save/i })
+
+  it('Edit specialist will not save a blank commission', async () => {
+    const user = userEvent.setup()
+    setup(specialist({ defaultCommissionRate: 40 }))
+
+    await user.clear(commission())
+    await user.click(save())
+    expect(await screen.findByRole('alert')).toHaveTextContent(REQUIRED)
+    expect(commission()).toHaveAttribute('aria-invalid', 'true')
+    expect(commission()).toHaveFocus()
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+
+    // Spaces are not a rate either.
+    await user.type(commission(), '   ')
+    await user.click(save())
+    expect(update).not.toHaveBeenCalled()
+
+    // 0 is allowed once it is typed.
+    await user.clear(commission())
+    await user.type(commission(), '0')
+    await user.click(save())
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(update).toHaveBeenCalledWith(
+      'spec-1',
+      expect.objectContaining({ defaultCommissionRate: 0 })
+    )
+  })
+
+  it('saves an unchanged specialist without retyping the rate', async () => {
+    const user = userEvent.setup()
+    const { onSaved } = setup(specialist({ defaultCommissionRate: 40 }))
+    expect(commission().value).toBe('40')
+
+    // An edit that has nothing to do with the rate.
+    const phone = screen.getByLabelText('Phone')
+    await user.clear(phone)
+    await user.type(phone, '0244999888')
+    await user.click(save())
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(update).toHaveBeenCalledWith(
+      'spec-1',
+      expect.objectContaining({ defaultCommissionRate: 40, contactPhone: '0244999888' })
+    )
+    expect(toast.error).not.toHaveBeenCalled()
+    await waitFor(() => expect(onSaved).toHaveBeenCalled())
+  })
+
+  it('keeps a stored 0% as a typed 0, so it saves untouched', async () => {
+    const user = userEvent.setup()
+    setup(specialist({ defaultCommissionRate: 0 }))
+    expect(commission().value).toBe('0')
+
+    await user.click(save())
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(update).toHaveBeenCalledWith(
+      'spec-1',
+      expect.objectContaining({ defaultCommissionRate: 0 })
+    )
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it("is marked required, with Add specialist's hint", () => {
+    setup(specialist())
+
+    expect(commission()).toBeRequired()
+    expect(commission()).toHaveAccessibleDescription(
+      "Enter the clinic's usual rate (0 to 100). A service can set a different rate for this specialist. With 0, they earn commission only on services that set a rate."
+    )
+  })
+})
+
+// UX-27 / UX-28 (fix batch F2a): a problem is written under its box; two boxes were unexplained.
+describe('a problem is written under its box', () => {
+  const save = () => screen.getByRole('button', { name: /save/i })
+
+  it('a rate outside 0 to 100 is written under the withholding box, which is marked and focused', async () => {
+    const user = userEvent.setup()
+    setup(specialist())
+
+    const withholding = screen.getByLabelText('Withholding %')
+    await user.clear(withholding)
+    await user.type(withholding, '150')
+    await user.click(save())
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Withholding tax rate must be between 0 and 100.'
+    )
+    expect(withholding).toHaveAttribute('aria-invalid', 'true')
+    expect(withholding).toHaveFocus()
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('a missing name is written under the name, and the first problem on the page gets the keyboard', async () => {
+    const user = userEvent.setup()
+    setup(specialist())
+
+    await user.clear(screen.getByLabelText(/Full name/))
+    await user.clear(screen.getByLabelText(/Commission %/))
+    await user.click(save())
+
+    const alerts = await screen.findAllByRole('alert')
+    expect(alerts.map((a) => a.textContent)).toEqual([
+      'Name is required.',
+      "Commission % is required: enter the clinic's usual rate, or 0.",
+    ])
+    expect(screen.getByLabelText(/Full name/)).toHaveFocus()
+  })
+
+  it('a box loses its problem as soon as it is edited', async () => {
+    const user = userEvent.setup()
+    setup(specialist())
+
+    await user.clear(screen.getByLabelText(/Full name/))
+    await user.click(save())
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+
+    await user.type(screen.getByLabelText(/Full name/), 'Dr A')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByLabelText(/Full name/)).not.toHaveAttribute('aria-invalid', 'true')
+  })
+
+  it('a refusal from the server is written on the page, and the sheet stays as it was', async () => {
+    update.mockResolvedValue({ data: null, error: 'Could not save the specialist.' } as never)
+    const user = userEvent.setup()
+    const { onSaved, onOpenChange } = setup(specialist())
+
+    await user.click(save())
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not save the specialist.')
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(onOpenChange).not.toHaveBeenCalled()
+  })
+})
+
+describe('what the boxes mean', () => {
+  it('explains Withholding % and TIN, in the words Add specialist uses', () => {
+    setup(specialist())
+    expect(screen.getByLabelText('Withholding %')).toHaveAccessibleDescription(
+      'Tax the clinic holds back when it pays commission. Leave blank if unsure.'
+    )
+    expect(screen.getByLabelText('TIN')).toHaveAccessibleDescription(
+      'Taxpayer identification number (optional).'
+    )
+  })
+})
+
+/**
+ * Task 8.16 (P2-18): the doctor's registration number. A pharmacy does not accept a prescription with no
+ * registration number on it, and the system had nowhere to keep one. It is typed here by an administrator
+ * (the doctor has no Specialists menu) and printed on that doctor's prescriptions.
+ */
+describe('the registration number', () => {
+  const box = () => screen.getByLabelText('Registration number') as HTMLInputElement
+  const save = () => screen.getByRole('button', { name: /save/i })
+
+  it('shows and saves the Registration number', async () => {
+    const user = userEvent.setup()
+    const { onSaved } = setup(specialist({ registrationNumber: 'MDC/12345' }))
+
+    // The stored number is in the box.
+    expect(box().value).toBe('MDC/12345')
+
+    // A new one, with spaces round it, is saved trimmed.
+    await user.clear(box())
+    await user.type(box(), '  MDC/67890  ')
+    await user.click(save())
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(update).toHaveBeenCalledWith(
+      'spec-1',
+      expect.objectContaining({ registrationNumber: 'MDC/67890' })
+    )
+    await waitFor(() => expect(onSaved).toHaveBeenCalled())
+  })
+
+  it('says what the number is for, and that it may be left empty', () => {
+    setup(specialist())
+
+    expect(box()).toHaveAccessibleDescription(
+      "Printed on this doctor's prescriptions. Leave empty if not yet known."
+    )
+  })
+
+  it('starts empty for a doctor with no number yet, and saves an empty box as null so the number is cleared', async () => {
+    const user = userEvent.setup()
+    setup(specialist({ registrationNumber: null }))
+    expect(box().value).toBe('')
+
+    await user.click(save())
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(update.mock.calls[0][1]).toHaveProperty('registrationNumber', null)
+  })
+
+  it('an emptied box clears a stored number (null, never an empty text)', async () => {
+    const user = userEvent.setup()
+    setup(specialist({ registrationNumber: 'MDC/12345' }))
+
+    await user.clear(box())
+    await user.click(save())
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(update.mock.calls[0][1]).toHaveProperty('registrationNumber', null)
+  })
+
+  it('saves an unrelated edit with the number the doctor already had', async () => {
+    const user = userEvent.setup()
+    setup(specialist({ registrationNumber: 'MDC/12345' }))
+
+    const phone = screen.getByLabelText('Phone')
+    await user.clear(phone)
+    await user.type(phone, '0244999888')
+    await user.click(save())
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+    expect(update).toHaveBeenCalledWith(
+      'spec-1',
+      expect.objectContaining({ contactPhone: '0244999888', registrationNumber: 'MDC/12345' })
+    )
+  })
+
+  it('holds no more than the 60 characters the server accepts', () => {
+    setup(specialist())
+
+    expect(box()).toHaveAttribute('maxlength', '60')
   })
 })

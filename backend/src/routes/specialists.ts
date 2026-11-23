@@ -1,4 +1,5 @@
-﻿import { and, asc, eq } from 'drizzle-orm'
+﻿import { OWN_ACCOUNT_REFUSALS } from '@denel/rbac'
+import { and, asc, eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { type DB, getDb } from '../db'
@@ -15,10 +16,12 @@ import {
 } from '../lib/doctor-onboarding'
 import { syncDoctorSpecialty } from '../lib/doctor-specialty'
 import { logError } from '../lib/logger'
+import { refuseLoginAction } from '../lib/login-guard'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { normalizeEmail } from '../lib/normalize-email'
+import { checkPasswordPolicy } from '../lib/password-policy'
 import { isUniqueViolation } from '../lib/pg-errors'
-import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { checkPermission, getCurrentUser, isAdminUser } from '../lib/rbac'
 import { setSpecialistActive } from '../lib/specialist-status'
 import { nextStaffId } from '../lib/staff-id'
 import type { HonoEnv } from '../lib/types'
@@ -43,15 +46,21 @@ const DoctorOnboardSchema = z.object({
   payoutMethod: z.string().trim().max(30).nullish(),
   /** Internal only — the employment type lookup slug for the staff row. */
   employmentType: z.string().trim().max(50).optional(),
-  /** Internal only — creates sign-in credentials when present. */
-  password: z.string().min(10, 'Password must be at least 10 characters').optional(),
+  /**
+   * Internal only — creates sign-in credentials when present. The route checks it against the
+   * one password rule (lib/password-policy.ts), which needs the address too.
+   */
+  password: z.string().optional(),
   portalAccess: z.boolean().optional(),
 })
 
-/** Granting a login to an existing specialist. The email is lowercased server-side. */
+/**
+ * Granting a login to an existing specialist. The email is lowercased server-side; the password
+ * is checked by the route against the one password rule.
+ */
 const GrantLoginSchema = z.object({
   email: z.string().trim().email('Enter a valid email address'),
-  password: z.string().min(10, 'Password must be at least 10 characters'),
+  password: z.string(),
   portalAccess: z.boolean().optional(),
 })
 
@@ -73,6 +82,12 @@ const SpecialistPatchSchema = z.object({
   contactEmail: z.string().nullish(),
   contactPhone: z.string().nullish(),
   tin: z.string().nullish(),
+  /**
+   * The doctor's registration number, printed on their prescriptions (Task 8.16). Text, trimmed, at
+   * most 60 characters; an empty one is stored as NULL ("not entered yet"), see the PATCH handler.
+   * A profile field: it follows `specialists:update` and none of the login rules.
+   */
+  registrationNumber: z.string().trim().max(60).nullish(),
   specialistType: z.enum(['internal', 'external']).optional(),
   // HR-L7: rates are percentages — reject < 0 or > 100 so a misconfigured value
   // (e.g. 150) can't over-accrue commission larger than the line or drive net
@@ -217,14 +232,40 @@ specialistsApp.get('/:id', async (c) => {
   // The address this specialist SIGNS IN with, which is not the same thing as the contact address
   // on the billing record and cannot be changed from here (F48). Null when they have no login.
   const { user: login, ...specialist } = row
-  return c.json({ success: true, data: { ...specialist, signInEmail: login?.email ?? null } })
+  // What the status button may say for THIS caller: the sentence the server would answer if they
+  // tried to deactivate (or reactivate) now — their own login, or one only an Administrator may
+  // manage — so the page can write it beside a disabled button instead of offering a click that
+  // always fails (sec-2). PATCH and DELETE enforce it either way; a failure to work it out leaves
+  // the button as it was.
+  const refusal = specialist.userId
+    ? await refuseLoginAction(db, {
+        callerId: user.id,
+        callerIsAdministrator: isAdminUser(user),
+        targetUserId: specialist.userId,
+        action: 'changeStatus',
+        ownAccount: specialist.isActive ? OWN_ACCOUNT_REFUSALS.changeStatus : undefined,
+      }).catch((error: unknown) => {
+        logError(error, { context: '[specialists] status refusal' })
+        return null
+      })
+    : null
+  return c.json({
+    success: true,
+    data: {
+      ...specialist,
+      signInEmail: login?.email ?? null,
+      statusRefusal: refusal?.body.error ?? null,
+    },
+  })
 })
 
 /** A request the create route refuses with a clear message instead of a bare 500. */
 class CreateRefusal extends Error {
   constructor(
     message: string,
-    readonly status: 400 | 409
+    readonly status: 400 | 403 | 409,
+    /** Sent beside the message when the screen needs to tell this refusal from the others. */
+    readonly code?: string
   ) {
     super(message)
     this.name = 'CreateRefusal'
@@ -261,9 +302,9 @@ specialistsApp.post('/', async (c) => {
   const wantsLogin = isInternal && !linkExistingUserId && !!body.password
 
   if (wantsLogin) {
-    if (typeof body.password !== 'string' || body.password.length < 10) {
-      return c.json({ error: 'Password must be at least 10 characters' }, 400)
-    }
+    // The one password rule (lib/password-policy.ts), told the address the login will have.
+    const policy = checkPasswordPolicy(body.password, contactEmail)
+    if (!policy.ok) return c.json({ error: policy.error }, 400)
     if (!contactEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) {
       return c.json({ error: 'Email is required to create a user account' }, 400)
     }
@@ -293,6 +334,18 @@ specialistsApp.post('/', async (c) => {
           .where(eq(user.id, linkExistingUserId))
           .for('update')
         if (!target) throw new CreateRefusal('No user with that userId', 400)
+        // sec-2 — linking a login to a specialist makes it one that deactivating the specialist
+        // suspends and signs out. So the caller must be someone who may manage that login, as for a
+        // deactivation: the Administrator's login is the Administrator's alone. (Linking your own is
+        // fine: you may make yourself a specialist.) Judged before "already linked", so a refusal
+        // tells a caller who may not nothing about who holds the login.
+        const refusal = await refuseLoginAction(tx, {
+          callerId: authUser.id,
+          callerIsAdministrator: isAdminUser(authUser),
+          targetUserId: linkExistingUserId,
+          action: 'linkLogin',
+        })
+        if (refusal) throw new CreateRefusal(refusal.body.error, refusal.status, refusal.body.code)
         const [already] = await tx
           .select({ id: specialists.id })
           .from(specialists)
@@ -340,7 +393,12 @@ specialistsApp.post('/', async (c) => {
       return created
     })
   } catch (error) {
-    if (error instanceof CreateRefusal) return c.json({ error: error.message }, error.status)
+    if (error instanceof CreateRefusal) {
+      return c.json(
+        { error: error.message, ...(error.code ? { code: error.code } : {}) },
+        error.status
+      )
+    }
     // Someone registered this address between the lookup and the insert.
     if (isUniqueViolation(error, 'user_email_unique')) {
       return c.json({ error: 'Email already exists in the system' }, 409)
@@ -409,6 +467,13 @@ specialistsApp.post('/onboard', async (c) => {
 
     // The address in the one form it is stored and compared in (F21).
     const contactEmail = body.contactEmail ? normalizeEmail(body.contactEmail) : null
+
+    // A password that is sent must meet the one password rule (lib/password-policy.ts), told the
+    // address the login will have.
+    if (body.password !== undefined) {
+      const policy = checkPasswordPolicy(body.password, contactEmail)
+      if (!policy.ok) return c.json({ error: policy.error }, 400)
+    }
 
     // Email uniqueness is checked up-front rather than left to the unique
     // index, so a collision is a clean 409 instead of a rolled-back transaction.
@@ -500,8 +565,9 @@ specialistsApp.post('/onboard', async (c) => {
 specialistsApp.post('/:id/grant-login', async (c) => {
   const authUser = await getCurrentUser(c)
   if (!authUser) return c.json({ error: 'Not authenticated' }, 401)
-  // Minting credentials and an employment record is the create-side
-  // privilege; it also edits an existing record, so both are required.
+  // Minting credentials (a portal login with the Doctor role; no employment
+  // record is created) is the create-side privilege; it also edits an existing
+  // record, so both are required.
   if (
     !(await checkPermission(c, authUser.id, MODULE as string, ACTIONS.UPDATE as string)) ||
     !(await checkPermission(c, authUser.id, MODULE as string, ACTIONS.CREATE as string))
@@ -516,6 +582,9 @@ specialistsApp.post('/:id/grant-login', async (c) => {
     const first = parsed.error.issues[0]
     return c.json({ error: `${first?.path.join('.') || 'payload'}: ${first?.message}` }, 400)
   }
+  // The one password rule (lib/password-policy.ts), told the address the login will have.
+  const policy = checkPasswordPolicy(parsed.data.password, parsed.data.email)
+  if (!policy.ok) return c.json({ error: policy.error }, 400)
 
   const db = getDb(process.env.DATABASE_URL!)
   try {
@@ -585,10 +654,11 @@ specialistsApp.patch('/:id', async (c) => {
     }
   }
 
-  // Internal vs external is not a label. Internal means an employment record
-  // and a login; flipping the column here changed the label and created
-  // neither, leaving a specialist that claimed to be internal and couldn't sign
-  // in. Becoming internal goes through POST /:id/grant-login, which makes both.
+  // Internal vs external is not a label: an external specialist becomes
+  // internal by being given a login. Flipping the column here changed the label
+  // and created no login, leaving a specialist that claimed to be internal and
+  // couldn't sign in. Becoming internal goes through POST /:id/grant-login, which
+  // creates the login (and no employment record — see grantDoctorLogin).
   if (body.specialistType !== undefined && body.specialistType !== before.specialistType) {
     return c.json(
       {
@@ -603,14 +673,32 @@ specialistsApp.patch('/:id', async (c) => {
   // Activation is not a plain column edit: it suspends/restores the login too,
   // and deactivating is the delete-side privilege. Handle it here so PATCH can't
   // be used to dodge either.
-  const { isActive, ...fields } = body
+  const { isActive, registrationNumber, ...fields } = body
+  // What the change did to the person's login, when there was a change (answered as `login`).
+  let statusChange: Awaited<ReturnType<typeof setSpecialistActive>> = null
   if (isActive !== undefined && isActive !== before.isActive) {
     if (
       !isActive &&
       !(await checkPermission(c, user.id, MODULE as string, ACTIONS.DELETE as string))
     )
       return c.json({ error: 'Unauthorized' }, 403)
-    await setSpecialistActive(db, id, isActive)
+    // sec-2 + A4-2 — a deactivation suspends the linked login and ends its sessions, and a
+    // reactivation lets it back in: the same two rules as the staff routes (lib/login-guard.ts).
+    // Nobody deactivates their own account, or the only Administrator could lock themself out; and
+    // a login only an Administrator may manage is theirs to suspend or restore. Checked before
+    // anything is written, the other fields of this request included. Reactivating your own
+    // record is not refused.
+    if (before.userId) {
+      const refusal = await refuseLoginAction(db, {
+        callerId: user.id,
+        callerIsAdministrator: isAdminUser(user),
+        targetUserId: before.userId,
+        action: 'changeStatus',
+        ownAccount: isActive ? undefined : OWN_ACCOUNT_REFUSALS.changeStatus,
+      })
+      if (refusal) return c.json(refusal.body, refusal.status)
+    }
+    statusChange = await setSpecialistActive(db, id, isActive)
   }
 
   const [updated] = await db
@@ -618,6 +706,11 @@ specialistsApp.patch('/:id', async (c) => {
     .set({
       ...fields,
       ...(contactEmailPatch !== undefined ? { contactEmail: contactEmailPatch } : {}),
+      // Not mentioned = left alone. An empty text (the schema has already trimmed it) is NULL, so a
+      // prescription prints a blank line to write by hand, never an empty string.
+      ...(registrationNumber !== undefined
+        ? { registrationNumber: registrationNumber || null }
+        : {}),
       defaultCommissionRate:
         body.defaultCommissionRate !== undefined ? Number(body.defaultCommissionRate) : undefined,
       withholdingTaxRate:
@@ -643,7 +736,14 @@ specialistsApp.patch('/:id', async (c) => {
     reason: null,
   })
 
-  return c.json({ success: true, data: updated })
+  // `login`, only for a change of status: what it did to the person's sign-in, for the screen to
+  // say (UX-21: "reactivated" must not be said of someone who still cannot sign in). The staff
+  // routes answer the same shape (lib/login-suspension.ts, LoginOutcome).
+  return c.json({
+    success: true,
+    data: updated,
+    ...(statusChange ? { login: statusChange.login } : {}),
+  })
 })
 
 specialistsApp.delete('/:id', async (c) => {
@@ -655,6 +755,25 @@ specialistsApp.delete('/:id', async (c) => {
   const { id } = c.req.param()
   if (!z.string().uuid().safeParse(id).success) return c.json({ error: 'Not found' }, 404)
   const db = getDb(process.env.DATABASE_URL!)
+
+  const spec = await db.query.specialists.findFirst({
+    where: eq(specialists.id, id),
+    columns: { id: true, userId: true },
+  })
+  if (!spec) return c.json({ error: 'Not found' }, 404)
+
+  // sec-2 + A4-2 — deactivating suspends the linked login and signs it out: nobody does it to
+  // their own account, and a login only an Administrator may manage is theirs to suspend (see PATCH).
+  if (spec.userId) {
+    const refusal = await refuseLoginAction(db, {
+      callerId: user.id,
+      callerIsAdministrator: isAdminUser(user),
+      targetUserId: spec.userId,
+      action: 'changeStatus',
+      ownAccount: OWN_ACCOUNT_REFUSALS.changeStatus,
+    })
+    if (refusal) return c.json(refusal.body, refusal.status)
+  }
 
   // Deactivating also suspends the linked login and ends its sessions — see
   // lib/specialist-status.ts for why the flag alone is not enough.
@@ -672,7 +791,8 @@ specialistsApp.delete('/:id', async (c) => {
     after: { isActive: false, loginSuspended: result.loginChanged },
     reason: 'Deactivated specialist',
   })
-  return c.json({ success: true, data: updated })
+  // `login` as the PATCH answers it: whether the person's sign-in is now closed, and whose closing it is.
+  return c.json({ success: true, data: updated, login: result.login })
 })
 
 export { specialistsApp }

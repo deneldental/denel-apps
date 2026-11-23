@@ -8,7 +8,7 @@
  * the invoice composer, kiosk and service pages share the plain list key and
  * must never be handed inactive doctors.
  */
-import { screen, waitFor } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -25,9 +25,10 @@ vi.mock('@/lib/actions/specialists', () => ({
 vi.mock('@/lib/permissions-context', () => ({ useCan: vi.fn().mockReturnValue(false) }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
-import { listSpecialists } from '@/lib/actions/specialists'
+import { listSpecialists, listSpecialtyOptions } from '@/lib/actions/specialists'
 
 const mockList = vi.mocked(listSpecialists)
+const mockOptions = vi.mocked(listSpecialtyOptions)
 
 const row = (over: Partial<Specialist>): Specialist => ({
   id: 'x',
@@ -122,6 +123,108 @@ describe('Specialists list — inactive specialists', () => {
     await user.click(toggle)
 
     await waitFor(() => expect(screen.queryByText('Dr Retired')).not.toBeInTheDocument())
+  })
+})
+
+// P1-18: the list printed the stored key (`general_dentistry`) where the picker said
+// "General Dentistry". The lookup lists active rows only, so a retired key needs a readable
+// fallback rather than the raw code.
+describe('Specialists list — the specialty', () => {
+  const withSpecialty = (specialty: string) => {
+    mockList.mockResolvedValue({
+      success: true,
+      data: [row({ id: 'a-1', name: 'Dr Active', specialty })],
+      error: undefined,
+    })
+  }
+
+  afterEach(() => mockOptions.mockResolvedValue({ data: [] } as never))
+
+  it('shows the display name, never the code', async () => {
+    withSpecialty('general_dentistry')
+    // A name the code alone could not produce, so the page must have read it from the lookup.
+    mockOptions.mockResolvedValue({
+      success: true,
+      data: [{ id: 's-1', name: 'general_dentistry', displayName: 'General & Family Dentistry' }],
+    })
+    renderPage()
+
+    expect(await screen.findByText('General & Family Dentistry')).toBeInTheDocument()
+    expect(screen.queryByText('general_dentistry')).not.toBeInTheDocument()
+    expect(screen.queryByText('General Dentistry')).not.toBeInTheDocument()
+  })
+
+  it('falls back to a readable name for a retired specialty', async () => {
+    withSpecialty('oral_surgery')
+    // The lookup no longer lists it (retired), so the page has only the stored key to go on.
+    mockOptions.mockResolvedValue({
+      success: true,
+      data: [{ id: 's-1', name: 'general_dentistry', displayName: 'General & Family Dentistry' }],
+    })
+    renderPage()
+
+    expect(await screen.findByText('Oral Surgery')).toBeInTheDocument()
+    expect(screen.queryByText('oral_surgery')).not.toBeInTheDocument()
+  })
+
+  it('still says so when a specialist has no specialty', async () => {
+    withSpecialty('')
+    renderPage()
+
+    expect(await screen.findByText('Specialisation not set')).toBeInTheDocument()
+  })
+})
+
+// P1-17b: the intro set "external specialists are visiting providers paid on commission" against
+// internal ones, as if the clinic's own doctors earned none. Every doctor earns commission on the
+// services they perform; the type says only whether they work for the clinic and may hold a login.
+describe('Specialists list — the intro', () => {
+  it('says every specialist is paid commission, not only the external ones', async () => {
+    backend()
+    renderPage()
+    await screen.findByText('Dr Active')
+
+    const intro = screen.getByText(/Every clinical provider\./)
+    expect(intro).toHaveTextContent(
+      'Internal specialists work for the clinic and can hold a portal login; external specialists are visiting providers. All specialists are paid commission on the services they perform.'
+    )
+    expect(intro.textContent).not.toMatch(/paid on commission/i)
+  })
+
+  it('shows a rate of 0 as no default rate, not as no commission at all', async () => {
+    backend()
+    renderPage()
+
+    expect(await screen.findByText('no default')).toBeInTheDocument()
+    expect(screen.queryByText('none')).not.toBeInTheDocument()
+  })
+})
+
+// Fix batch F1, UX-6: a failed read toasted, then fell through to "No specialists yet" with an
+// Add button — as if the clinic had no doctors.
+describe('Specialists list — when it does not load', () => {
+  it('says so and offers to try again, instead of "No specialists yet"', async () => {
+    const user = userEvent.setup()
+    mockList.mockResolvedValue({ success: false, data: [], error: 'boom' })
+    renderPage()
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Could not load the specialists.')
+    expect(screen.queryByText('No specialists yet')).not.toBeInTheDocument()
+
+    backend()
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }))
+
+    expect(await screen.findByText('Dr Active')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('an empty list that did load still says there are no specialists', async () => {
+    mockList.mockResolvedValue({ success: true, data: [], error: undefined })
+    renderPage()
+
+    expect(await screen.findByText('No specialists yet')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })
 

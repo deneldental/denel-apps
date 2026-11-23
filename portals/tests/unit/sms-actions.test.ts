@@ -30,6 +30,44 @@ describe('sendSMS action', () => {
     expect((body as { from?: string }).from).toBeUndefined()
   })
 
+  // Final review R2-1 / R3a-05: the screens say what the server did, so the action hands back its
+  // counts — how many it queued, how many it left out — and its "skipped" status and message.
+  it('hands back what the server answered: accepted, skippedDoNotContact, and a skipped status', async () => {
+    mockApiPost.mockResolvedValue({
+      success: true,
+      status: 'accepted',
+      accepted: 2,
+      skippedDoNotContact: 1,
+    } as never)
+    const accepted = await sendSMS(recipients, undefined, 'bulk')
+    expect(accepted.accepted).toBe(2)
+    expect(accepted.skippedDoNotContact).toBe(1)
+
+    mockApiPost.mockResolvedValue({
+      success: true,
+      status: 'skipped',
+      accepted: 0,
+      skippedDoNotContact: 1,
+      message: 'Nothing was sent: every patient in this batch has opted out of messages',
+    } as never)
+    const skipped = await sendSMS(recipients, undefined, 'bulk')
+    expect(skipped.status).toBe('skipped')
+    expect(skipped.message).toMatch(/^Nothing was sent/)
+  })
+
+  it('sends the patient’s name along, for the details the server fills', async () => {
+    mockApiPost.mockResolvedValue({ success: true })
+    const named = [{ phone: '0240000001', message: 'Hi {firstName}', patientName: 'Ama Mensah' }]
+
+    await sendSMS(named, undefined, 'bulk')
+
+    expect(mockApiPost).toHaveBeenCalledWith('/api/sms/send', {
+      recipients: named,
+      from: undefined,
+      type: 'bulk',
+    })
+  })
+
   it('passes on the sender an admin chose', async () => {
     mockApiPost.mockResolvedValue({ success: true })
 

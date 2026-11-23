@@ -15,7 +15,10 @@ export type Drug = {
   dosage?: string
   frequency?: string
   duration?: string
-  /** Optional dispensed quantity (present on inventory-linked prescriptions). */
+  /**
+   * The quantity to dispense: on every drug the prescription form saves (an inventory-linked drug starts at
+   * 1, a free-text drug is asked for it). Optional only because a stage saved before Task 8.16 may hold none.
+   */
   quantity?: number
   notes?: string
 }

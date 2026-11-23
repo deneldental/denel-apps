@@ -52,3 +52,31 @@ export async function ensurePendingMedicalRecord(
     .returning()
   return created
 }
+
+/**
+ * Close the doctor's open pending notes for a patient: the doctor has written the note. Returns how many
+ * rows it completed.
+ *
+ * A visit has its note once its own doctor has saved any live case stage for the patient (a visit note is
+ * a `review` stage, a prescription a `prescription` stage), so `POST /api/patient-cases/:id/stages` calls
+ * this when the person who saved the stage is a doctor. It is also what `POST /api/medical-records` does
+ * for a record written in the old table. Only that doctor's rows close: a receptionist's or another
+ * doctor's stage leaves the note pending.
+ */
+export async function completePendingMedicalRecords(
+  db: DB,
+  input: { patientId: string; doctorId: string }
+): Promise<number> {
+  const completed = await db
+    .update(pendingMedicalRecords)
+    .set({ status: 'completed', completedAt: new Date() })
+    .where(
+      and(
+        eq(pendingMedicalRecords.patientId, input.patientId),
+        eq(pendingMedicalRecords.doctorId, input.doctorId),
+        eq(pendingMedicalRecords.status, 'pending')
+      )
+    )
+    .returning({ id: pendingMedicalRecords.id })
+  return completed.length
+}

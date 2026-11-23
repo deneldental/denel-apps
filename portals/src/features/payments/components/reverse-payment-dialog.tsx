@@ -31,9 +31,11 @@ type Props = {
 /**
  * Confirm + reason capture for reversing a *posted* payment
  * (POST /api/payments/:id/reverse). Reversal posts a reversing journal entry,
- * rolls back invoice balances + any wallet credit, and flips the payment to
- * `reversed`. The backend rejects anything that isn't currently posted, so this
- * dialog should only be opened from a posted/completed payment.
+ * rolls back invoice balances, and flips the payment to `reversed`. Its effect
+ * on the patient's wallet depends on the payment: one made from the patient's
+ * credit gives that credit back, any other takes back the credit it created
+ * (an overpayment's). The backend rejects anything that isn't currently
+ * posted, so this dialog should only be opened from a posted/completed payment.
  *
  * For invoices with payments already allocated, prefer a credit note instead —
  * this is the "undo the money movement" path, not the "reduce the bill" path.
@@ -84,11 +86,14 @@ export function ReversePaymentDialog({
         <DialogHeader>
           <DialogTitle>Reverse payment{paymentLabel ? ` — ${paymentLabel}` : ''}</DialogTitle>
           <DialogDescription>
-            Posts a reversing journal entry, rolls back the invoice balance(s) this payment settled
-            and any wallet credit it created
-            {amount != null ? `, undoing ${formatCurrency(amount)}` : ''}. Use a{' '}
-            <strong>credit note</strong> instead if you only want to reduce what the patient owes on
-            an invoice.
+            Posts a reversing journal entry and rolls back the invoice balance(s) this payment
+            settled
+            {amount != null ? `, undoing ${formatCurrency(amount)}` : ''}. A payment made from the
+            patient’s credit gives that credit back; any other payment also takes back the credit it
+            created. If it paid an invoice, that invoice becomes unpaid again and shows as
+            outstanding in the patient’s ledger until an administrator voids it (Refunds &amp;
+            Reversals → Credit notes &amp; voids → Void). Use a <strong>credit note</strong> instead
+            if you only want to reduce what the patient owes on an invoice.
           </DialogDescription>
         </DialogHeader>
 

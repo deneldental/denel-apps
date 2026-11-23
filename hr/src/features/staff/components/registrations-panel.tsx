@@ -23,11 +23,12 @@ import {
   Switch,
   Textarea,
 } from '@denel/ui'
+import { PASSWORD_RULE_HINT } from '@denel/utils'
 import { CheckCircle2, Clock, Copy, FileText, Link2, Loader2, Trash2, UserPlus } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { roleOptionsFor } from '@/features/staff/__mock__/team-members'
-import { approvalAccess, MIN_FIRST_PASSWORD } from '@/features/staff/role-access'
+import { approvalAccess } from '@/features/staff/role-access'
 import {
   type ApproveAdminFields,
   approveInvite,
@@ -416,7 +417,7 @@ function ReviewDialog({
   // that signs in with a password needs the registrant's e-mail and a first password from you
   // (D16) — otherwise they would hold a role they cannot use until an admin reset their password.
   const registrantEmail = typeof d.email === 'string' ? d.email.trim() : ''
-  const { needsPassword, passwordTooShort, canApprove, passwordToSend } = approvalAccess({
+  const { needsPassword, passwordError, canApprove, passwordToSend } = approvalAccess({
     role,
     registrantEmail,
     initialPassword,
@@ -595,24 +596,21 @@ function ReviewDialog({
                       autoComplete="new-password"
                       value={initialPassword}
                       onChange={(e) => setInitialPassword(e.target.value)}
-                      maxLength={128}
                     />
                     {!registrantEmail ? (
-                      <p className="text-[11px] text-destructive">
-                        This person gave no e-mail address, and the portal and HR app sign in with
+                      <p className="text-xs text-destructive-text">
+                        This person gave no email address, and the portal and HR app sign in with
                         one. Choose a Team-app-only role or ask them to register again.
                       </p>
                     ) : (
                       <p className="text-[11px] text-muted-foreground">
-                        They sign in with {registrantEmail} and this password, at least{' '}
-                        {MIN_FIRST_PASSWORD} characters, and are asked to choose their own at first
-                        sign-in. Share it privately.
+                        They sign in with {registrantEmail} and this password, and are asked to
+                        choose their own at first sign-in. Share it privately.
                       </p>
                     )}
-                    {initialPassword.length > 0 && passwordTooShort && (
-                      <p className="text-[11px] text-destructive">
-                        At least {MIN_FIRST_PASSWORD} characters.
-                      </p>
+                    <p className="text-[11px] text-muted-foreground">{PASSWORD_RULE_HINT}</p>
+                    {initialPassword.length > 0 && passwordError && (
+                      <p className="text-xs text-destructive-text">{passwordError}</p>
                     )}
                   </div>
                 )}

@@ -22,7 +22,7 @@ export function ClinicalPage() {
   return (
     <div className="flex h-full flex-col p-6">
       <div className="mb-4">
-        <h1 className="text-2xl font-bold tracking-tight">Clinical</h1>
+        <h1 className="text-2xl font-bold tracking-tight">Medical Records</h1>
         <p className="mt-1 text-sm text-muted-foreground">
           Manage patient cases, treatment plans, and prescriptions.
         </p>

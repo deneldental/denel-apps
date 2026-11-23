@@ -60,7 +60,8 @@ export type CommissionAccrual = {
  *   - know which JE lines to add (DR 5110 / CR 2100 per specialist)
  *   - know which specialist_commissions rows to insert
  *
- * Per spec §11.8: commission is on `line_after_discount`, not gross unit price.
+ * Per spec §11.8: commission is on `line_after_discount`, not gross unit price — or on the
+ * line's `commission_base` when it has one (a lab line pays on its margin), held to the line.
  */
 export async function computeAccrualsForInvoice(
   db: DB,
@@ -85,13 +86,26 @@ export async function computeAccrualsForInvoice(
     const spec = byId.get(line.specialistId)
     if (!spec) continue
 
-    const rate =
+    const rawRate =
       line.commissionRate !== null && line.commissionRate !== undefined
         ? Number(line.commissionRate)
         : Number(spec.defaultCommissionRate)
-    if (rate <= 0) continue
+    // No rate, a negative one, or one that is not a number earns nothing. A rate is a percentage of
+    // the line, so one above 100 (which the routes now refuse, but a line written before that may
+    // carry) pays the whole line and no more (batch B2, 3-13).
+    if (!Number.isFinite(rawRate) || rawRate <= 0) continue
+    const rate = Math.min(rawRate, 100)
 
-    const gross = Money.from(line.lineAfterDiscount)
+    // The part of the line the rate applies to: the whole of it, unless the line names a base (a lab
+    // line: its margin, `commission_base`, 0241). A base is held to the line; one that is nothing, or
+    // below nothing, earns nothing.
+    let gross = Money.from(line.lineAfterDiscount)
+    if (line.commissionBase !== null && line.commissionBase !== undefined) {
+      const baseCents = Number(line.commissionBase)
+      if (!Number.isInteger(baseCents) || baseCents <= 0) continue
+      const base = Money.from(baseCents)
+      if (base.lt(gross)) gross = base
+    }
     const commission = gross.percent(rate)
     if (commission.isZero()) continue
 

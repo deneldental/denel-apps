@@ -5,21 +5,15 @@
  * external CSS/fonts/images) so the headless browser needs no network. Replaces
  * the hand-drawn pdf-lib layout in `statement-pdf.ts` — HTML/CSS is far easier
  * to evolve, paginates itself, and matches the on-screen look.
+ *
+ * It draws what `buildStatementLines` (statement-lines.ts) worked out: a net-position
+ * statement with an opening balance, one line per money movement with the running
+ * balance after it, and totals that add up to the closing balance (Task 8.6, P2-21).
  */
 
-export interface StatementEntry {
-  at: string // ISO timestamp
-  type: string // Patient-facing label, e.g. 'Payment received', 'Invoice / Charge'
-  description: string
-  amount: number // signed (internal) — negative = payment, positive = charge
-  balanceAfter: number
-  /**
-   * Patient-facing money direction, independent of the internal `amount` sign:
-   *   'credit' → money in the patient's favour (payment, wallet) → +Amount, green
-   *   'debit'  → a charge the patient owes (invoice)             → −Amount, red
-   */
-  direction: 'credit' | 'debit'
-}
+import type { StatementEntry, StatementTotals } from './statement-lines'
+
+export type { StatementEntry, StatementTotals } from './statement-lines'
 
 export interface StatementPdfInput {
   clinicName: string
@@ -27,16 +21,24 @@ export interface StatementPdfInput {
   clinicAddress: string | null
   patientName: string
   patientIdDisplay: string | null // e.g. '#FDM000001'
-  fromDate: Date
+  /**
+   * The start of the period. `null` means "all activity": the patient's own copy has no start, and used
+   * to print the epoch ("1970-01-01 -") as one.
+   */
+  fromDate: Date | null
   toDate: Date
   entries: StatementEntry[]
+  /** The balance at the start of the period (pesewas). Positive = the patient owes. */
+  opening: number
+  totals: StatementTotals
   /**
    * Authoritative balance owed *now* — Σ remaining balance of outstanding
-   * invoices (same as the ledger/profile). NOT derived from the row running
-   * total, which can't reconcile once per-invoice overpayments / wallet
-   * round-trips are involved. Positive = owed; 0 = settled.
+   * invoices (same as the ledger/profile). NOT derived from the line balances,
+   * which end where the period ends. Positive = owed; 0 = settled.
    */
   amountDue: number
+  /** The patient's credit on account (the wallet), pesewas. */
+  creditOnAccount: number
   generatedAt: Date
   generatedByName: string
 }
@@ -84,43 +86,59 @@ export function renderStatementHtml(input: StatementPdfInput): string {
     fromDate,
     toDate,
     entries,
+    opening,
+    totals,
     amountDue,
+    creditOnAccount,
     generatedAt,
     generatedByName,
   } = input
 
-  // Money magnitude only — sign & colour come from each row's `direction`.
-  const money = (n: number): string => formatGhs(Math.abs(n))
-  // A signed, coloured amount for a single line.
-  const signed = (e: StatementEntry): string => {
-    const cls = e.direction === 'credit' ? 'credit' : 'debit'
-    const sign = e.direction === 'credit' ? '+' : '&minus;'
-    return `<span class="amt ${cls}">${sign}${esc(money(e.amount))}</span>`
+  // The period, as the header and the details block both say it.
+  const period = fromDate
+    ? `${esc(formatDate(fromDate))} &ndash; ${esc(formatDate(toDate))}`
+    : `All activity to ${esc(formatDate(toDate))}`
+
+  // A line's effect on what the patient owes: a plus adds to it, a minus takes from it, a dash is a note.
+  const effectCell = (effect: number): string => {
+    if (effect === 0) return '<span class="amt note">&ndash;</span>'
+    const cls = effect > 0 ? 'owe' : 'less'
+    const sign = effect > 0 ? '+' : '&minus;'
+    return `<span class="amt ${cls}">${sign}${esc(formatGhs(Math.abs(effect)))}</span>`
   }
 
-  const totalCharges = entries
-    .filter((e) => e.direction === 'debit')
-    .reduce((s, e) => s + Math.abs(e.amount), 0)
-  const totalPayments = entries
-    .filter((e) => e.direction === 'credit')
-    .reduce((s, e) => s + Math.abs(e.amount), 0)
-  // Authoritative — passed in from the invoice balances, not derived from rows.
-  const owes = amountDue > 0.005
-  const dueLabel = owes ? 'Amount due' : 'No balance due'
-  const dueValue = owes ? money(amountDue) : 'GHS 0.00'
+  // A figure of the totals block, with the sign the line that makes it up has.
+  const signedTotal = (cents: number, sign: '+' | '-'): string =>
+    `${sign === '+' ? '+' : '&minus;'}${esc(formatGhs(Math.abs(cents)))}`
+  const adjusted = (cents: number): string => signedTotal(cents, cents < 0 ? '-' : '+')
+  const totalsRow = (label: string, value: string, cls = ''): string =>
+    `<div class="row ${cls}"><span>${esc(label)}</span><span class="num">${value}</span></div>`
 
-  const rows =
+  // Authoritative — passed in from the invoice balances, not derived from rows.
+  const owes = amountDue > 0
+  const dueLabel = owes ? 'Amount due now' : 'No balance due'
+  const dueValue = formatGhs(owes ? amountDue : 0)
+
+  const openingRow = `<tr class="opening">
+              <td class="nowrap">${fromDate ? esc(formatDate(fromDate)) : ''}</td>
+              <td><div class="row-type">Opening balance</div></td>
+              <td class="amt"></td>
+              <td class="bal">${esc(formatGhs(opening))}</td>
+            </tr>`
+
+  const lineRows =
     entries.length === 0
-      ? `<tr><td colspan="3" class="empty">No account activity during this period.</td></tr>`
+      ? `<tr><td colspan="4" class="empty">No account activity during this period.</td></tr>`
       : entries
           .map(
-            (e: StatementEntry) => `<tr>
+            (e: StatementEntry) => `<tr${e.effect === 0 ? ' class="note-row"' : ''}>
               <td class="nowrap">${esc(formatDate(new Date(e.at)))}</td>
               <td>
-                <div class="row-type">${esc(e.type)}</div>
+                <div class="row-type">${esc(e.type)}${e.reference ? ` <span class="ref">${esc(e.reference)}</span>` : ''}</div>
                 <div class="row-desc">${esc(e.description)}</div>
               </td>
-              <td class="amt">${signed(e)}</td>
+              <td class="amt">${effectCell(e.effect)}</td>
+              <td class="bal">${esc(formatGhs(e.balanceAfter))}</td>
             </tr>`
           )
           .join('')
@@ -155,10 +173,15 @@ export function renderStatementHtml(input: StatementPdfInput): string {
   .due .label { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: #6b7280; }
   .due .value { font-size: 20px; font-weight: 700;
     color: ${owes ? '#dc2626' : '#059669'}; font-variant-numeric: tabular-nums; }
+  /* Credit on account, beside it */
+  .credit-line { display: flex; justify-content: space-between; align-items: center;
+    border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 16px; margin-bottom: 8px; background: #f8fafc; }
+  .credit-line .label { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: #6b7280; }
+  .credit-line .value { font-size: 14px; font-weight: 700; color: #0f172a; font-variant-numeric: tabular-nums; }
   /* Legend */
   .legend { font-size: 9.5px; color: #6b7280; margin: 0 0 14px; }
-  .legend b.credit { color: #059669; }
-  .legend b.debit { color: #dc2626; }
+  .legend b.less { color: #059669; }
+  .legend b.owe { color: #dc2626; }
   table { width: 100%; border-collapse: collapse; }
   thead th { text-align: left; font-size: 9px; text-transform: uppercase; letter-spacing: .05em;
     color: #6b7280; border-bottom: 1px solid #e5e7eb; padding: 6px 8px; }
@@ -166,18 +189,21 @@ export function renderStatementHtml(input: StatementPdfInput): string {
   th.amt, th.bal, td.amt, td.bal { text-align: right; white-space: nowrap; }
   td.bal { font-variant-numeric: tabular-nums; font-weight: 600; color: #0f172a; }
   td.nowrap { white-space: nowrap; }
+  tr.opening td { background: #f8fafc; font-weight: 600; }
+  tr.note-row .row-type { font-weight: 500; color: #6b7280; }
   .row-type { font-weight: 600; color: #111827; }
+  .row-type .ref { font-weight: 400; font-size: 10px; color: #6b7280; margin-left: 4px; }
   .row-desc { font-size: 10px; color: #6b7280; margin-top: 1px; }
   .amt { font-variant-numeric: tabular-nums; font-weight: 600; }
-  .amt.credit { color: #059669; }
-  .amt.debit { color: #dc2626; }
+  .amt.owe { color: #dc2626; }
+  .amt.less { color: #059669; }
+  .amt.note { color: #9ca3af; font-weight: 400; }
   td.empty { text-align: center; color: #9ca3af; padding: 24px; }
-  .totals { margin-top: 16px; margin-left: auto; width: 280px; }
+  .totals { margin-top: 16px; margin-left: auto; width: 300px; }
   .totals .row { display: flex; justify-content: space-between; padding: 5px 8px; font-size: 11px; }
   .totals .row .num { font-variant-numeric: tabular-nums; }
-  .totals .row.charges .num { color: #dc2626; }
-  .totals .row.payments .num { color: #059669; }
   .totals .row.grand { border-top: 2px solid #0f172a; margin-top: 4px; font-weight: 700; font-size: 13px; color: #0f172a; }
+  .note-text { font-size: 9.5px; color: #6b7280; margin: 8px 0 0; text-align: right; }
   .footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #e5e7eb;
     font-size: 9px; color: #9ca3af; display: flex; justify-content: space-between; }
 </style>
@@ -190,7 +216,7 @@ export function renderStatementHtml(input: StatementPdfInput): string {
     </div>
     <div class="doc-title">
       <h1>Account Statement</h1>
-      <div class="period">${esc(formatDate(fromDate))} &ndash; ${esc(formatDate(toDate))}</div>
+      <div class="period">${period}</div>
     </div>
   </div>
 
@@ -202,7 +228,7 @@ export function renderStatementHtml(input: StatementPdfInput): string {
     </div>
     <div class="meta-block">
       <div class="label">Statement Period</div>
-      <div class="value">${esc(formatDate(fromDate))} &ndash; ${esc(formatDate(toDate))}</div>
+      <div class="value">${period}</div>
     </div>
   </div>
 
@@ -210,9 +236,14 @@ export function renderStatementHtml(input: StatementPdfInput): string {
     <span class="label">${esc(dueLabel)}</span>
     <span class="value">${esc(dueValue)}</span>
   </div>
+  <div class="credit-line">
+    <span class="label">Credit on account</span>
+    <span class="value">${esc(formatGhs(creditOnAccount))}</span>
+  </div>
   <p class="legend">
-    <b class="credit">Payments &amp; credits (+)</b> are money in your favour &middot;
-    <b class="debit">Charges (&minus;)</b> are amounts billed to you.
+    <b class="owe">+ amounts</b> add to what you owe (charges, payments reversed, refunds paid to you) &middot;
+    <b class="less">&minus; amounts</b> reduce it (payments, credit notes, credit added to your account) &middot;
+    a balance with a minus sign is credit in your favour.
   </p>
 
   <table>
@@ -221,18 +252,26 @@ export function renderStatementHtml(input: StatementPdfInput): string {
         <th>Date</th>
         <th>Description</th>
         <th class="amt">Amount</th>
+        <th class="bal">Balance</th>
       </tr>
     </thead>
     <tbody>
-      ${rows}
+      ${openingRow}
+      ${lineRows}
     </tbody>
   </table>
 
   <div class="totals">
-    <div class="row payments"><span>Total payments &amp; credits (this period)</span><span class="num">+${esc(money(totalPayments))}</span></div>
-    <div class="row charges"><span>Total charges (this period)</span><span class="num">&minus;${esc(money(totalCharges))}</span></div>
-    <div class="row grand"><span>Amount due now</span><span class="num">${esc(dueValue)}</span></div>
+    ${totalsRow('Opening balance', esc(formatGhs(opening)))}
+    ${totalsRow('Charges', signedTotal(totals.charges, '+'))}
+    ${totalsRow('Payments received', signedTotal(totals.received, '-'))}
+    ${totalsRow('Payments reversed', signedTotal(totals.reversed, '+'))}
+    ${totalsRow('Refunds', signedTotal(totals.refunds, '+'))}
+    ${totalsRow('Credit notes', signedTotal(totals.creditNotes, '-'))}
+    ${totals.adjustments !== 0 ? totalsRow('Credit adjusted by the clinic', adjusted(totals.adjustments)) : ''}
+    ${totalsRow('Closing balance', esc(formatGhs(totals.closing)), 'grand')}
   </div>
+  <p class="note-text">The closing balance is where your account stood at the end of this period. What you owe today, and any credit you hold, are shown at the top of this page.</p>
 
   <div class="footer">
     <span>Generated ${esc(formatDateTime(generatedAt))} by ${esc(generatedByName)}</span>

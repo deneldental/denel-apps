@@ -41,7 +41,10 @@ export type AppointmentRow = {
   }
   doctor?: {
     id?: string
-    user?: { name: string }
+    user?: { name: string } | null
+    // A doctor made by Add specialist has no login of his own: the specialist's name, or the name of the
+    // specialist's login, is his (the shapes `doctorDisplayName` reads on the server).
+    specialist?: { name?: string | null; user?: { name?: string | null } | null } | null
   }
   [key: string]: unknown
 }
@@ -89,14 +92,31 @@ export type FollowupItem = {
 
 export type AlertsPayload = { birthdays: BirthdayItem[]; followups: FollowupItem[] }
 
+/**
+ * One of the doctor's latest case stages (`GET /api/dashboard/recent-medical-records`, Task 8.15): the
+ * card used to list rows of the old `medical_records` table, which nothing writes any more.
+ */
 export type RecentMedicalRecord = {
+  /** The stage's id. */
   id: string
-  date: Date | string | null
-  complaint: string | null
-  diagnosis: string | null
+  /** The case the stage was written in: where the card links to. */
+  caseId: string
+  caseNumber: string
+  /** The stage's key (`presenting_complaint`, `review`, …); `stageLabel` gives its name. */
+  stageType: string
+  /** One line of what it says (the first complaint, the first diagnosis, …), or null. */
+  summary: string | null
+  visitDate: string
   createdAt: Date | string
   patient: { id: string; name: string; profileImage: string | null }
-  doctor: { id: string; user: { name: string } }
+  /** Who saved it. */
+  doctor?: { id: string | null; user: { name: string } }
+  /**
+   * Only on a row from a backend older than Task 8.15 (the old `medical_records` shape, which has no
+   * `caseId` or `stageType`): the card reads them as a fallback and never depends on them.
+   */
+  diagnosis?: string | null
+  complaint?: string | null
 }
 
 export type OverduePaymentPlan = {
@@ -105,6 +125,8 @@ export type OverduePaymentPlan = {
     id: string
     name: string
     phone: string | null
+    /** Who a child's reminder is addressed to (Task 8.9); older API responses may omit it. */
+    guardianName?: string | null
     guardianPhone: string | null
     isChild: boolean
   }

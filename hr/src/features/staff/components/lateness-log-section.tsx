@@ -34,6 +34,7 @@ import {
   type LatenessLogEntry,
   type LatenessStaffRow,
 } from '@/lib/actions/staff'
+import { roleLabel } from '@/lib/modules'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { StatusBadge } from '@/shared/components/status-badge'
@@ -135,7 +136,7 @@ export function LatenessLogSection() {
         header: ({ column }) => <DataTableColumnHeader column={column} title="Role" />,
         cell: ({ row }) =>
           row.original.role ? (
-            <TagBadge className="capitalize">{row.original.role.replace(/_/g, ' ')}</TagBadge>
+            <TagBadge label={row.original.role}>{roleLabel(row.original.role)}</TagBadge>
           ) : (
             <span className="text-muted-foreground">—</span>
           ),

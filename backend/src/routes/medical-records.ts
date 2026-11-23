@@ -14,7 +14,10 @@ import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { resolveDoctorIdForUser } from '../lib/doctor-identity'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
-import { ensurePendingMedicalRecord } from '../lib/pending-medical-record-service'
+import {
+  completePendingMedicalRecords,
+  ensurePendingMedicalRecord,
+} from '../lib/pending-medical-record-service'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { denyUnless } from '../lib/route-access'
 import type { HonoEnv } from '../lib/types'
@@ -143,16 +146,10 @@ medicalRecordsApp.post('/', async (c) => {
       .returning()
 
     if (data.patientId && data.doctorId) {
-      await db
-        .update(pendingMedicalRecords)
-        .set({ status: 'completed', completedAt: new Date() })
-        .where(
-          and(
-            eq(pendingMedicalRecords.patientId, data.patientId),
-            eq(pendingMedicalRecords.doctorId, data.doctorId),
-            eq(pendingMedicalRecords.status, 'pending')
-          )
-        )
+      await completePendingMedicalRecords(db, {
+        patientId: data.patientId,
+        doctorId: data.doctorId,
+      })
     }
 
     // ── Phase 2.1: auto-create recare if treatmentType has defaultRecareMonths ─

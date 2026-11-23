@@ -506,7 +506,7 @@ export const SYSTEM_BUNDLES: BundleDefinition[] = [
 
   {
     id: 'bundle_pwa_standard',
-    name: 'PWA Standard Access',
+    name: 'Team app - Standard Access',
     description:
       "Default Team-app bundle. Auto-assigned when clinic tag = staff. Shows the self-service tabs: home, own requests, own training and own payslips. The data is always the person's own.",
     scope: 'pwa',
@@ -522,7 +522,7 @@ export const SYSTEM_BUNDLES: BundleDefinition[] = [
 
   {
     id: 'bundle_pwa_training_only',
-    name: 'PWA Training Only',
+    name: 'Team app - Training Only',
     description:
       'Team app: the Training tab only (own assigned training). Training authoring lives in the HR app.',
     scope: 'pwa',
@@ -535,8 +535,8 @@ export const SYSTEM_BUNDLES: BundleDefinition[] = [
 
   {
     id: 'bundle_pwa_lab_technician',
-    name: 'PWA Lab Technician',
-    description: 'Lab technician PWA access — view and update lab cases',
+    name: 'Team app - Lab Technician',
+    description: 'Lab technician access to the Team app — view and update lab cases',
     scope: 'pwa',
     isSystem: true,
     permissions: ['labs:read', 'labs:update'],

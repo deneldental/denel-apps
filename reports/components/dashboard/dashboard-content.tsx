@@ -33,6 +33,20 @@ function getInitials(name: string) {
     .slice(0, 2)
 }
 
+/**
+ * "Dr. Kofi Mensah": the login's name, else the specialist's login's, else the specialist's own, with the
+ * title put in front unless the name already starts with it. Empty when nobody is named.
+ */
+function doctorLabel(
+  doctor: DashboardContentProps['upcomingAppointments'][number]['doctor']
+): string {
+  const name = [doctor?.user?.name, doctor?.specialist?.user?.name, doctor?.specialist?.name]
+    .map((candidate) => candidate?.trim())
+    .find((candidate): candidate is string => Boolean(candidate))
+  if (!name) return ''
+  return /^dr(?:[.\s]|$)/i.test(name) ? name : `Dr. ${name}`
+}
+
 type DashboardContentProps = {
   stats: {
     totalPatients: number
@@ -54,9 +68,10 @@ type DashboardContentProps = {
     }
     doctor: {
       id: string
-      user: {
-        name: string
-      }
+      // A doctor made by Add specialist has no login of their own: the route then sends the
+      // specialist instead, and `user` is null (reading its name unguarded threw, Task 8.18).
+      user?: { name: string } | null
+      specialist?: { name?: string | null; user?: { name?: string | null } | null } | null
     }
   }>
   overduePayments: Array<{
@@ -257,7 +272,7 @@ export function DashboardContent({
                     <div className="flex-1 space-y-1">
                       <p className="text-sm font-medium leading-none">{appointment.patient.name}</p>
                       <p className="text-xs text-muted-foreground">
-                        Dr. {appointment.doctor.user.name}
+                        {doctorLabel(appointment.doctor)}
                       </p>
                     </div>
                     <div className="text-right">

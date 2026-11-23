@@ -9,7 +9,7 @@
  * All mutations that affect permissions invalidate the permission cache.
  */
 
-import { eq } from 'drizzle-orm'
+import { and, eq, notInArray } from 'drizzle-orm'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import * as schema from '../db/schema'
 import { PermissionEngine } from '../rbac/engine/PermissionEngine'
@@ -192,7 +192,15 @@ export class RoleService {
   }
 
   /**
-   * Replace the scope grants for a role.
+   * Replace the scope grants for a role. The role's matrix rows for every app it no longer uses go
+   * in the same transaction (review M8): the matrix PUT refuses an app the role does not use, so
+   * rows left behind could not be removed — and took effect again, silently replacing the role's
+   * bundles, the day the app was turned back on.
+   *
+   * The role's row is locked first (audit 2, L2-12(a)), by the same lock PUT /api/roles/:id/permissions
+   * takes before it checks that the role uses the app it saves rows for: the two take turns, and
+   * whichever comes second sees the other's result. The scopes reported as "before" are read under
+   * that lock, so the audit entry shows what this change really replaced.
    */
   async setRoleScopes(roleId: string, scopes: Array<'portal' | 'pwa' | 'hr'>) {
     const role = await this.db.query.roles.findFirst({
@@ -201,18 +209,35 @@ export class RoleService {
     if (!role) throw new Error('Role not found')
     if (role.isSystem) throw new Error('System role scopes cannot be modified')
 
-    const before = await this.db
-      .select({ interfaceScope: schema.roleScopes.interfaceScope })
-      .from(schema.roleScopes)
-      .where(eq(schema.roleScopes.roleId, roleId))
+    const before = await this.db.transaction(async (tx) => {
+      await tx
+        .select({ id: schema.roles.id })
+        .from(schema.roles)
+        .where(eq(schema.roles.id, roleId))
+        .for('update')
 
-    await this.db.transaction(async (tx) => {
+      const current = await tx
+        .select({ interfaceScope: schema.roleScopes.interfaceScope })
+        .from(schema.roleScopes)
+        .where(eq(schema.roleScopes.roleId, roleId))
+
       await tx.delete(schema.roleScopes).where(eq(schema.roleScopes.roleId, roleId))
       if (scopes.length > 0) {
         await tx
           .insert(schema.roleScopes)
           .values(scopes.map((scope) => ({ roleId, interfaceScope: scope })))
       }
+      await tx
+        .delete(schema.rolePermissions)
+        .where(
+          scopes.length > 0
+            ? and(
+                eq(schema.rolePermissions.roleId, roleId),
+                notInArray(schema.rolePermissions.scope, scopes)
+              )
+            : eq(schema.rolePermissions.roleId, roleId)
+        )
+      return current
     })
 
     // Invalidate cache — scope changes affect access decisions

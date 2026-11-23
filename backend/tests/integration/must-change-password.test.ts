@@ -22,7 +22,7 @@
  *   cd backend && node scripts/dev-local.mjs vitest run tests/integration/must-change-password.test.ts
  */
 import { createHash, createHmac } from 'node:crypto'
-import { eq, ilike, inArray, or } from 'drizzle-orm'
+import { and, eq, ilike, inArray, or } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../src/lib/sms', () => ({
@@ -35,10 +35,14 @@ vi.mock('../../src/lib/google-calendar', () => ({
   syncAppointmentDeleted: vi.fn(async () => null),
   syncAppointmentUpdated: vi.fn(async () => null),
 }))
+// The e-mailed reset below goes out through Resend, and real sending is on where this runs;
+// the test reads the token from the database, so the message itself is never needed.
+vi.mock('../../src/email', () => ({ sendEmail: vi.fn(async () => ({ success: true })) }))
 
 import type { DB } from '../../src/db'
 import {
   account,
+  auditLogs,
   session,
   specialists,
   staff,
@@ -48,6 +52,7 @@ import {
   userScopes,
   verification,
 } from '../../src/db/schema'
+import { waitForValue } from '../_wait'
 import {
   callAs,
   createLoginUser,
@@ -97,6 +102,18 @@ async function signInStatus(addr: string, password: string): Promise<number> {
     body: JSON.stringify({ email: addr, password }),
   })
   return res.status
+}
+
+/** The audit rows a reset left for this person (P1-23); they are written after the answer. */
+async function resetRowsOf(userId: string) {
+  const read = () =>
+    db
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.userId, userId), eq(auditLogs.action, 'password_reset')))
+  return waitForValue(read, (rows) => rows.length > 0, {
+    what: `the password_reset audit row of ${userId}`,
+  })
 }
 
 async function flagOf(userId: string): Promise<boolean> {
@@ -357,14 +374,19 @@ describe.skipIf(skip)('a password an admin sets must be changed first (F20 / D8)
       expect(status).toBe(404)
     })
 
-    it('Better Auth /admin/set-user-password, called directly', async () => {
+    it('Better Auth /admin/set-user-password is closed over HTTP: 404 for an administrator too, the password and the flag stay as they were', async () => {
+      // The admin plugin's whole HTTP surface answers 404 (app.ts CLOSED_AUTH_PREFIXES, Task 4.5
+      // review I3). The hook that flags an admin-set password still guards any in-process call
+      // (tests/unit/auth-hardening.test.ts), and the screens' own routes (/api/users, /api/staff)
+      // are covered by the tests above and below.
       const targetId = await makeUser('ba-setpw', 'staff', false)
       const { status } = await asAdmin('POST', '/api/auth/admin/set-user-password', {
         userId: targetId,
         newPassword: NEW_PASSWORD,
       })
-      expect(status).toBe(200)
-      expect(await flagOf(targetId)).toBe(true)
+      expect(status).toBe(404)
+      expect(await flagOf(targetId)).toBe(false)
+      expect(await signInStatus(email('ba-setpw'), NEW_PASSWORD)).toBe(401)
     })
   })
 
@@ -626,6 +648,16 @@ describe.skipIf(skip)('a password an admin sets must be changed first (F20 / D8)
       expect(await flagOf(id)).toBe(false)
       const [after] = await db.select().from(staff).where(eq(staff.id, row.id))
       expect(after.isFirstLogin).toBe(false)
+
+      // A reset is a password change too: one record, the person as actor and entity (P1-23).
+      const rows = await resetRowsOf(id)
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({
+        module: 'auth',
+        entityId: id,
+        changes: { appScope: 'pwa', by: 'self', via: 'text code' },
+      })
+      expect(JSON.stringify(rows)).not.toContain('Reset-By-Me-Alone-55')
     })
 
     it('the e-mailed reset link clears it too', async () => {
@@ -661,6 +693,18 @@ describe.skipIf(skip)('a password an admin sets must be changed first (F20 / D8)
       })
       expect(done.status).toBe(200)
       expect(await flagOf(id)).toBe(false)
+
+      // A reset is a password change too: one record, found from the token before it was spent.
+      const resets = await resetRowsOf(id)
+      expect(resets).toHaveLength(1)
+      expect(resets[0]).toMatchObject({
+        module: 'auth',
+        entityId: id,
+        ipAddress: '10.32.0.1',
+        changes: { appScope: 'portal', by: 'self', via: 'link' },
+      })
+      expect(JSON.stringify(resets)).not.toContain(token)
+      expect(JSON.stringify(resets)).not.toContain(NEW_PASSWORD)
     })
   })
 })

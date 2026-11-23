@@ -107,6 +107,37 @@ describe('F08 — the Templates page is not reachable (D5)', () => {
   })
 })
 
+// Task 8.10 — the "Surgical" tab opened a page that only says "coming soon": it is left out of the
+// menu until the forms exist. The route stays (a typed or saved link still lands on that page), and so
+// does the legacy redirect, so hiding it is reversible by putting one line back.
+describe('the Consents menu (Task 8.10)', () => {
+  it('the Consents menu offers All, Pending, Ortho, Sign and not Surgical', async () => {
+    // The layout module is stubbed above for the route tests; the menu's own list is read from the real one.
+    const { CONSENT_NAV } = await vi.importActual<
+      typeof import('@/features/consent-management/consent-layout')
+    >('@/features/consent-management/consent-layout')
+
+    expect(CONSENT_NAV.map((item) => item.label)).toEqual([
+      'All Consents',
+      'Pending',
+      'Ortho',
+      'Sign',
+    ])
+    expect(CONSENT_NAV.map((item) => item.to)).not.toContain('/consents/surgical')
+  })
+
+  it('keeps the Surgical route and its old link: hidden from the menu, not removed', () => {
+    visit('/consents/surgical')
+    expect(screen.getByText('page:surgical')).toBeInTheDocument()
+  })
+
+  it('still sends the old compliance link to the Surgical page', () => {
+    const where = visit('/compliance/surgical-consents')
+    expect(where()).toBe('/consents/surgical')
+    expect(screen.getByText('page:surgical')).toBeInTheDocument()
+  })
+})
+
 describe('F07 — a doctor has a way into ortho consent', () => {
   const can =
     (granted: string[]) =>

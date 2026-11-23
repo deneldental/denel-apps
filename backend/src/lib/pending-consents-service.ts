@@ -21,9 +21,16 @@
 import { and, eq, gt, inArray, sql } from 'drizzle-orm'
 import type { DB } from '../db'
 import { appointments, consentFormTemplates, patients, signedConsentForms } from '../db/schema'
+import { LIVE_APPOINTMENT_STATUSES } from './appointment-status'
 
-/** Appointment statuses that count as "upcoming" (a procedure still ahead). */
-const UPCOMING_STATUSES = ['scheduled', 'confirmed', 'checked_in', 'in_chair'] as const
+/**
+ * Appointment statuses that count as "upcoming" (a procedure still ahead): every visit still to be seen or
+ * being seen, the shared vocabulary (`LIVE_APPOINTMENT_STATUSES`: scheduled, confirmed, rescheduled, the
+ * two legacy booked / unconfirmed, checked in, in the chair). The list used to be written out here and left
+ * out `rescheduled` and the legacy two, so the patient of a moved visit was missing from "consent due"
+ * (final-fix V-12).
+ */
+const UPCOMING_STATUSES: readonly string[] = LIVE_APPOINTMENT_STATUSES
 
 export interface PendingConsentTemplate {
   templateId: string
@@ -105,10 +112,7 @@ async function getScopedPatients(
     .from(appointments)
     .innerJoin(patients, eq(patients.id, appointments.patientId))
     .where(
-      and(
-        gt(appointments.date, new Date()),
-        inArray(appointments.status, UPCOMING_STATUSES as unknown as string[])
-      )
+      and(gt(appointments.date, new Date()), inArray(appointments.status, [...UPCOMING_STATUSES]))
     )
     .groupBy(patients.id, patients.name)
   return rows

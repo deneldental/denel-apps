@@ -144,9 +144,8 @@ export function ConsentFormViewer({ consentForm }: { consentForm: ConsentForm })
                 <FileText className="h-12 w-12 mx-auto mb-4 text-muted-foreground" />
                 <h3 className="text-lg font-semibold mb-2">No Consent Form Uploaded</h3>
                 <p className="text-sm text-muted-foreground mb-4">
-                  This patient has not submitted their ortho consent form yet. Download the
-                  template, have pages 1 and 5 filled and signed, then scan and upload both pages as
-                  a 2-page PDF.
+                  This patient has not submitted their ortho consent form yet. Have the signed form
+                  scanned and upload it here.
                 </p>
                 <div className="flex gap-2 justify-center">
                   <Button onClick={handleUpload} className="gap-2">

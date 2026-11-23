@@ -9,7 +9,7 @@ import {
   useReactTable,
   type VisibilityState,
 } from '@tanstack/react-table'
-import { Download, FileText, Search } from 'lucide-react'
+import { FileText, Search } from 'lucide-react'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -46,13 +46,17 @@ import { columns, type OrthoConsent } from './columns'
 
 interface OrthoConsentContentProps {
   consentForms: OrthoConsent[]
-  canEdit?: boolean
+  /** Uploading a signed form needs ortho_consent:create. Off unless the page says so. */
+  canUpload?: boolean
+  /** Deleting one needs ortho_consent:delete. Off unless the page says so. */
+  canDelete?: boolean
   onReload: () => void
 }
 
 export function OrthoConsentContent({
   consentForms,
-  canEdit = true,
+  canUpload = false,
+  canDelete = false,
   onReload,
 }: OrthoConsentContentProps) {
   const navigate = useNavigate()
@@ -64,16 +68,6 @@ export function OrthoConsentContent({
   const [selectedPatient, setSelectedPatient] = useState<OrthoConsent | null>(null)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const [patientToDelete, setPatientToDelete] = useState<OrthoConsent | null>(null)
-
-  const handleDownloadTemplate = () => {
-    const a = document.createElement('a')
-    a.href = '/ortho-consent-template.pdf'
-    a.download = 'ortho-consent-form-template.pdf'
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    toast.success('Template downloaded successfully')
-  }
 
   const handleUpload = (patient: OrthoConsent) => {
     setSelectedPatient(patient)
@@ -119,26 +113,23 @@ export function OrthoConsentContent({
       rowSelection,
     },
     meta: {
-      onUpload: canEdit ? handleUpload : undefined,
-      onDelete: canEdit ? handleDelete : undefined,
+      onUpload: canUpload ? handleUpload : undefined,
+      onDelete: canDelete ? handleDelete : undefined,
       onView: (patient: OrthoConsent) => navigate(`/consents/ortho/${patient.id}`),
-      canEdit: canEdit,
+      canUpload,
+      canDelete,
     },
   })
 
   return (
     <div className="flex flex-col gap-6 p-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Ortho Consent Forms</h1>
-          <p className="text-muted-foreground">
-            Manage consent forms for orthodontic treatment patients
-          </p>
-        </div>
-        <Button onClick={handleDownloadTemplate} variant="outline">
-          <Download className="mr-2 h-4 w-4" />
-          Download Template
-        </Button>
+      <div>
+        <h1 className="text-3xl font-bold tracking-tight">Ortho Consent Forms</h1>
+        {/* The old Framada form left the app (Task 8.16); the Denel form is built from the wording the
+            owner supplies. Until then the patients are listed and each one's signed form is uploaded. */}
+        <p className="text-muted-foreground">
+          The clinic's consent form is not set up yet. Upload each patient's signed form below.
+        </p>
       </div>
 
       <div className="flex items-center gap-4">

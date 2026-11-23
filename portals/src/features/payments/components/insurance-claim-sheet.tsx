@@ -93,10 +93,21 @@ export function InsuranceClaimSheet({
   // show what the patient owes.
   const [clinicPrices, setClinicPrices] = useState<Record<string, number>>({})
 
-  const isDirty = !!patientId || !!companyId || treatments.length > 0
+  const selectedPatient = presetPatientId ? (presetPatientQuery.data ?? null) : pickedPatient
+
+  // Only what the person did counts. The form STARTS with the patient it is locked to (`presetPatientId`
+  // fills `patientId`) and with the insurer the patient's own record names, so an untouched form is not
+  // "changed": Back on it asks nothing and the browser does not ask "Leave site?" (P2-26). A patient
+  // picked from the list, another company, treatments and notes are the person's work.
+  const isDirty =
+    (!presetPatientId && !!patientId) ||
+    (!!companyId && companyId !== (selectedPatient?.insuranceProvider ?? '')) ||
+    treatments.length > 0 ||
+    notes !== ''
 
   const exitIntent = useRef<'close' | 'back'>('close')
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => {
       if (exitIntent.current === 'back' && onBack) {
@@ -159,8 +170,6 @@ export function InsuranceClaimSheet({
     (sum, t) => sum + (clinicPrices[t.treatmentId] ?? Number(t.amount) ?? 0),
     0
   )
-
-  const selectedPatient = presetPatientId ? (presetPatientQuery.data ?? null) : pickedPatient
 
   useEffect(() => {
     if (selectedPatient) {

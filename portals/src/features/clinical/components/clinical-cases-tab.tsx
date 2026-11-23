@@ -66,6 +66,9 @@ export function ClinicalCasesTab({ canEdit = true, canArchive = false }: Props) 
   const navigate = useNavigate()
   const [cases, setCases] = useState<ClinicalCase[]>([])
   const [loading, setLoading] = useState(true)
+  // A list that could not be read is not a list of nothing: the screen says so and offers Retry
+  // instead of "No cases found".
+  const [loadError, setLoadError] = useState(false)
   const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'closed'>('open')
   const [search, setSearch] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
@@ -101,8 +104,19 @@ export function ClinicalCasesTab({ canEdit = true, canArchive = false }: Props) 
     params.set('page', String(page))
     params.set('pageSize', String(PAGE_SIZE))
     params.set('limit', String(PAGE_SIZE))
-    const res = await api.get<ClinicalCase[]>(`/api/patient-cases?${params}`)
-    if (res.success && res.data) setCases(res.data as ClinicalCase[])
+    let ok = false
+    try {
+      const res = await api.get<ClinicalCase[]>(`/api/patient-cases?${params}`)
+      if (res.success && Array.isArray(res.data)) {
+        setCases(res.data as ClinicalCase[])
+        ok = true
+      }
+    } catch {
+      // A read that threw failed like one the server refused.
+    }
+    setLoadError(!ok)
+    // Never leave another page's or filter's rows standing under a list that could not be read.
+    if (!ok) setCases([])
     setLoading(false)
   }, [statusFilter, debouncedSearch, page])
 
@@ -112,10 +126,15 @@ export function ClinicalCasesTab({ canEdit = true, canArchive = false }: Props) 
 
   async function handleCreateCase(patient: { id: string; name: string; patientId: string | null }) {
     setCreating(true)
-    const res = await api.post<{ id: string }>('/api/patient-cases', { patientId: patient.id })
+    const res = await api.post<{ id: string; caseNumber: string }>('/api/patient-cases', {
+      patientId: patient.id,
+    })
     if (res.success && res.data) {
-      toast.success('Case created')
-      navigate(`/patients/${patient.id}/cases/${(res.data as { id: string }).id}`, {
+      const opened = res.data as { id: string; caseNumber: string }
+      // The server hands back today's empty case when the patient has one (reception confirmed an
+      // estimate first, or "New case" was pressed twice), so say which happened.
+      toast.success(res.reused ? `Opened today's case ${opened.caseNumber}` : 'Case created')
+      navigate(`/patients/${patient.id}/cases/${opened.id}`, {
         state: { from: '/clinical/cases' },
       })
     } else {
@@ -180,6 +199,18 @@ export function ClinicalCasesTab({ canEdit = true, canArchive = false }: Props) 
           {[...Array(5)].map((_, i) => (
             <Skeleton key={i} className="h-12 w-full rounded-lg" />
           ))}
+        </div>
+      ) : loadError ? (
+        <div
+          role="alert"
+          className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border py-16 text-center"
+        >
+          <p className="text-sm font-medium text-destructive-text">
+            Could not load cases. Try again.
+          </p>
+          <Button variant="outline" size="sm" onClick={() => void load()}>
+            Retry
+          </Button>
         </div>
       ) : cases.length === 0 ? (
         <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border py-16 text-center">

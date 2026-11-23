@@ -55,6 +55,7 @@ export function ExaminationTypesSection() {
   )
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open: showDialog,
     isDirty,
     onClose: () => setShowDialog(false),
   })

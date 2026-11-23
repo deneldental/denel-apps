@@ -1096,6 +1096,19 @@ Verification: utils 7 files / 78 tests; backend 59 files / 832 tests
 green (see the run below); `tsc --noEmit` clean for all three; Biome 0
 errors, no warning growth (`routes/settings.ts` 18→17).
 
+**Changed 2026-10-29 (production walk, Task 4.4 — P1-11): the CRM no longer
+syncs the two global reminder stages.** Appointment reminders are set up in one
+place, Scheduling → Appointment Reminders; the Automations card now says so and
+links there. `reminder24h`, `reminder2h` and `reminderTemplate` left
+`crm:automation_policies` (a stored or incoming value that still carries them is
+accepted and ignored — the object is loose), `lib/crm-reminder-stages.ts` is
+gone, and so is the registry's `onWrite` hook it ran through (no other key used
+it). Stages the sync had created stay, as ordinary stages managed in Scheduling.
+A stage fills only the free-form placeholders, so `PATCH /api/reminder-templates/:id`
+now refuses a changed text that a stage using the template (or the template key's
+own sender) cannot fill, `PUT /api/appointment-type-reminders/:typeId` refuses a new
+stage on such a template, and the stage picker does not offer one.
+
 ## Built — 2026-09-23 (S5-B petty cash: `finance:petty_cash` wired)
 
 Design decisions (owner): a review gate (at/below the approval limit

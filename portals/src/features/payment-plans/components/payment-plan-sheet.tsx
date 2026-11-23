@@ -159,8 +159,11 @@ export function PaymentPlanSheet({
     return Math.ceil(scheduledTotal / perCents)
   }, [planType, amountPerInstallment, scheduledTotal])
 
-  useEffect(() => {
-    if (!open) return
+  // The form as it starts: what it is set to when the sheet opens, and what it goes back to once the plan
+  // is saved and once the form is discarded. A parent that has not closed the sheet yet (or a sheet that
+  // stays mounted) must not be left holding fields that still count as unsaved, or the browser asks
+  // "Leave site?" about a plan that was created, or a form that was thrown away (P2-23, P1-59).
+  const resetFields = useCallback(() => {
     setAdditionalNotes(existingPlan?.notes || '')
     // Hydrate from legacy `treatments` JSONB when editing a pre-Phase-3 plan.
     // New plans will overwrite these via the line editor.
@@ -199,7 +202,12 @@ export function PaymentPlanSheet({
     setStartDate('')
     setSendSms(true)
     setStatusMessage(undefined)
-  }, [open, existingPlan])
+  }, [existingPlan])
+
+  useEffect(() => {
+    if (!open) return
+    resetFields()
+  }, [open, resetFields])
 
   // New plan seeded from an invoice — pull its lines in as the starting point
   // once the query above resolves. Fires after the reset effect so it wins
@@ -243,9 +251,29 @@ export function PaymentPlanSheet({
     )
   }, [existingPlan, additionalNotes, lines, flexibleTotalAmount, amountPerInstallment, startDate])
 
+  // What the guard asks about: only what the PERSON changed. `isDirty` above also counts any line at
+  // all (the "Create plan" button below reads it, and a flexible plan from an estimate needs nothing
+  // typed), so the lines an estimate seeds would make an untouched sheet "changed". Those lines are
+  // where the form starts (their baseline snapshot is taken when they are seeded): they count only
+  // when they differ from it.
+  const changedByPerson = useMemo(() => {
+    if (existingPlan) return additionalNotes !== (existingPlan.notes || '')
+    return (
+      additionalNotes !== '' ||
+      flexibleTotalAmount !== '' ||
+      amountPerInstallment !== '' ||
+      startDate !== '' ||
+      JSON.stringify(lines) !== baselineLinesRef.current
+    )
+  }, [existingPlan, additionalNotes, lines, flexibleTotalAmount, amountPerInstallment, startDate])
+
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
-    isDirty: isDirty && !isSubmitting,
-    onClose: () => setOpen(false),
+    open,
+    isDirty: changedByPerson && !isSubmitting,
+    onClose: () => {
+      setOpen(false)
+      resetFields()
+    },
   })
 
   function handleSubmit() {
@@ -340,6 +368,7 @@ export function PaymentPlanSheet({
           toast.success('Payment plan created.')
         }
         setOpen(false)
+        resetFields()
         onSuccess?.()
       } catch (err) {
         const message =

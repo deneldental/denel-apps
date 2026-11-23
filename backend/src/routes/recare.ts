@@ -9,6 +9,7 @@ import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { reminderMessageRefusal } from '../lib/reminder-text-check'
 import { denyUnless } from '../lib/route-access'
 import type { HonoEnv } from '../lib/types'
 
@@ -147,6 +148,11 @@ recareApp.post('/', async (c) => {
     return c.json({ error: 'serviceId required when scopeType is service' }, 400)
   }
 
+  // The message is sent later with the free-form set only (batch B2, 3-8): a detail it cannot fill,
+  // a template it cannot fill, or a text over 1000 characters is refused here, not sent as typed.
+  const refusal = await reminderMessageRefusal(db, { text: customMessage, templateId })
+  if (refusal) return c.json({ error: refusal }, 400)
+
   const nextAlertDate = computeNextAlertDate(new Date(), Number(durationValue), durationUnit)
 
   try {
@@ -209,6 +215,14 @@ recareApp.patch('/:id', async (c) => {
     c.set('skipAudit', true)
     const [existing] = await db.select().from(recarePlans).where(eq(recarePlans.id, id))
     if (!existing) return c.json({ error: 'Recare plan not found' }, 404)
+
+    // Only what this request changes is looked at (3-8): switching a plan off, or saving its notes,
+    // is never refused over a message saved before, and a message sent back as it is stays.
+    const refusal = await reminderMessageRefusal(db, {
+      text: body.customMessage !== existing.customMessage ? body.customMessage : undefined,
+      templateId: body.templateId !== existing.templateId ? body.templateId : undefined,
+    })
+    if (refusal) return c.json({ error: refusal }, 400)
 
     const updates: Partial<typeof recarePlans.$inferInsert> = { ...body, updatedAt: new Date() }
 

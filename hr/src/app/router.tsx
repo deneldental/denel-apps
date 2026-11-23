@@ -33,6 +33,7 @@ const PayrollRunsPage = lazy(() => import('@/features/staff/pages/payroll-runs')
 const PayslipsAdminPage = lazy(() => import('@/features/staff/pages/payslips'))
 const PerformancePage = lazy(() => import('@/features/staff/pages/performance'))
 const PerformanceDetailPage = lazy(() => import('@/features/staff/pages/performance-detail'))
+const ProfilePage = lazy(() => import('@/features/profile/pages/index'))
 const RequestsPage = lazy(() => import('@/features/staff/pages/requests'))
 const ReviewCyclesPage = lazy(() => import('@/features/staff/pages/review-cycles'))
 const RosterPage = lazy(() => import('@/features/staff/pages/roster'))
@@ -96,6 +97,8 @@ export function AppRouter() {
         <Route path="/roster" element={<RosterPage />} />
         <Route path="/org-chart" element={<OrgChartPage />} />
         <Route path="/settings" element={<HrSettingsPage />} />
+        {/* My profile (P1-04) — every HR-app role's own page, from the name menu. */}
+        <Route path="/profile" element={<ProfilePage />} />
 
         {/* Access Management (RBAC admin) — admin-gated inside the layout */}
         <Route path="/access-management" element={<AccessLayout />}>

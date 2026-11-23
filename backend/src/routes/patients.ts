@@ -1,3 +1,4 @@
+import { SMS_TEMPLATE_REGISTRY, textAudience } from '@denel/utils'
 import { and, asc, desc, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { isValidPhoneNumber } from 'libphonenumber-js/max'
@@ -18,18 +19,21 @@ import {
   payments,
   walletTransactions,
 } from '../db/schema'
+import { BOOKING_TEXT_ERRORS } from '../lib/appointment-reminders-service'
 import { verifyAdminPassword } from '../lib/archive'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
-import { DEFAULT_SMS_TEMPLATES } from '../lib/constants'
 import { logError, logger } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientAppInvitationText } from '../lib/patient-app-invitation'
 import { AUTO_TAG_NAMES, applyPediatricTag } from '../lib/patient-auto-tag'
+import { contactPhoneOf } from '../lib/patient-contact'
 import { insertPatientWithUniqueId } from '../lib/patient-id'
+import { claimPatientName, DuplicatePatientNameError } from '../lib/patient-name'
 import { revokeAllDevicesForPhone } from '../lib/patient-trusted-device'
 import { patientAppUrl } from '../lib/public-urls'
 import { checkPermission, getCurrentUser, isAdmin } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
-import { resolveSmsTemplate } from '../lib/sms-templates'
+import { clinicNameForSms, renderSms, resolveSmsTemplate } from '../lib/sms-templates'
 import type { HonoEnv } from '../lib/types'
 import { formatPhoneNumber } from '../lib/utils/phone'
 
@@ -545,9 +549,14 @@ patientsApp.get('/:patientId/summary', async (c) => {
 
 // ─── GET /:patientId/ledger ───────────────────────────────────────────────────
 // Unified patient ledger: wallet balance, outstanding balance, plan totals,
-// per-invoice segments (for the UI progress bar), and a merged ledger feed
-// across payments, invoices (charges) and wallet transactions. Shape mirrors
-// the `PatientLedger` interface the patient-ledger tab consumes.
+// per-invoice segments (for the UI progress bar), the outstanding invoices, the
+// completed payments and the wallet's credit lots. Shape mirrors the
+// `PatientLedger` interface the patient-ledger tab consumes.
+//
+// It used to carry a merged `ledgerEntries` feed of payments, invoices and wallet rows, built
+// like the old account statement (every row, no status or direction, the wallet rows twice).
+// No screen read it (Task 8.6, P2-21), so it is gone; the patient's statement is
+// `lib/statement-lines.ts`.
 
 const INVOICE_SEGMENT_PALETTE = [
   'bg-sky-500',
@@ -557,21 +566,6 @@ const INVOICE_SEGMENT_PALETTE = [
   'bg-rose-500',
   'bg-cyan-500',
 ] as const
-
-type LedgerEntryKind = 'payment' | 'charge' | 'adjustment' | 'wallet_credit' | 'wallet_debit'
-type LedgerReferenceSource = 'payment' | 'invoice' | 'wallet_transaction'
-
-interface LedgerEntry {
-  id: string
-  at: string
-  kind: LedgerEntryKind
-  description: string
-  amount: number
-  balanceAfter: number
-  reference: string | null
-  referenceId: string | null
-  referenceSource: LedgerReferenceSource | null
-}
 
 patientsApp.get('/:patientId/ledger', async (c) => {
   const user = await getCurrentUser(c)
@@ -711,7 +705,10 @@ patientsApp.get('/:patientId/ledger', async (c) => {
           method: p.method,
           description: p.description,
           status: p.status,
-          isRefund: Number(p.amount) < 0,
+          // A refund is an OUTGOING payment (`postRefund`): its amount is positive and its
+          // `unallocatedAmount` equals it, so the sign says nothing. Look at the direction, or the
+          // list shows money that left the clinic as a payment received.
+          isRefund: p.direction === 'outgoing' || Number(p.amount) < 0,
           createdAt: p.createdAt.toISOString(),
           allocatedInvoices: allocs
             .filter((a) => a.targetType === 'invoice')
@@ -733,9 +730,12 @@ patientsApp.get('/:patientId/ledger', async (c) => {
     // have a balance due).
     //
     // Reconciliation matters because `patient_wallets.credit_balance` and
-    // `wallet_transactions` can drift: `reversePayment` debits with
-    // allowPartial=true, the insurance route writes credits directly, and
-    // manual SQL fixes don't go through the helpers. Newest-first clamp.
+    // `wallet_transactions` can drift: `reversePayment` of a payment that was
+    // not made from the wallet debits the credit it created with
+    // allowPartial=true (a wallet payment's reversal credits the wallet
+    // instead, as a `payment_reversal` row), the insurance route writes
+    // credits directly, and manual SQL fixes don't go through the helpers.
+    // Newest-first clamp.
     const walletTxnsChrono = [...patientWalletTxns].sort(
       (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
     )
@@ -782,71 +782,6 @@ patientsApp.get('/:patientId/ledger', async (c) => {
       walletBudget -= display
     }
 
-    // ── Build ledger entries (three sources → one unified feed) ──────────
-    type StagedEntry = Omit<LedgerEntry, 'balanceAfter'>
-
-    const paymentEntries: StagedEntry[] = patientPayments.map((p) => ({
-      id: `payment:${p.id}`,
-      at: p.createdAt.toISOString(),
-      kind: 'payment',
-      description: p.description ?? `Payment — ${p.method}`,
-      amount: -Math.abs(p.amount),
-      reference: `PAY-${p.id.slice(0, 8)}`,
-      referenceId: p.id,
-      referenceSource: 'payment',
-    }))
-
-    const chargeEntries: StagedEntry[] = patientInvoices.map((inv) => ({
-      id: `invoice:${inv.id}`,
-      at: inv.createdAt.toISOString(),
-      kind: 'charge',
-      description: inv.description ?? `Invoice ${inv.invoiceNumber}`,
-      amount: inv.amount,
-      reference: inv.invoiceNumber,
-      referenceId: inv.id,
-      referenceSource: 'invoice',
-    }))
-
-    const walletEntries: StagedEntry[] = patientWalletTxns.map((wt) => {
-      const isCredit = wt.type === 'credit'
-      return {
-        id: `wallet:${wt.id}`,
-        at: wt.createdAt.toISOString(),
-        kind: isCredit ? 'wallet_credit' : 'wallet_debit',
-        description: wt.description,
-        amount: isCredit ? wt.amount : -wt.amount,
-        reference: `WAL-${isCredit ? 'CR' : 'DB'}-${wt.id.slice(0, 8)}`,
-        referenceId: wt.id,
-        referenceSource: 'wallet_transaction',
-      }
-    })
-
-    // Sort ascending by timestamp so the running outstanding balance is built
-    // chronologically, then reverse for newest-first display.
-    const staged = [...paymentEntries, ...chargeEntries, ...walletEntries].sort(
-      (a, b) => new Date(a.at).getTime() - new Date(b.at).getTime()
-    )
-
-    let outstanding = 0
-    const forwardEntries: LedgerEntry[] = staged.map((e) => {
-      switch (e.kind) {
-        case 'charge':
-        case 'payment':
-        case 'adjustment':
-          outstanding += e.amount
-          break
-        case 'wallet_debit':
-          outstanding -= Math.abs(e.amount)
-          break
-        case 'wallet_credit':
-          // Wallet credits sit in the wallet; they don't move outstanding.
-          break
-      }
-      return { ...e, balanceAfter: outstanding }
-    })
-
-    const ledgerEntries = forwardEntries.reverse()
-
     return c.json({
       success: true,
       data: {
@@ -858,7 +793,6 @@ patientsApp.get('/:patientId/ledger', async (c) => {
         completedPayments,
         planTotal,
         invoices: invoiceSegments,
-        ledgerEntries,
       },
     })
   } catch (error) {
@@ -976,12 +910,49 @@ const updatePatientSchema = z.object({
   reason: z.string().optional(),
 })
 
-class DuplicatePatientNameError extends Error {
-  existingName: string
-  constructor(existingName: string) {
-    super(`Duplicate patient name: ${existingName}`)
-    this.name = 'DuplicatePatientNameError'
-    this.existingName = existingName
+/** What a refused name answers: adding a patient and renaming one say the same sentence. */
+const duplicateNameAnswer = (err: DuplicatePatientNameError) => ({
+  error: `A patient with the name "${err.existingName}" already exists.`,
+})
+
+/**
+ * Text the new patient the welcome message — to the patient, or a child's guardian — and say what
+ * happened. It never throws: a failure anywhere (the template, the provider) is an answer, not an error,
+ * because the patient has been registered either way.
+ */
+async function sendWelcomeText(
+  db: DB,
+  patient: typeof patients.$inferSelect,
+  userId: string
+): Promise<{ smsSent: true } | { smsSent: false; smsError: string }> {
+  const contactPhone = contactPhoneOf(patient)
+  if (!contactPhone) return { smsSent: false, smsError: BOOKING_TEXT_ERRORS.noPhone }
+  try {
+    const template = await resolveSmsTemplate(
+      db,
+      'patient:welcome',
+      process.env.WELCOME_SMS || SMS_TEMPLATE_REGISTRY['patient:welcome'].defaultText
+    )
+    // The welcome goes to a child's guardian, so it greets the guardian and says whose Patient ID it
+    // is (`textAudience`, Task 8.9); `{patientName}` stays the patient, for a text stored with it.
+    const message = renderSms(template, {
+      patientName: patient.name,
+      ...textAudience(patient),
+      patientId: patient.patientId || '',
+      clinicName: await clinicNameForSms(),
+    })
+    const result = await sendSMS(
+      [{ phone: contactPhone, message, patientId: patient.id }],
+      undefined,
+      'bulk',
+      userId
+    )
+    return result?.success === true
+      ? { smsSent: true }
+      : { smsSent: false, smsError: BOOKING_TEXT_ERRORS.failed }
+  } catch (err) {
+    logError(err as Error, { action: 'welcome_sms', patientId: patient.id })
+    return { smsSent: false, smsError: BOOKING_TEXT_ERRORS.failed }
   }
 }
 
@@ -1004,10 +975,12 @@ patientsApp.post('/', async (c) => {
     c.set('skipAudit', true)
 
     // Duplicate-name check + patientId assignment, race-proofed:
-    //  - an advisory lock keyed on the lowercased name serializes concurrent
-    //    creates for the same name, so two requests can't both pass the
-    //    SELECT before either INSERTs (the plain SELECT-then-INSERT this
-    //    replaced could produce two patients with the same name).
+    //  - claimPatientName (lib/patient-name.ts) takes an advisory lock keyed
+    //    on the lowercased name and looks the name up under it, so two
+    //    requests for one name (two creates, or a create and a rename) can't
+    //    both pass the lookup before either writes (the plain
+    //    SELECT-then-INSERT this replaced could produce two patients with
+    //    the same name).
     //  - patientId collisions (FD-YYMM-XXXX, ~1.2M possible suffixes/month)
     //    retry with a fresh suffix instead of surfacing a raw DB error — see
     //    lib/patient-id.ts for what makes that retry actually work.
@@ -1016,23 +989,12 @@ patientsApp.post('/', async (c) => {
     let newPatient: typeof patients.$inferSelect
     try {
       newPatient = await db.transaction(async (tx) => {
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(LOWER(${data.name})))`)
-
-        const existingPatient = await tx.execute<{ name: string }>(
-          sql`SELECT name FROM patients WHERE LOWER(name) = LOWER(${data.name})`
-        )
-        if (existingPatient.rows.length > 0) {
-          throw new DuplicatePatientNameError(existingPatient.rows[0].name)
-        }
-
+        await claimPatientName(tx, data.name)
         return insertPatientWithUniqueId(tx, { ...data, dob: new Date(data.dob) })
       })
     } catch (err) {
       if (err instanceof DuplicatePatientNameError) {
-        return c.json(
-          { error: `A patient with the name "${err.existingName}" already exists.` },
-          400
-        )
+        return c.json(duplicateNameAnswer(err), 400)
       }
       throw err
     }
@@ -1055,36 +1017,12 @@ patientsApp.post('/', async (c) => {
 
     logger.info({ patientId: patientData.id, name: patientData.name }, 'Patient created')
 
-    // Send welcome SMS
-    const contactPhone =
-      patientData.isChild && patientData.guardianPhone
-        ? patientData.guardianPhone
-        : patientData.phone
-    if (contactPhone) {
-      const template = await resolveSmsTemplate(
-        db,
-        'patient:welcome',
-        process.env.WELCOME_SMS || DEFAULT_SMS_TEMPLATES.welcome
-      )
-      const message = template
-        .replace(/{Patientname}/g, patientData.name)
-        .replace(/{PatientID}/g, patientData.patientId || '')
-        .replace(/{ClinicName}/g, process.env.CLINIC_NAME || 'Denel Dental Clinic')
+    // The welcome text. The registration stands whatever happens to it, so the answer SAYS what happened
+    // (Task 8.8, E1): `smsSent: true` once the provider took it, else `smsSent: false` with a plain
+    // sentence in `smsError` — never "sent" for a text that was refused, held, or had nobody to go to.
+    const welcome = await sendWelcomeText(db, patientData, user.id)
 
-      try {
-        await sendSMS(
-          [{ phone: contactPhone, message, patientId: patientData.id }],
-          undefined,
-          'bulk',
-          user.id
-        )
-      } catch (smsError) {
-        logError(smsError as Error, { action: 'welcome_sms', patientId: patientData.id })
-        // Don't fail the patient creation if SMS fails
-      }
-    }
-
-    return c.json({ success: true, data: { ...patientData, tags } })
+    return c.json({ success: true, data: { ...patientData, tags }, ...welcome })
   } catch (error) {
     logError(error, { route: 'patients.create', userId: user.id })
     return c.json({ error: 'Failed to create patient', code: 'PATIENT_CREATE_FAILED' }, 500)
@@ -1129,11 +1067,36 @@ patientsApp.patch('/:id', async (c) => {
       updatedAt: new Date(),
     }
 
-    const [updatedPatient] = await db
-      .update(patients)
-      .set(updatePayload)
-      .where(eq(patients.id, id))
-      .returning()
+    const writeUpdate = async (handle: DB) => {
+      const [row] = await handle
+        .update(patients)
+        .set(updatePayload)
+        .where(eq(patients.id, id))
+        .returning()
+      return row
+    }
+
+    // A rename is checked in the transaction that writes it, so two requests for one
+    // name take turns (claimPatientName, lib/patient-name.ts); a refusal leaves the row,
+    // the tags and the audit trail as they were. A body with no name is the single
+    // update it always was.
+    const newName = data.name
+    let updatedPatient: typeof patients.$inferSelect
+    try {
+      if (newName === undefined) {
+        updatedPatient = await writeUpdate(db)
+      } else {
+        updatedPatient = await db.transaction(async (tx) => {
+          await claimPatientName(tx, newName, id)
+          return writeUpdate(tx)
+        })
+      }
+    } catch (err) {
+      if (err instanceof DuplicatePatientNameError) {
+        return c.json(duplicateNameAnswer(err), 400)
+      }
+      throw err
+    }
 
     // §2.7 — sync tag links when the caller sent tagIds. Even when tagIds is
     // omitted, re-ensure Pediatric if the patient is (now) a child — additive.
@@ -1361,7 +1324,11 @@ patientsApp.post('/:id/enable-pwa', async (c) => {
 
     try {
       // The invitation goes to the PATIENT app, not the portal.
-      const message = `Hello ${patient.name}, your Denel patient app access is now active.\n\nOpen ${patientAppUrl()} and sign in with this phone number — we'll text you a one-time code.`
+      const message = patientAppInvitationText({
+        patientName: patient.name,
+        clinicName: await clinicNameForSms(),
+        url: patientAppUrl(),
+      })
       await sendSMS(
         [{ phone: rawPhone, message, patientId: patient.id }],
         undefined,

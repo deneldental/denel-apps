@@ -173,6 +173,9 @@ export const invoices = pgTable('invoices', {
   paidAmount: integer('paidAmount').$type<number>().default(0).notNull(),
   dueDate: timestamp('dueDate'),
   description: text('description'),
+  // The doctor's note on the estimate this invoice was made from (0242): internal, never printed on a
+  // statement or sent to the patient app. NULL = no note. `description` stays null for such an invoice.
+  internalNote: text('internal_note'),
   /**
    * @deprecated Phase 4 — replaced by structured `invoice_lines` rows. The
    * blob is still written by legacy `generateSingleInvoice` / `generateFixedPlanInvoices`

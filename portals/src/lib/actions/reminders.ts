@@ -1,11 +1,11 @@
 import { api } from '@/lib/api-client'
 
 interface SendPaymentReminderParams {
-  patientName: string
-  patientPhone: string
-  amountDue: number
-  isChild: boolean
-  guardianPhone?: string | null
+  /**
+   * The patient to remind. The server reads the name, the number to text (a child's guardian) and
+   * what is overdue itself, and refuses a second reminder inside the cooldown (batch B2, 3-10).
+   */
+  patientId: string
 }
 
 export async function sendPaymentReminder(params: SendPaymentReminderParams) {

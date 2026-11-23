@@ -2,7 +2,7 @@ import { Money } from '@denel/utils'
 import { and, asc, count, desc, eq, inArray, isNull, or } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { getDb } from '../db'
+import { type DB, getDb } from '../db'
 import {
   appointments,
   invoiceLines,
@@ -16,7 +16,13 @@ import {
 } from '../db/schema'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { getBranding } from '../lib/branding'
+import {
+  type PaymentMethod,
+  resolveChannelAccountId,
+  unknownPaymentMethods,
+} from '../lib/channel-accounts'
 import { errMessage } from '../lib/error-message'
+import { getWalletBalance } from '../lib/ledger-service'
 import { recalculatePlanBalances } from '../lib/ledger-utils'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
@@ -27,6 +33,7 @@ import {
   type CreatePaymentInput,
   createDraftPayment,
   getPatientsWithCredit,
+  type LegacyPaymentResult,
   type LegacyPaymentSource,
   postPayment,
   postRefund,
@@ -40,7 +47,14 @@ import {
 } from '../lib/payment-sources'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { buildTreatmentFallbackAllocation } from '../lib/receipt-allocations'
+import { claimCreditHeldBack, heldBackOf, refundableOf } from '../lib/refundable-credit'
 import type { HonoEnv } from '../lib/types'
+import {
+  invoiceAndPay,
+  VisitAlreadyInvoicedError,
+  type VisitInvoiceLine,
+  visitInvoiceLinesSchema,
+} from '../lib/visit-invoice'
 
 const paymentsApp = new Hono<HonoEnv>()
 
@@ -91,6 +105,10 @@ const refundSchema = z.object({
 // patient/party links) are owned by the posting service and the recompute
 // pipeline; mutating them here would silently desync cash/AR from the GL. They
 // are intentionally excluded so a raw body can't mass-assign them.
+//
+// `method` and `paymentDate` are editable only while the payment is a draft (final review R1 F6): they
+// decide whether it is money received (`method <> 'wallet'`) and on which day (`lib/received-payments.ts`),
+// while the journal entry of a posted payment stays as it was posted.
 const patchPaymentSchema = z
   .object({
     method: z.string().min(1).optional(),
@@ -101,6 +119,26 @@ const patchPaymentSchema = z
     sendNotification: z.boolean().optional(),
   })
   .strict()
+
+/** What a request that moves the method or day of a payment past `draft` is answered (409). */
+const POSTED_KEEPS_METHOD_AND_DATE = {
+  error:
+    'A payment that has been posted keeps its method and date. Reverse it and record it again.',
+  code: 'PAYMENT_ALREADY_POSTED',
+} as const
+
+/**
+ * A payment's day as YYYY-MM-DD, whatever the caller wrote it as: a bare day, or a full time on it (the
+ * `payment_date` column keeps the day part, as Postgres does when it is handed a timestamp). Null stays
+ * null. Text that is no date comes back as it is, so it never equals a stored day.
+ */
+function paymentDayOf(value: string | null | undefined): string | null {
+  if (value == null) return null
+  const text = value.trim()
+  if (/^\d{4}-\d{2}-\d{2}/.test(text)) return text.slice(0, 10)
+  const parsed = new Date(text)
+  return Number.isNaN(parsed.getTime()) ? text : parsed.toISOString().slice(0, 10)
+}
 
 /** Pull a clean message off an unknown thrown value (L17: `catch` is `unknown`). */
 paymentsApp.get('/', async (c) => {
@@ -171,7 +209,7 @@ paymentsApp.get('/patient/:patientId', async (c) => {
   }
 })
 
-// GET /patients-with-credit — every patient with a positive deposit balance,
+// GET /patients-with-credit — every patient whose wallet holds credit,
 // in one query (remediation H19; replaces the /refunds page's per-patient
 // loop). MUST stay registered before the `/:id` route below — otherwise Hono
 // matches "patients-with-credit" as a payment id and the UUID lookup 500s.
@@ -265,7 +303,8 @@ paymentsApp.get('/:id/receipt', async (c) => {
           clinicPhone,
           clinicAddress,
           clinicWebsite,
-          generatedAt: new Date(wt.createdAt).toLocaleString(),
+          // ISO-8601, never locale text: a browser cannot read a day-first "12/11/2026" back.
+          generatedAt: new Date(wt.createdAt).toISOString(),
         },
       })
     }
@@ -406,9 +445,8 @@ paymentsApp.get('/:id/receipt', async (c) => {
           ? legacyTreatments.map((t) => t.name).join(', ')
           : (payment.description?.split(' - ')[0] ?? payment.description ?? 'Service Payment')
 
-    const appointmentDate = appointment?.date
-      ? new Date(appointment.date).toLocaleString()
-      : undefined
+    // ISO-8601, like `generatedAt`: the screens write it with the project's one date helper.
+    const appointmentDate = appointment?.date ? new Date(appointment.date).toISOString() : undefined
 
     const totalPaid = inForce.reduce((s, p) => s + Number(p.amount), 0)
     const methods = siblingPayments.map((p) => ({
@@ -478,9 +516,10 @@ paymentsApp.get('/:id/receipt', async (c) => {
       }
     }
 
-    // A one-time payment pays no invoice, so it has no invoice lines to itemise. Its items live on
-    // the payment itself; list them without inventing an invoice. `invoiceNumbers`, `totalAmount`
-    // and `balance` above come from the real allocations only.
+    // A payment that paid no invoice has no invoice lines to itemise: a one-time payment from before
+    // Task 8.1, or a deposit / lines-less body (a payment for services is now an invoice, paid, and
+    // takes the branch above). Its items live on the payment itself; list them without inventing an
+    // invoice. `invoiceNumbers`, `totalAmount` and `balance` above come from the real allocations only.
     const receiptAllocations =
       allocations.length > 0
         ? allocations
@@ -513,7 +552,8 @@ paymentsApp.get('/:id/receipt', async (c) => {
         clinicPhone,
         clinicAddress,
         clinicWebsite,
-        generatedAt: new Date(payment.createdAt).toLocaleString(),
+        // The payment's own moment (ISO-8601): the same on every reprint, in any server locale.
+        generatedAt: new Date(payment.createdAt).toISOString(),
       },
     })
   } catch (error: unknown) {
@@ -563,6 +603,7 @@ paymentsApp.post('/', async (c) => {
     // the Phase-3 service so every payment writes a balanced JE. The request
     // and response shapes stay backward-compatible for the existing portal
     // dialogs; R6 migrates those dialogs to the explicit /draft + /:id/post flow.
+    // With no invoice and no plan to pay, the amount is unapplied patient credit (a deposit).
     //
     // G03: the body is either the one-method shape (`amount` + `method`) or `sources`, a list of
     // `{ method, amount }` that splits one payment across several methods (e.g. part cash, part
@@ -585,31 +626,106 @@ paymentsApp.post('/', async (c) => {
       if (!data.method) return c.json({ error: 'method is required' }, 400)
     }
 
+    // Task 8.1 (P2-15): a payment that names the SERVICES it is for (`lines`) is an invoice, paid: the
+    // server prices the lines, issues the invoice and pays it, so the fee is income and nothing lands on
+    // 2200 Patient Deposits. A body with no `lines` (a deposit, an old browser tab) is recorded as it
+    // always was. The services and an invoice or plan to pay are two different requests.
+    let lines: VisitInvoiceLine[] | undefined
+    if (data.lines !== undefined && data.lines !== null) {
+      if (data.invoiceId || data.paymentPlanId) {
+        return c.json(
+          {
+            error:
+              'send the services this payment is for (lines), or an invoice or plan to pay (invoiceId, paymentPlanId), not both',
+          },
+          400
+        )
+      }
+      const parsedLines = visitInvoiceLinesSchema.safeParse(data.lines)
+      if (!parsedLines.success) {
+        return c.json(
+          { error: parsedLines.error.issues[0]?.message ?? 'the services are not valid' },
+          400
+        )
+      }
+      lines = parsedLines.data
+    }
+
     // F33: a named visit must exist and be this patient's (see visitProblem).
     const visitError = await visitProblem(db, data.appointmentId, data.patientId)
     if (visitError) return c.json({ error: visitError }, 400)
 
-    const { payments: postedPayments, targetInvoiceId } = await recordLegacyPayment(
-      db,
-      {
-        patientId: data.patientId,
-        // Methods are admin-defined lookup slugs, so they are cast at this boundary; a split's
-        // methods are checked against the lookup by the service.
-        ...(sources
-          ? { sources: sources as LegacyPaymentSource[] }
-          : { amount: data.amount, method: data.method }),
-        paymentDate: data.paymentDate ? new Date(data.paymentDate) : undefined,
-        description: data.description ?? null,
-        appointmentId: data.appointmentId ?? null,
-        paymentPlanId: data.paymentPlanId ?? null,
-        invoiceId: data.invoiceId ?? null,
-        transactionId: data.transactionId ?? null,
-        externalReference: data.externalReference ?? null,
-        treatments: data.treatments,
-        sendNotification: data.sendNotification,
-      },
-      user.id
-    )
+    let postedPayments: LegacyPaymentResult['payments']
+    let targetInvoiceId: string | null
+    let paidInvoice: typeof invoices.$inferSelect | null = null
+    if (lines) {
+      // The one-method shape pays the services as one method of a list of one.
+      let methods = sources
+      if (!methods) {
+        const one = parsePaymentSources([
+          {
+            method: data.method,
+            amount: typeof data.amount === 'string' ? Number(data.amount) : data.amount,
+            externalReference: data.transactionId || data.externalReference || null,
+          },
+        ])
+        if ('error' in one) return c.json({ error: one.error }, 400)
+        methods = one.sources
+      }
+      // ONE transaction round the invoice and its payment: `createEstimateDraft`, `issueInvoice` and
+      // `recordLegacyPayment` each open their own (a savepoint inside this one), so with no transaction
+      // here a payment that fails would leave an issued invoice behind — revenue, receivable and
+      // commission with nothing paid.
+      const done = await db.transaction((tx) =>
+        invoiceAndPay(
+          tx as unknown as DB,
+          {
+            patientId: data.patientId,
+            appointmentId: data.appointmentId ?? null,
+            // The visit is named on the payment (and checked, and locked), not given the invoice: that
+            // slot belongs to the doctor's estimate.
+            linkToVisit: false,
+            lines: lines as VisitInvoiceLine[],
+            // Methods are admin-defined lookup slugs, so they are cast at this boundary.
+            sources: methods as LegacyPaymentSource[],
+            coverage: 'exact',
+            description: data.description ?? null,
+            paymentDate: data.paymentDate ? new Date(data.paymentDate) : undefined,
+            transactionId: data.transactionId ?? null,
+            externalReference: data.externalReference ?? null,
+            sendNotification: data.sendNotification,
+          },
+          user.id
+        )
+      )
+      postedPayments = done.payments
+      targetInvoiceId = done.invoice.id
+      paidInvoice = done.invoice
+    } else {
+      const recorded = await recordLegacyPayment(
+        db,
+        {
+          patientId: data.patientId,
+          // Methods are admin-defined lookup slugs, so they are cast at this boundary; a split's
+          // methods are checked against the lookup by the service.
+          ...(sources
+            ? { sources: sources as LegacyPaymentSource[] }
+            : { amount: data.amount, method: data.method }),
+          paymentDate: data.paymentDate ? new Date(data.paymentDate) : undefined,
+          description: data.description ?? null,
+          appointmentId: data.appointmentId ?? null,
+          paymentPlanId: data.paymentPlanId ?? null,
+          invoiceId: data.invoiceId ?? null,
+          transactionId: data.transactionId ?? null,
+          externalReference: data.externalReference ?? null,
+          treatments: data.treatments,
+          sendNotification: data.sendNotification,
+        },
+        user.id
+      )
+      postedPayments = recorded.payments
+      targetInvoiceId = recorded.targetInvoiceId
+    }
 
     // `data` is the first payment, as the one-method shape's answer always was; a split also
     // answers with every payment and the group they share (null for a single payment).
@@ -647,6 +763,10 @@ paymentsApp.post('/', async (c) => {
         total: totalAmount,
         paymentGroupId,
         paymentIds: postedPayments.map((p) => p.payment.id),
+        // The invoice raised for the services, when the body named any.
+        ...(paidInvoice
+          ? { invoiceId: paidInvoice.id, invoiceNumber: paidInvoice.invoiceNumber }
+          : {}),
       },
     })
 
@@ -671,11 +791,34 @@ paymentsApp.post('/', async (c) => {
       data: newItem,
       payments: postedPayments.map((p) => p.payment),
       paymentGroupId,
+      // The paid invoice, when the payment named its services: so the screen and the receipt can say which.
+      ...(paidInvoice
+        ? {
+            invoice: {
+              id: paidInvoice.id,
+              invoiceNumber: paidInvoice.invoiceNumber,
+              status: paidInvoice.status,
+              total: paidInvoice.total,
+              balance: paidInvoice.balance,
+            },
+          }
+        : {}),
       ...(smsError ? { smsError } : {}),
     })
   } catch (error: unknown) {
     // A refusal the sender can fix (a bad list of methods, an unknown method) is shown as written.
     if (error instanceof PaymentInputError) return c.json({ error: error.message }, 400)
+    // The visit already has an invoice: another one is not raised, and the number says which.
+    if (error instanceof VisitAlreadyInvoicedError) {
+      return c.json(
+        {
+          error: error.message,
+          code: 'VISIT_ALREADY_INVOICED',
+          invoiceNumber: error.invoiceNumber,
+        },
+        409
+      )
+    }
     logError(error, { context: 'Error creating payment' })
     return c.json({ error: 'Failed to create payment' }, 500)
   }
@@ -697,9 +840,38 @@ paymentsApp.patch('/:id', async (c) => {
     const data = parsed.data
     const db = getDb(process.env.DATABASE_URL!)
 
+    // The payment is read first: past `draft` (posted, reversed) it keeps its method and its day. Only a
+    // CHANGE is refused — a value sent back as it is, a note, a reference, a transaction id and the text
+    // message flag are not — and the day is compared as YYYY-MM-DD, whatever the caller wrote it as.
+    const [existing] = await db.select().from(payments).where(eq(payments.id, id)).limit(1)
+    if (!existing) return c.json({ error: 'Payment not found' }, 404)
+    const movesMethodOrDay =
+      (data.method !== undefined && data.method !== existing.method) ||
+      (data.paymentDate !== undefined &&
+        paymentDayOf(data.paymentDate) !== paymentDayOf(existing.paymentDate))
+    if (movesMethodOrDay && existing.status !== 'draft') {
+      return c.json(POSTED_KEEPS_METHOD_AND_DATE, 409)
+    }
+
+    // A DRAFT whose method changes keeps its edit, but the books and the wallet logic must follow the
+    // same method (follow-up M-9). `createDraftPayment` stamped `channelAccountId` from the method the
+    // draft was made with, and refused a method nobody set up (D23); the post debits
+    // `payment.channelAccountId` while its wallet logic reads `payment.method`. So a changed method is
+    // judged by the same rule and takes the GL account of its own. Only a draft gets here with a changed
+    // method (any other status was answered 409 above), and nothing is written when it is refused.
+    let channelAccountId: string | undefined
+    if (data.method !== undefined && data.method !== existing.method) {
+      const [unknownMethod] = await unknownPaymentMethods(db, [data.method])
+      if (unknownMethod !== undefined) {
+        return c.json({ error: `unknown payment method "${unknownMethod}"` }, 400)
+      }
+      channelAccountId = await resolveChannelAccountId(db, data.method as PaymentMethod)
+    }
+
     // Build the update object from the allow-list only — never spread raw input.
     const updateData: Partial<typeof payments.$inferInsert> = {}
     if (data.method !== undefined) updateData.method = data.method
+    if (channelAccountId !== undefined) updateData.channelAccountId = channelAccountId
     if (data.description !== undefined) updateData.description = data.description ?? null
     if (data.externalReference !== undefined)
       updateData.externalReference = data.externalReference ?? null
@@ -707,12 +879,30 @@ paymentsApp.patch('/:id', async (c) => {
     if (data.paymentDate !== undefined) updateData.paymentDate = data.paymentDate ?? null
     if (data.sendNotification !== undefined) updateData.sendNotification = data.sendNotification
 
+    // A write that moves the method or day asks for a draft again: the payment may have been posted
+    // since the read above.
     const [updated] = await db
       .update(payments)
       .set(updateData)
-      .where(eq(payments.id, id))
+      .where(
+        movesMethodOrDay
+          ? and(eq(payments.id, id), eq(payments.status, 'draft'))
+          : eq(payments.id, id)
+      )
       .returning()
-    if (!updated) return c.json({ error: 'Payment not found' }, 404)
+    if (!updated) {
+      // Nothing matched: the payment is gone, or (when the method or day was being moved) it was posted
+      // after it was read.
+      if (movesMethodOrDay) {
+        const [still] = await db
+          .select({ id: payments.id })
+          .from(payments)
+          .where(eq(payments.id, id))
+          .limit(1)
+        if (still) return c.json(POSTED_KEEPS_METHOD_AND_DATE, 409)
+      }
+      return c.json({ error: 'Payment not found' }, 404)
+    }
 
     if (updated.paymentPlanId) {
       await recalculatePlanBalances(db, updated.paymentPlanId)
@@ -935,7 +1125,9 @@ paymentsApp.get('/:id/allocations', async (c) => {
   return c.json({ success: true, data: rows })
 })
 
-// POST /api/payments/refund — outgoing patient refund from deposit credit
+// POST /api/payments/refund — outgoing patient refund, paid out of the patient's wallet credit. Credit an
+// insurance claim put in the wallet before the insurer paid is not refundable: `postRefund` answers a
+// 400 sentence for a refund that reaches into it (P2-81a).
 paymentsApp.post('/refund', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -969,7 +1161,15 @@ paymentsApp.post('/refund', async (c) => {
   }
 })
 
-// GET /api/payments/patient/:patientId/credit — unallocated credit available
+// GET /api/payments/patient/:patientId/credit — what the patient has in credit and what they owe.
+// `depositBalance` is the patient's WALLET (`patient_wallets`): the same figure the refund list, the
+// ledger's Wallet card and `postRefund` use. It used to be `patient_balances.deposit_balance`, which
+// only the legacy backfill (`recomputeFromLedger`) writes and the application never maintains, so a
+// patient holding credit read GH₵0 here (P2-41). `arBalance` is still the patient_balances
+// sub-ledger figure. `depositBalance` stays the whole wallet (Receive Payment and the invoice composer pay
+// invoices with it, which credit from an insurance claim may do), and `refundableBalance` / `heldBack`
+// say how much of it a refund may pay out: credit an insurance claim put there before the insurer paid is
+// held back until the Administrator records the insurer's payment (`lib/refundable-credit.ts`, P2-81a).
 paymentsApp.get('/patient/:patientId/credit', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -979,14 +1179,18 @@ paymentsApp.get('/patient/:patientId/credit', async (c) => {
   const { patientId } = c.req.param()
   const db = getDb(process.env.DATABASE_URL!)
   const [bal] = await db
-    .select()
+    .select({ arBalance: patientBalances.arBalance })
     .from(patientBalances)
     .where(eq(patientBalances.patientId, patientId))
     .limit(1)
+  const wallet = await getWalletBalance(db, patientId)
+  const claimCredit = await claimCreditHeldBack(db, patientId)
   return c.json({
     success: true,
     data: {
-      depositBalance: bal?.depositBalance ?? 0,
+      depositBalance: wallet,
+      refundableBalance: refundableOf(wallet, claimCredit),
+      heldBack: heldBackOf(wallet, claimCredit),
       arBalance: bal?.arBalance ?? 0,
     },
   })

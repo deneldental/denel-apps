@@ -14,9 +14,9 @@
 import { and, count, desc, eq, gt, isNull, lt, sql } from 'drizzle-orm'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import * as schema from '../db/schema'
-import { getBranding } from './branding'
 import { hashOtp, timingSafeEqualHex } from './otp-hash'
 import { sendSMS } from './sms'
+import { clinicNameForSms } from './sms-templates'
 import { OTP_GENERIC_ERROR } from './staff-otp'
 
 type DB = NodePgDatabase<typeof schema>
@@ -95,8 +95,7 @@ export async function requestOtp(
     expiresAt,
   })
 
-  const branding = await getBranding().catch(() => null)
-  const brandShort = branding?.shortName ?? 'Denel'
+  const brandShort = await clinicNameForSms()
   const result = await sendSMS([
     { phone, message: smsBody(code, purpose, brandShort), patientId, sensitive: true },
   ])
@@ -212,8 +211,7 @@ export async function requestOtpByPhone(
 
   await db.insert(schema.patientOtpCodes).values({ phone, codeHash, purpose, expiresAt })
 
-  const branding = await getBranding().catch(() => null)
-  const brandShort = branding?.shortName ?? 'Denel'
+  const brandShort = await clinicNameForSms()
   const result = await sendSMS([
     { phone, message: smsBody(code, purpose, brandShort), sensitive: true },
   ])

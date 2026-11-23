@@ -22,6 +22,7 @@ import type { DB } from '../db'
 import { expenseCategories, expenses, journalEntries } from '../db/schema'
 import { type PaymentMethod, resolveChannelAccountId } from './channel-accounts'
 import { postJournalEntry, reverseJournalEntry } from './gl-service'
+import { LAB_WORK_CATEGORY } from './lab-summary'
 
 type ExpenseRow = typeof expenses.$inferSelect
 
@@ -49,6 +50,73 @@ function normalizeMethod(m: string | null): PaymentMethod {
   if (s.includes('cheque') || s.includes('check')) return 'cheque'
   if (s.includes('bank') || s.includes('transfer')) return 'bank_transfer'
   return 'cash'
+}
+
+/** What an expense can be paid by: the sentence a person is told when the method they picked cannot pay one. */
+export const PAY_OUT_METHOD_SENTENCE =
+  'An expense is paid by cash, bank transfer, card or mobile money.'
+
+/** The payment methods that are not a way for money to leave the clinic (see `payOutMethodRefusal`). */
+const NOT_A_PAY_OUT = new Set(['wallet', 'wallet_credit', 'insurance'])
+
+/**
+ * The sentence that refuses a payment method an expense cannot be paid by, or null when the method is
+ * fine (or none was named: an expense with no method posts to Cash, as it always did).
+ *
+ * `wallet` is a patient's credit and `insurance` is what an insurer owes: neither is a channel the
+ * clinic's money leaves by. `normalizeMethod` sends every method it does not know to Cash, so an expense
+ * "paid" by either was posted as cash that left the till while nothing was taken from the wallet or the
+ * insurer. The method is read the way `normalizeMethod` reads it, plus hyphens: capitals, spaces and
+ * hyphens do not matter (`Wallet Credit` is `wallet_credit`). Only these whole names are refused; a
+ * method an administrator added in Settings is judged as itself. Old rows are not touched.
+ *
+ * Used by `POST /api/labs/cases/:id/clear-expense` (Task 8.7), and by every door a person types an
+ * expense into (Task 8.11): `POST` and `PATCH /api/expenses` (the Expenses page's CSV import posts its
+ * rows one at a time through `POST`), the Ledger Adjustments entries and the Financial Records import.
+ */
+export function payOutMethodRefusal(method: string | null | undefined): string | null {
+  return NOT_A_PAY_OUT.has(payOutMethodSlug(method)) ? PAY_OUT_METHOD_SENTENCE : null
+}
+
+/**
+ * A method's name the way `payOutMethodRefusal` reads it: capitals, surrounding spaces, inner spaces and
+ * hyphens do not tell two methods apart (`Wallet Credit`, `wallet-credit` and `wallet_credit` are one).
+ * `PATCH /api/expenses/:id` compares a method with the stored one through this, so a value sent back
+ * unchanged (in other capitals) is not a change.
+ */
+export function payOutMethodSlug(method: string | null | undefined): string {
+  return (method ?? '')
+    .toLowerCase()
+    .trim()
+    .replace(/[\s-]+/g, '_')
+}
+
+/**
+ * What a person is told when they type a lab bill in as an expense (the controller's ruling on P2-65).
+ * The lab was already booked as a liability when the case was ordered (account 2150), so an expense in
+ * the `lab_work` category would expense the cost a second time, leave 2150 standing and leave the case
+ * in "Lab bills to pay". Paying the lab from that list on the daily report books the payment once and
+ * clears the case.
+ */
+export const LAB_BILL_USE_DAILY_REPORT =
+  'A lab bill is paid from "Lab bills to pay" on the daily report, so its cost is booked once and the case is cleared. Choose another category, or open the daily report.'
+
+/** Is this the `lab_work` category? Capitals and surrounding spaces do not matter (the books compare `lower(trim(category))`). */
+export function isLabWorkCategory(category: string | null | undefined): boolean {
+  return (category ?? '').trim().toLowerCase() === LAB_WORK_CATEGORY
+}
+
+/**
+ * The sentence that refuses an expense typed in the `lab_work` category, or null when the category is
+ * fine. `clearLabCaseExpense` writes the expense the Record button makes in-process, with this category
+ * on purpose, and never comes through here. The doors a receptionist types an expense into judge it:
+ * `POST /api/expenses` on create and `PATCH` on a change TO it (an expense that already has it stays
+ * editable), and the Financial Records import for each expense row. The Ledger Adjustments entries
+ * (administrators only, back-dated records) do not: they are the way to record a lab bill that has no
+ * case in the system.
+ */
+export function labBillRefusal(category: string | null | undefined): string | null {
+  return isLabWorkCategory(category) ? LAB_BILL_USE_DAILY_REPORT : null
 }
 
 /** The GL expense account for a category name (case-insensitive), or null if unmapped. */

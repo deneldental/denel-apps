@@ -4,6 +4,7 @@ import { parseLocalDate } from '@/shared/lib/dates'
 import { formatAmount } from '@/shared/utils/currency'
 import {
   escapeHtml,
+  formatReceiptDate,
   hasInvoiceTotals,
   methodStatusSuffix,
   reversalBanner,
@@ -53,15 +54,6 @@ function truncateService(service: string, maxLength: number = 22): string {
   if (!service) return ''
   if (service.length <= maxLength) return service
   return `${service.slice(0, maxLength).trimEnd()}...`
-}
-
-function formatReceiptDate(dateStr?: string | null): string {
-  if (!dateStr) {
-    return format(new Date(), 'dd MMM yyyy, hh:mm a')
-  }
-  const d = new Date(dateStr)
-  if (Number.isNaN(d.getTime())) return dateStr
-  return format(d, 'dd MMM yyyy, hh:mm a')
 }
 
 function methodLabel(m: string) {
@@ -317,8 +309,8 @@ export function generateReceipt(
               receiptData.appointmentDate
                 ? `
             <div class="row">
-              <span class="label">Date:</span>
-              <span class="value">${escapeHtml(receiptData.appointmentDate)}</span>
+              <span class="label">Appointment:</span>
+              <span class="value">${escapeHtml(formatReceiptDate(receiptData.appointmentDate))}</span>
             </div>`
                 : ''
             }
@@ -507,6 +499,13 @@ interface PaymentReceiptParams {
   autoPrint?: boolean // whether to auto-print the receipt
 }
 
+/** A date as ISO-8601 text, or undefined for nothing and for anything that is not a date. */
+function toIsoText(value: Date | string | null | undefined): string | undefined {
+  if (!value) return undefined
+  const date = value instanceof Date ? value : new Date(value)
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
+}
+
 // Helper function to parse description into treatment types and additional notes
 function parseDescription(description: string | null | undefined): {
   treatmentTypes: string
@@ -558,16 +557,8 @@ export async function generatePaymentReceipt(params: PaymentReceiptParams) {
   const totalAmountCents = paymentPlanTotal
   const balanceCents = paymentPlanBalance
 
-  // Format appointment date
-  let formattedAppointmentDate: string | undefined
-  if (appointmentDate) {
-    try {
-      const date = typeof appointmentDate === 'string' ? new Date(appointmentDate) : appointmentDate
-      formattedAppointmentDate = format(date, 'MMMM d, yyyy h:mm a')
-    } catch (_e) {
-      formattedAppointmentDate = undefined
-    }
-  }
+  // The visit's date travels as ISO-8601 text and is written by `formatReceiptDate` when printed.
+  const appointmentIso = toIsoText(appointmentDate)
 
   // Parse description to extract treatment types and additional notes
   const { treatmentTypes, additionalNotes } = parseDescription(description)
@@ -584,6 +575,8 @@ export async function generatePaymentReceipt(params: PaymentReceiptParams) {
   let finalBalance = balanceCents
   let finalTotalAmount = totalAmountCents
   let finalPaymentFor = treatmentTypes
+  // The payment was just made, so "now" is its moment unless the server tells us better.
+  let generatedAt = new Date().toISOString()
 
   if (paymentId) {
     try {
@@ -596,6 +589,8 @@ export async function generatePaymentReceipt(params: PaymentReceiptParams) {
         if (res.data.totalAmount != null) finalTotalAmount = res.data.totalAmount
         if (res.data.balance != null) finalBalance = res.data.balance
         if (res.data.paymentFor) finalPaymentFor = res.data.paymentFor
+        // The payment's own moment (ISO-8601), the same as on every reprint.
+        if (res.data.generatedAt) generatedAt = res.data.generatedAt
       }
     } catch (error) {
       console.error('Failed to fetch rich receipt data:', error)
@@ -604,7 +599,7 @@ export async function generatePaymentReceipt(params: PaymentReceiptParams) {
 
   const receiptData: ReceiptData = {
     patientName,
-    appointmentDate: formattedAppointmentDate,
+    appointmentDate: appointmentIso,
     amountPaid: finalAmountPaid,
     totalAmount: finalTotalAmount,
     balance: finalBalance,
@@ -614,7 +609,7 @@ export async function generatePaymentReceipt(params: PaymentReceiptParams) {
     notes: additionalNotes, // Use additional notes in the notes field
     allocations, // Included for the rich tabular receipt
     ...clinicDetailsFrom(branding),
-    generatedAt: new Date().toLocaleString(),
+    generatedAt,
   }
 
   generateReceipt(receiptData, autoPrint, receiptWindow)

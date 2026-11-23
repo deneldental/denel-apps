@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { EditExpenseSheet } from '@/features/expenses/components/edit-expense-sheet'
 import { deleteExpense } from '@/lib/actions/expenses'
 import type { expenses } from '@/lib/db/schema'
+import { useCan } from '@/lib/permissions-context'
 import { queryKeys } from '@/lib/query-keys'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { Badge } from '@/shared/components/ui/badge'
@@ -29,6 +30,9 @@ function ExpenseActions({ expense }: { expense: Expense }) {
   const queryClient = useQueryClient()
   const [showEditDialog, setShowEditDialog] = useState(false)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
+  // `DELETE /api/expenses/:id` needs expenses:delete, which the front desk does not hold: without it
+  // the item is not offered (it used to be, and only ever answered "Unauthorized").
+  const canDelete = useCan('expenses', 'delete')
 
   const handleDelete = async () => {
     const result = await deleteExpense(expense.id)
@@ -60,10 +64,15 @@ function ExpenseActions({ expense }: { expense: Expense }) {
             <Pencil className="mr-2 h-4 w-4" />
             Edit
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => setShowDeleteDialog(true)} className="text-destructive">
-            <Trash2 className="mr-2 h-4 w-4" />
-            Delete
-          </DropdownMenuItem>
+          {canDelete && (
+            <DropdownMenuItem
+              onClick={() => setShowDeleteDialog(true)}
+              className="text-destructive"
+            >
+              <Trash2 className="mr-2 h-4 w-4" />
+              Delete
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
 

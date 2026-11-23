@@ -273,6 +273,7 @@ export function TreatmentPlansTab({ patientId, canEdit = true }: Props) {
           <TreatmentPlanEditor
             patientId={patientId}
             plan={editingPlan}
+            open={editorOpen}
             onClose={() => setEditorOpen(false)}
             onSaved={() => {
               setEditorOpen(false)

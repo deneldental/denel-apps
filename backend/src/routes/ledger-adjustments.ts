@@ -4,10 +4,12 @@ import { type Context, Hono } from 'hono'
 import { getDb } from '../db'
 import { expenses, patients, paymentPlans, payments, user } from '../db/schema'
 import { createAuditLog } from '../lib/audit'
-import { ensureExpensePosted } from '../lib/expense-service'
+import { csvAmountToPesewas } from '../lib/csv-amount'
+import { ensureExpensePosted, payOutMethodRefusal } from '../lib/expense-service'
 import { recalculatePlanBalances } from '../lib/ledger-utils'
 import { logError } from '../lib/logger'
 import { ROLES } from '../lib/modules'
+import { MAX_PAYMENT_AMOUNT } from '../lib/payment-sources'
 import { getCurrentUser } from '../lib/rbac'
 import { uploadToCategory } from '../lib/storage-router'
 import type { HonoEnv } from '../lib/types'
@@ -15,6 +17,25 @@ import { buildExpenseKey } from '../lib/upload-policy'
 import { uploadProfiles, validateUpload } from '../lib/upload-validation'
 
 const ledgerAdjustmentsApp = new Hono<HonoEnv>()
+
+/**
+ * An amount from a CSV file as whole PESEWAS, or the sentence that says why the row cannot be taken. The
+ * files and their templates are human-facing cedis (500.00), while `expenses.amount` and `payments.amount`
+ * are integer pesewas (migration 0209). The cell is read by the strict reader the three CSV doors share
+ * (`csvAmountToPesewas`): "1,234.50" is 123450, and "12 GHS", "1.234,50" or "12.345" are no amount, where
+ * `parseFloat` read them as 12, 1.234 and 12.345. A cell that is no amount, or is zero (with at most two
+ * decimals only a zero rounds to nothing), is the door's "Invalid amount"; one larger than a payment can be
+ * has its own sentence. A row left out never throws after the ones before it were written (final review R1
+ * F4).
+ */
+function csvAmountInPesewas(raw: unknown): { pesewas: number } | { error: string } {
+  const pesewas = csvAmountToPesewas(raw)
+  if (pesewas === null || pesewas < 1) return { error: `Invalid amount "${raw}"` }
+  if (pesewas > MAX_PAYMENT_AMOUNT) {
+    return { error: `Amount "${raw}" is larger than GHS 21,474,836.47` }
+  }
+  return { pesewas }
+}
 
 // Helper: verify requestor is admin, returns { user, adminName } or responds with error
 async function requireAdmin(c: Context<HonoEnv>) {
@@ -432,6 +453,19 @@ ledgerAdjustmentsApp.post('/expense', async (c) => {
     if (Number.isNaN(parsedAmount) || parsedAmount <= 0) {
       return c.json({ error: 'Invalid amount' }, 400)
     }
+    // `expenses.amount` is integer PESEWAS (migration 0209): the screen converts what was typed in cedis
+    // once, before it posts. A fraction would reach Postgres as-is and come back as an opaque 500, so say
+    // what is wrong, in the words of POST /api/expenses (final review R1 F4).
+    if (!Number.isInteger(parsedAmount)) {
+      return c.json({ error: 'Amount must be a whole number of pesewas (cents).' }, 400)
+    }
+
+    // Wallet credit and Insurance are not ways for money to leave the clinic (the same rule as
+    // POST /api/expenses, Task 8.11): refused before anything is written.
+    const methodRefusal = payOutMethodRefusal(
+      typeof paymentMethod === 'string' ? paymentMethod : null
+    )
+    if (methodRefusal) return c.json({ error: methodRefusal, code: 'NOT_A_PAY_OUT_METHOD' }, 400)
 
     const db = getDb(process.env.DATABASE_URL!)
 
@@ -544,6 +578,8 @@ ledgerAdjustmentsApp.post('/payment', async (c) => {
 // Bulk-imports backdated patient payments from a CSV file.
 // Body: multipart/form-data { csv: File }
 // CSV columns: PatientName, PatientPhone, Type (one-time|plan-installment), Amount, Method, Date, Description, Reason
+// Amount is in cedis, as the template says (500.00; a spreadsheet's 1,234.50 is read too); it is stored as
+// whole pesewas (`csvAmountInPesewas`), and a cell that is not a plain amount lists its row.
 ledgerAdjustmentsApp.post('/payment-bulk', async (c) => {
   const { error, adminName, user: adminUser } = await requireAdmin(c)
   if (error) return error
@@ -587,11 +623,14 @@ ledgerAdjustmentsApp.post('/payment-bulk', async (c) => {
         continue
       }
 
-      const parsedAmount = parseFloat(String(amountStr))
-      if (Number.isNaN(parsedAmount) || parsedAmount <= 0) {
-        errors.push(`Row ${rowNum}: Invalid amount "${amountStr}"`)
+      // The file is cedis (its template says 500.00, and its legacy formats are cedis); `payments.amount`
+      // is pesewas. It was stored as typed, so every imported payment was a hundredth of what it was.
+      const converted = csvAmountInPesewas(amountStr)
+      if ('error' in converted) {
+        errors.push(`Row ${rowNum}: ${converted.error}`)
         continue
       }
+      const amountInPesewas = converted.pesewas
 
       const effectiveDate = new Date(dateStr)
       if (Number.isNaN(effectiveDate.getTime())) {
@@ -640,7 +679,7 @@ ledgerAdjustmentsApp.post('/payment-bulk', async (c) => {
         ? await db.execute<{ id: string }>(sql`
                     SELECT id FROM payments
                     WHERE "patientId" = ${patient.id}
-                    AND amount = ${Math.round(parsedAmount)}
+                    AND amount = ${amountInPesewas}
                     AND DATE("createdAt") = DATE(${effectiveDate.toISOString()})
                     AND status = 'posted'
                     AND description LIKE ${`%${dupDescription}%`}
@@ -649,14 +688,14 @@ ledgerAdjustmentsApp.post('/payment-bulk', async (c) => {
         : await db.execute<{ id: string }>(sql`
                     SELECT id FROM payments
                     WHERE "patientId" = ${patient.id}
-                    AND amount = ${Math.round(parsedAmount)}
+                    AND amount = ${amountInPesewas}
                     AND DATE("createdAt") = DATE(${effectiveDate.toISOString()})
                     AND status = 'posted'
                     LIMIT 1
                   `)
       if (duplicate.rows.length > 0) {
         errors.push(
-          `Row ${rowNum}: Duplicate — ${patient.name} already has a GHS ${(parsedAmount / 100).toFixed(2)} payment on ${dateStr}${dupDescription ? ` for "${dupDescription}"` : ''} (id: ${duplicate.rows[0].id})`
+          `Row ${rowNum}: Duplicate — ${patient.name} already has a GHS ${(amountInPesewas / 100).toFixed(2)} payment on ${dateStr}${dupDescription ? ` for "${dupDescription}"` : ''} (id: ${duplicate.rows[0].id})`
         )
         continue
       }
@@ -665,7 +704,7 @@ ledgerAdjustmentsApp.post('/payment-bulk', async (c) => {
       const desc = description ? `${description} | ${auditSuffix}` : auditSuffix
 
       if (type === 'one-time') {
-        const bulkOneTimeAmount = Math.round(parsedAmount)
+        const bulkOneTimeAmount = amountInPesewas
         const [newPayment] = await db
           .insert(payments)
           .values({
@@ -695,7 +734,7 @@ ledgerAdjustmentsApp.post('/payment-bulk', async (c) => {
           continue
         }
 
-        const bulkInstallmentAmount = Math.round(parsedAmount)
+        const bulkInstallmentAmount = amountInPesewas
         const [newPayment] = await db
           .insert(payments)
           .values({
@@ -757,6 +796,8 @@ ledgerAdjustmentsApp.post('/payment-bulk', async (c) => {
 // Bulk-imports backdated expenses from a CSV file.
 // Body: multipart/form-data { csv: File, attachments?: File[] }
 // CSV columns: Date, Amount, Category, Description, PaidTo, Method, Attachment
+// Amount is in cedis, as the template says (500.00; a spreadsheet's 1,234.50 is read too); it is stored as
+// whole pesewas (`csvAmountInPesewas`), and a cell that is not a plain amount lists its row.
 // Attachment column values are relative paths (e.g. /receipt.jpg) matched against uploaded files.
 ledgerAdjustmentsApp.post('/expense-bulk', async (c) => {
   const { error, adminName, user: adminUser } = await requireAdmin(c)
@@ -801,15 +842,26 @@ ledgerAdjustmentsApp.post('/expense-bulk', async (c) => {
         continue
       }
 
-      const parsedAmount = parseFloat(String(amountStr))
-      if (Number.isNaN(parsedAmount) || parsedAmount <= 0) {
-        errors.push(`Row ${rowNum}: Invalid amount "${amountStr}"`)
+      // The file is cedis (its template says 500.00); `expenses.amount` is pesewas. A row that cannot be
+      // turned into a whole number of pesewas is listed and left out: a fraction used to reach the
+      // database and throw here, after the rows before it were inserted and posted.
+      const converted = csvAmountInPesewas(amountStr)
+      if ('error' in converted) {
+        errors.push(`Row ${rowNum}: ${converted.error}`)
         continue
       }
 
       const date = new Date(dateStr)
       if (Number.isNaN(date.getTime())) {
         errors.push(`Row ${rowNum}: Invalid date "${dateStr}"`)
+        continue
+      }
+
+      // A row paid by Wallet credit or Insurance is left out (Task 8.11), before its receipt is
+      // stored: nothing is written for a row that is not imported.
+      const methodRefusal = payOutMethodRefusal(method)
+      if (methodRefusal) {
+        errors.push(`Row ${rowNum}: ${methodRefusal}`)
         continue
       }
 
@@ -851,7 +903,7 @@ ledgerAdjustmentsApp.post('/expense-bulk', async (c) => {
         .insert(expenses)
         .values({
           category,
-          amount: parsedAmount,
+          amount: converted.pesewas,
           date,
           description: desc,
           paidTo: paidTo || null,

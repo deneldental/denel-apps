@@ -2,7 +2,7 @@ import { FileImage, Upload, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { uploadFile } from '@/lib/actions/upload'
-import { api } from '@/lib/api-client'
+import { type ApiResponse, api } from '@/lib/api-client'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
@@ -21,6 +21,8 @@ import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { apiErrorMessage } from '@/shared/lib/api-error'
 import { localDateISO, parseLocalDate } from '@/shared/lib/dates'
+import type { XrayCharge } from '../types'
+import { chargeRefreshKeys, xrayChargeMessage } from '../utils/charge-message'
 
 interface AddXraySheetProps {
   open: boolean
@@ -30,7 +32,14 @@ interface AddXraySheetProps {
 
 type Patient = { id: string; name: string; patientId: string | null }
 type XrayType = { id: string; name: string; displayName: string; active: boolean }
-type Doctor = { id: string; name: string }
+/** `/api/doctors` rows carry the doctor's name in `user.name`; a row from elsewhere may carry it as `name`. */
+type Doctor = { id: string; user?: { name?: string | null } | null; name?: string | null }
+
+/** The doctor's name as a person reads it, or null when the row has none. */
+function doctorName(d: Doctor): string | null {
+  const name = (d.user?.name ?? d.name ?? '').trim()
+  return name || null
+}
 
 const ALLOWED_MIME = ['image/png', 'image/jpeg', 'image/webp']
 const MAX_FILE_BYTES = 20 * 1024 * 1024 // 20 MB
@@ -51,6 +60,7 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
 
   const isDirty = !!patientId || !!file || !!typeId || notes.trim().length > 0
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })
@@ -99,13 +109,25 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
   // Pre-empt useApiMutation's generic error so a backend zod issue still
   // surfaces via `apiErrorMessage` (field + message), matching the
   // surfaceApiError() call this replaces.
+  // The server answers `{ data: record, charge }`: `charge` (what was charged, or why nothing was) sits
+  // beside `data`, which `useApiMutation` would hand back alone, so it is carried out here.
+  // Everything under 'xrays' is refetched: the list, the patient's X-rays and the "X-rays today" count
+  // (its own query, keyed `['xrays', 'today-count', date]`). A save that was charged also raised an
+  // invoice, so the patient's ledger and the invoice lists are refetched too (`chargeRefreshKeys`).
   const saveMutation = useApiMutation(
     async (payload: Record<string, unknown>) => {
-      const res = await api.post('/api/xrays', payload)
+      const res = (await api.post('/api/xrays', payload)) as ApiResponse<unknown> & {
+        charge?: XrayCharge | null
+      }
       if (!res.success) throw new Error(apiErrorMessage(res, 'Failed to save'))
-      return res
+      return { success: true, data: { charge: res.charge } }
     },
-    { invalidates: [queryKeys.xrays.patient(patientId), queryKeys.xrays.list()] }
+    {
+      invalidates: (data, vars) => [
+        queryKeys.xrays.all,
+        ...chargeRefreshKeys(data.charge, String(vars.patientId)),
+      ],
+    }
   )
 
   function handleSubmit() {
@@ -142,7 +164,11 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
       }
 
       try {
-        await saveMutation.mutateAsync({
+        // The doctor is kept as a line in the notes (there is no column). A doctor whose row has no name is
+        // left out rather than written as an id.
+        const chosenDoctor = doctors.find((d) => d.id === doctorId)
+        const takenBy = chosenDoctor ? doctorName(chosenDoctor) : null
+        const { charge } = await saveMutation.mutateAsync({
           patientId,
           xrayTypeId: typeId || null,
           imageUrl: up.url,
@@ -150,14 +176,17 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
           // parseLocalDate avoids the UTC midnight off-by-one for users west of UTC
           capturedAt: capturedAt ? parseLocalDate(capturedAt).toISOString() : null,
           notes:
-            [
-              notes.trim(),
-              doctorId ? `Doctor: ${doctors.find((d) => d.id === doctorId)?.name || doctorId}` : '',
-            ]
-              .filter(Boolean)
-              .join('\n') || null,
+            [notes.trim(), takenBy ? `Doctor: ${takenBy}` : ''].filter(Boolean).join('\n') || null,
         })
-        toast.success('X-ray saved')
+        // An answer that carries no `charge` at all says nothing about the money.
+        if (charge === undefined) {
+          toast.success('X-ray saved')
+        } else {
+          const said = xrayChargeMessage(charge, { typeChosen: !!typeId })
+          const text = `X-ray saved. ${said.text}`
+          if (said.tone === 'success') toast.success(text)
+          else toast.warning(text)
+        }
         onSaved?.()
         onOpenChange(false)
       } catch (err) {
@@ -254,7 +283,7 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
               <SelectContent>
                 {doctors.map((d) => (
                   <SelectItem key={d.id} value={d.id}>
-                    {d.name}
+                    {doctorName(d) ?? 'Unknown doctor'}
                   </SelectItem>
                 ))}
               </SelectContent>

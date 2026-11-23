@@ -241,6 +241,7 @@ export function BlockTimeSheet({
     (!isDoctor && selectedDoctorId !== '')
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => {
       reset()

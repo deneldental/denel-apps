@@ -1,12 +1,14 @@
+import { canManageSessionsOf, LOGIN_ACTION_REFUSALS, OWN_ACCOUNT_REFUSALS } from '@denel/rbac'
 import {
   createStaffSchema,
   deriveBirthDayMonth,
   PAYROLL_SENSITIVE_FIELDS,
   redactForAudit,
+  type StaffStatus,
   updateStaffSchema,
   WRITABLE_STAFF_FIELDS,
 } from '@denel/types'
-import { and, asc, desc, eq, gt, gte, isNull, lt, lte, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { type DB, getDb } from '../db'
@@ -21,7 +23,6 @@ import {
   staffDocuments,
   staffProfileChangeRequests,
   staffRequests,
-  staffSessions,
   staffTrainingProgress,
   twoFactor,
   user,
@@ -34,6 +35,12 @@ import { getBranding } from '../lib/branding'
 import { buildEmployeeDataSheetHtml } from '../lib/employee-data-sheet'
 import { DEFAULT_EMPLOYMENT_TYPE, resolveEmploymentType } from '../lib/employment-type'
 import { logError } from '../lib/logger'
+import {
+  changesContact,
+  refuseLoginAction,
+  resolveLoginRole,
+  resolveLoginRoles,
+} from '../lib/login-guard'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { normalizeEmail } from '../lib/normalize-email'
 import { hashPassword } from '../lib/password'
@@ -42,12 +49,23 @@ import { checkPasswordPolicy } from '../lib/password-policy'
 import { renderHtmlToPdf } from '../lib/pdf-render'
 import { isUniqueViolation, uniqueViolationOf } from '../lib/pg-errors'
 import { sendPushToUsers } from '../lib/push'
-import { checkPermission, getCurrentUser, isAdminUser } from '../lib/rbac'
+import { checkPermission, getCurrentUser, invalidateSessionCache, isAdminUser } from '../lib/rbac'
+import { denyUnless } from '../lib/route-access'
 import { sendSMS } from '../lib/sms'
 import { nextStaffId } from '../lib/staff-id'
 import { syncPersonalChildRecords } from '../lib/staff-personal-sync'
-import { revokeAllStaffDevices } from '../lib/staff-trusted-device'
+import { setStaffStatus, softDeleteStaff } from '../lib/staff-status'
+import { revokeTrustedDevicesOfLogin } from '../lib/staff-trusted-device'
 import type { HonoEnv } from '../lib/types'
+import {
+  CURRENT_SESSION_UNKNOWN_ERROR,
+  countLiveSessions,
+  findUserSession,
+  getCurrentSessionId,
+  listUserSessions,
+  revokeOtherSessions,
+  revokeUserSession,
+} from '../lib/user-sessions'
 import { formatPhoneNumber } from '../lib/utils/phone'
 import { PermissionEngine } from '../rbac/engine/PermissionEngine'
 import { checkLeaveWithinBalance, type LeaveBalanceCheck } from './staff-attendance'
@@ -83,6 +101,36 @@ function validateProfileImagePayload(value: unknown): string | null {
     return 'profileImage payload too large'
   }
   return null
+}
+
+/**
+ * The staff record's login and the role it is judged by when someone acts on it (OQ-5a;
+ * lib/login-guard.ts: its RBAC role, `admin` when Better Auth's own role column says so, and a role
+ * HR may not manage for a login with no role that an Administrator gave extras). Null when there is
+ * no such record; a record with no login has `userId: null` and no role.
+ */
+async function loginOwner(db: DB, staffRecordId: string) {
+  const [row] = await db
+    .select({
+      staffId: staff.id,
+      fullName: staff.fullName,
+      userId: staff.userId,
+      roleId: user.roleId,
+      baRole: user.role,
+    })
+    .from(staff)
+    .leftJoin(user, eq(user.id, staff.userId))
+    .where(eq(staff.id, staffRecordId))
+    .limit(1)
+  if (!row) return null
+  return {
+    staffId: row.staffId,
+    fullName: row.fullName,
+    userId: row.userId,
+    role: row.userId
+      ? await resolveLoginRole(db, { id: row.userId, roleId: row.roleId, role: row.baRole })
+      : null,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -351,9 +399,20 @@ app.get('/', async (c) => {
     // PR-14 — project the auth user's role onto the staff row so the staff
     // list datatable surfaces it (it used to be undefined → always rendered
     // as "Unassigned" even when the user did have a role).
+    // The role each login is judged by when someone acts on it (lib/login-guard.ts): Better Auth's
+    // admin counts, and so do the extras an Administrator gave a login with no role.
+    const loginRoles = await resolveLoginRoles(
+      db,
+      rawData.flatMap((s) =>
+        s.userId && s.authUser
+          ? [{ id: s.userId, roleId: s.authUser.roleId, role: s.authUser.role }]
+          : []
+      )
+    )
     const data = rawData.map((s) => ({
       ...s,
       role: s.authUser?.roleId ?? null,
+      loginRole: s.userId ? (loginRoles.get(s.userId) ?? null) : null,
       banned: s.authUser?.banned ?? false,
     }))
 
@@ -402,6 +461,15 @@ app.get('/:id{[0-9a-fA-F-]{36}}', async (c) => {
     const data = {
       ...raw,
       role: raw.authUser?.roleId ?? null,
+      // The role the login is judged by when someone acts on it (lib/login-guard.ts).
+      loginRole:
+        raw.userId && raw.authUser
+          ? await resolveLoginRole(db, {
+              id: raw.userId,
+              roleId: raw.authUser.roleId,
+              role: raw.authUser.role,
+            })
+          : null,
       banned: raw.authUser?.banned ?? false,
     }
     return c.json({ success: true, data })
@@ -444,9 +512,10 @@ app.post('/', async (c) => {
     if (!EMAIL_RE.test(email)) {
       return c.json({ error: 'Invalid email address' }, 400)
     }
-    if (typeof body.defaultPassword !== 'string' || body.defaultPassword.length < 10) {
-      return c.json({ error: 'Password must be at least 10 characters' }, 400)
-    }
+    // The one password rule (lib/password-policy.ts), told the address so the password cannot
+    // contain it.
+    const policy = checkPasswordPolicy(body.defaultPassword, email)
+    if (!policy.ok) return c.json({ error: policy.error }, 400)
     const profileImageErr = validateProfileImagePayload(body.profileImage)
     if (profileImageErr) return c.json({ error: profileImageErr }, 400)
 
@@ -995,6 +1064,7 @@ app.patch('/:id{[0-9a-fA-F-]{36}}', async (c) => {
         email: staff.email,
         phone: staff.phone,
         userId: staff.userId,
+        status: staff.status,
         isClinicalPractitioner: staff.isClinicalPractitioner,
         isExternal: staff.isExternal,
         specialistId: staff.specialistId,
@@ -1006,6 +1076,50 @@ app.patch('/:id{[0-9a-fA-F-]{36}}', async (c) => {
       .where(eq(staff.id, id))
       .limit(1)
     if (!before) return c.json({ error: 'Staff member not found' }, 404)
+
+    // sec-1 — the phone number and the e-mail on a record that has a login are how that person
+    // signs in and recovers their password ("Forgot password?" texts a code to the number on this
+    // record), so changing either is taking the login over. It follows the same rule as resetting
+    // the password: an HR Administrator may do it only for the people whose role they may manage,
+    // and always on their own record. A value an editor merely sends back unchanged is no change.
+    // Checked before anything is written; the rest of the profile is not affected.
+    if (before.userId && before.userId !== authUser.id && changesContact(data, before)) {
+      const refusal = await refuseLoginAction(db, {
+        callerId: authUser.id,
+        callerIsAdministrator: isAdminUser(authUser),
+        targetUserId: before.userId,
+        action: 'changeContact',
+      })
+      if (refusal) return c.json(refusal.body, refusal.status)
+    }
+
+    // The status is not written with the rest of the profile: a change of it goes through
+    // lib/staff-status.ts below, which keeps the person's login in step (Task 4.8). A status of
+    // null (the schema allows nullish, for an editor echoing fields) is no change — the column
+    // cannot hold it.
+    const newStatus: StaffStatus | null =
+      typeof data.status === 'string' && data.status !== before.status
+        ? (data.status as StaffStatus)
+        : null
+    delete data.status
+
+    if (newStatus && before.userId) {
+      // Task 4.8 — deactivating or suspending suspends the login: nobody may do it to their own
+      // account, or the only Administrator could lock themself out with nobody left to undo it.
+      // Reactivating your own record is not refused.
+      // OQ-5a — deactivating signs the person out everywhere and suspends their login, and
+      // reactivating lets them back in: a change of status follows the same rule as a sign-out. An
+      // HR Administrator may change it only for people whose role they may manage. Checked before
+      // anything is written; the rest of the profile is not affected.
+      const refusal = await refuseLoginAction(db, {
+        callerId: authUser.id,
+        callerIsAdministrator: isAdminUser(authUser),
+        targetUserId: before.userId,
+        action: 'changeStatus',
+        ownAccount: newStatus !== 'active' ? OWN_ACCOUNT_REFUSALS.changeStatus : undefined,
+      })
+      if (refusal) return c.json(refusal.body, refusal.status)
+    }
 
     // Keep isExternal + staffType in sync at the application layer when only
     // one is sent (the DB CHECK constraint enforces this; we just make it
@@ -1067,17 +1181,21 @@ app.patch('/:id{[0-9a-fA-F-]{36}}', async (c) => {
 
     data.updatedAt = new Date()
 
-    const [updated] = await db.update(staff).set(data).where(eq(staff.id, id)).returning()
+    // A change of status goes through lib/staff-status.ts, in the same transaction as the rest of
+    // the profile: deactivating or suspending suspends the login (a password sign-in to the portal
+    // or the HR app is refused until reactivation), ends the trust of the phones of every staff
+    // record of the login and every session; reactivating lifts only that suspension, and only
+    // when nothing else still holds it. This used to end the sessions and one record's phones and
+    // leave the login open, so a deactivated person signed straight back in.
+    const { updated, statusChange } = await db.transaction(async (tx) => {
+      const statusChange = newStatus ? await setStaffStatus(tx, id, newStatus) : null
+      const [updated] = await tx.update(staff).set(data).where(eq(staff.id, id)).returning()
+      return { updated, statusChange }
+    })
+    // Again once committed: a request read between the revocation and the commit could have put an
+    // ended session back in the cross-request cache.
+    if (statusChange) invalidateSessionCache()
     if (!updated) return c.json({ error: 'Staff member not found' }, 404)
-
-    // Deactivating/suspending a staffer signs them out everywhere and drops
-    // device trust. This used to revoke `staff_sessions` only, so a deactivated
-    // doctor or receptionist kept their portal (Better Auth) session — the
-    // comment claimed otherwise. revokeAllSessionsForUser covers both.
-    if (data.status === 'inactive' || data.status === 'suspended') {
-      if (updated.userId) await revokeAllSessionsForUser(db, updated.userId)
-      await revokeAllStaffDevices(db, id)
-    }
 
     // ── Specialist-row side-effect (Phase 5D) ──────────────────────────────
     // When `isClinicalPractitioner` flips on, create a specialist row (if
@@ -1200,10 +1318,20 @@ app.patch('/:id{[0-9a-fA-F-]{36}}', async (c) => {
       // every SSNIT / TIN / Ghana Card / bank account number a staffer ever had
       // was sitting in the audit table in the clear — a log of exactly the data
       // the payroll:update gate above exists to protect.
-      changes: redactForAudit(data),
+      changes: {
+        ...redactForAudit(data),
+        // The status, and what it did to the person's login.
+        ...(statusChange ? { status: statusChange.status, login: statusChange.login } : {}),
+      },
     })
 
-    return c.json({ success: true, data: updated })
+    // `login`, only for a change of status: what it did to the person's sign-in, for the screen to
+    // say (lib/login-suspension.ts, LoginOutcome).
+    return c.json({
+      success: true,
+      data: updated,
+      ...(statusChange ? { login: statusChange.login } : {}),
+    })
   } catch (_error: unknown) {
     return c.json({ error: 'Failed to update staff member' }, 500)
   }
@@ -1225,20 +1353,34 @@ app.delete('/:id{[0-9a-fA-F-]{36}}', async (c) => {
     if (!staffMember) return c.json({ error: 'Not found' }, 404)
     if (staffMember.deletedAt) return c.json({ error: 'Already deleted' }, 410)
 
-    // Soft delete. A hard `db.delete(staff)` cascades into documents,
-    // requests, performance scores, attendance, payslips, training progress
-    // (all FK ON DELETE CASCADE) — irreversible. Mark deleted instead and
-    // let list/find endpoints filter on `deletedAt`.
-    const now = new Date()
-    await db
-      .update(staff)
-      .set({ deletedAt: now, deletedById: authUser.id, status: 'inactive', updatedAt: now })
-      .where(eq(staff.id, id))
+    // Task 4.8 — deleting suspends the login: nobody may do it to their own account (this record,
+    // or any record whose login is theirs). OQ-5a — it signs the person out everywhere: the same
+    // rule as a sign-out. Both are checked before anything is written.
+    if (staffMember.userId) {
+      const refusal = await refuseLoginAction(db, {
+        callerId: authUser.id,
+        callerIsAdministrator: isAdminUser(authUser),
+        targetUserId: staffMember.userId,
+        action: 'delete',
+        ownAccount: OWN_ACCOUNT_REFUSALS.delete,
+      })
+      if (refusal) return c.json(refusal.body, refusal.status)
+    }
 
-    // Revoke every live session + device trust so a deleted staffer can't keep
-    // using the app — portal (Better Auth) as well as phone+OTP.
-    if (staffMember.userId) await revokeAllSessionsForUser(db, staffMember.userId)
-    await revokeAllStaffDevices(db, id)
+    // Why, if the caller says (the HR app asks): kept in the audit entry.
+    const body = (await c.req.json().catch(() => null)) as { reason?: unknown } | null
+    const reason = typeof body?.reason === 'string' ? body.reason.trim().slice(0, 500) : ''
+
+    // Soft delete (lib/staff-status.ts). A hard `db.delete(staff)` cascades into documents,
+    // requests, performance scores, attendance, payslips, training progress (all FK ON DELETE
+    // CASCADE) — irreversible. The record is marked deleted, and its login is cut off in the same
+    // transaction: suspended (it used to stay open, so a deleted person could sign straight back in
+    // to the portal or the HR app), the trust of the phones of every staff record of the login
+    // ended, then every session.
+    const result = await softDeleteStaff(db, id, authUser.id)
+    // Again once committed (see the status change above).
+    invalidateSessionCache()
+    if (!result) return c.json({ error: 'Not found' }, 404)
 
     c.set('skipAudit', true)
     await createAuditLog(db, {
@@ -1247,9 +1389,11 @@ app.delete('/:id{[0-9a-fA-F-]{36}}', async (c) => {
       module: 'staff',
       entityId: id,
       entityName: staffMember.fullName,
+      changes: { login: result.login },
+      reason: reason || null,
     })
 
-    return c.json({ success: true })
+    return c.json({ success: true, login: result.login })
   } catch (_error: unknown) {
     return c.json({ error: 'Failed to delete staff member' }, 500)
   }
@@ -1281,82 +1425,217 @@ app.get('/:id{[0-9a-fA-F-]{36}}/documents', async (c) => {
   }
 })
 
+// ---------------------------------------------------------------------------
+// Sessions — where this person is signed in, and signing them out (P1-25)
+// ---------------------------------------------------------------------------
+//
+// Every sign-in is a Better Auth `session` row (lib/user-sessions.ts), stamped with its app since
+// migration 0237. The tab used to read the legacy `staff_sessions` table, which no flow writes any
+// more, so it was empty for everyone.
+//
+// Who may sign whom out is the owner's answer to OQ-5a (`canManageSessionsOf`, @denel/rbac): an
+// Administrator anyone; an HR Administrator only Staff, Receptionist, Lab Technician or no-role
+// people. "Administrator" is the reset-password test (`isAdminUser`). Nobody ends the session they
+// are using here (they sign out from their menu), and "everywhere" for yourself keeps it.
+
+/** The portal and the HR app only: the Team app has no staff page. */
+const SESSIONS_READ = { apps: ['portal', 'hr'], anyOf: [[MODULE, ACTIONS.READ]] } as const
+const SESSIONS_END = { apps: ['portal', 'hr'], anyOf: [[MODULE, ACTIONS.UPDATE]] } as const
+
+/** Refusals the HR tab shows as they are (it reads `code`). */
+const NOT_ALLOWED_TO_SEE = "You are not allowed to see this person's devices."
+const NOT_ALLOWED_TO_SIGN_OUT = 'You are not allowed to sign people out.'
+
 /**
- * GET /:id/sessions — active Team-app (staff PWA) login sessions for this staff.
- * Reads the custom `staff_sessions` store (phone+OTP logins), scoped to the
- * staff's linked user account. Returns only non-expired sessions, newest-used
- * first. HR uses this to see where a staff is signed in and revoke a device.
+ * GET /:id/sessions — the devices this person is signed in on: `{ id, app, userAgent, ipAddress,
+ * createdAt, lastActiveAt, expiresAt, isCurrent }[]` (the 200 most recently active), never the
+ * token. `isCurrent` marks the caller's own session when they look at their own record. For someone
+ * the caller may not sign out (`canManageSessionsOf`), the devices are listed without their network
+ * address (review M3) — except on the caller's own record: a person always sees their own (Task 4.8;
+ * an HR Administrator may not sign themself out from here, but their addresses are theirs).
  */
 app.get('/:id{[0-9a-fA-F-]{36}}/sessions', async (c) => {
   const authUser = await getCurrentUser(c)
   if (!authUser) return c.json({ error: 'Not authenticated' }, 401)
-  if (!(await checkPermission(c, authUser.id, MODULE as string, ACTIONS.READ as string)))
-    return c.json({ error: 'Unauthorized' }, 403)
+  if (await denyUnless(c, authUser.id, SESSIONS_READ)) {
+    return c.json({ error: NOT_ALLOWED_TO_SEE, code: 'NOT_ALLOWED' }, 403)
+  }
 
-  const staffId = c.req.param('id')
-  const db = getDb(process.env.DATABASE_URL!)
   try {
-    const staffRow = await db.query.staff.findFirst({
-      where: eq(staff.id, staffId),
-      columns: { userId: true },
-    })
-    // No linked user account → no Team-app sessions are possible.
-    if (!staffRow?.userId) return c.json({ success: true, data: [] })
+    const db = getDb(process.env.DATABASE_URL as string)
+    const owner = await loginOwner(db, c.req.param('id'))
+    if (!owner) return c.json({ error: 'Staff member not found' }, 404)
+    // No login, no sessions.
+    if (!owner.userId) return c.json({ success: true, data: [] })
 
-    const sessions = await db
-      .select({
-        id: staffSessions.id,
-        userAgent: staffSessions.userAgent,
-        ipAddress: staffSessions.ipAddress,
-        lastUsedAt: staffSessions.lastUsedAt,
-        createdAt: staffSessions.createdAt,
-        expiresAt: staffSessions.expiresAt,
-      })
-      .from(staffSessions)
-      .where(
-        and(eq(staffSessions.userId, staffRow.userId), gt(staffSessions.expiresAt, new Date()))
-      )
-      .orderBy(desc(staffSessions.lastUsedAt))
-    return c.json({ success: true, data: sessions })
-  } catch (_error: unknown) {
-    return c.json({ error: 'Failed to fetch sessions' }, 500)
+    const viewingSelf = owner.userId === authUser.id
+    const currentSessionId = viewingSelf ? await getCurrentSessionId(c) : null
+    const sessions = await listUserSessions(db, owner.userId, currentSessionId)
+    const data =
+      viewingSelf || canManageSessionsOf(isAdminUser(authUser), owner.role)
+        ? sessions
+        : sessions.map((session) => ({ ...session, ipAddress: null }))
+    return c.json({ success: true, data })
+  } catch (error: unknown) {
+    logError(error, { context: '[staff] list sessions' })
+    return c.json({ error: 'Could not load the signed-in devices.' }, 500)
   }
 })
 
 /**
- * DELETE /:id/sessions/:sessionId — revoke one Team-app session (sign that
- * device out). Scoped to the staff's own user so an id from another user can't
- * be revoked through this staff's route.
+ * DELETE /:id/sessions/:sessionId — sign one device out. The id must be one of THIS person's
+ * sessions (found by its id and their own user id); any other id answers 404. A Team-app session,
+ * or one whose app was never recorded, also ends the trust of the phones of every staff record of
+ * the login: a trusted device signs straight back in with no text code
+ * (lib/staff-trusted-device.ts). The trust goes first, then the session, in one transaction.
  */
-app.delete('/:id{[0-9a-fA-F-]{36}}/sessions/:sessionId{[0-9a-fA-F-]{36}}', async (c) => {
+app.delete('/:id{[0-9a-fA-F-]{36}}/sessions/:sessionId{[A-Za-z0-9_-]{16,64}}', async (c) => {
   const authUser = await getCurrentUser(c)
   if (!authUser) return c.json({ error: 'Not authenticated' }, 401)
-  if (!(await checkPermission(c, authUser.id, MODULE as string, ACTIONS.UPDATE as string)))
-    return c.json({ error: 'Unauthorized' }, 403)
+  if (await denyUnless(c, authUser.id, SESSIONS_END)) {
+    return c.json({ error: NOT_ALLOWED_TO_SIGN_OUT, code: 'NOT_ALLOWED' }, 403)
+  }
 
-  const staffId = c.req.param('id')
   const sessionId = c.req.param('sessionId')
-  const db = getDb(process.env.DATABASE_URL!)
   try {
-    const staffRow = await db.query.staff.findFirst({
-      where: eq(staff.id, staffId),
-      columns: { userId: true },
-    })
-    if (!staffRow?.userId) return c.json({ error: 'Staff has no linked account' }, 404)
+    const db = getDb(process.env.DATABASE_URL as string)
+    const owner = await loginOwner(db, c.req.param('id'))
+    if (!owner) return c.json({ error: 'Staff member not found' }, 404)
+    const userId = owner.userId
+    if (!userId) {
+      return c.json(
+        { error: 'This staff member has no login, so there is nothing to sign out.' },
+        404
+      )
+    }
+    if (!canManageSessionsOf(isAdminUser(authUser), owner.role)) {
+      return c.json({ error: LOGIN_ACTION_REFUSALS.signOut, code: 'ADMINISTRATOR_ONLY' }, 403)
+    }
 
-    await db
-      .delete(staffSessions)
-      .where(and(eq(staffSessions.id, sessionId), eq(staffSessions.userId, staffRow.userId)))
+    // Your own record: never the session you are using, and not at all if it cannot be told.
+    if (userId === authUser.id) {
+      const current = await getCurrentSessionId(c)
+      if (!current)
+        return c.json(
+          { error: CURRENT_SESSION_UNKNOWN_ERROR, code: 'CURRENT_SESSION_UNKNOWN' },
+          409
+        )
+      if (current === sessionId) {
+        return c.json(
+          {
+            error: 'This is the session you are using now. To end it, sign out from your menu.',
+            code: 'CURRENT_SESSION',
+          },
+          400
+        )
+      }
+    }
+
+    // Review M1: the phones' trust ends before the session, in the same transaction, so a trusted
+    // phone told its session has ended finds no trust left to sign straight back in with, and a
+    // failure leaves both as they were.
+    const ended = await db.transaction(async (tx) => {
+      const target = await findUserSession(tx, userId, sessionId)
+      if (!target) return null
+      const trustedDevicesCleared = target.app === 'pwa' || target.app === null
+      if (trustedDevicesCleared) await revokeTrustedDevicesOfLogin(tx, userId)
+      const gone = await revokeUserSession(tx, userId, sessionId)
+      return gone ? { ...gone, trustedDevicesCleared } : null
+    })
+    // Again once committed: a request read between the delete and the commit could have put the
+    // ended session back in the cross-request cache.
+    invalidateSessionCache()
+    if (!ended) {
+      return c.json({ error: 'That session was not found. It may have ended already.' }, 404)
+    }
+
+    c.set('skipAudit', true)
     await createAuditLog(db, {
       userId: authUser.id,
       action: 'revoke_staff_session',
       module: 'staff',
-      entityId: staffId,
-      changes: { sessionId },
+      entityId: owner.staffId,
+      entityName: owner.fullName,
+      changes: {
+        sessionId: ended.id,
+        app: ended.app,
+        trustedDevicesCleared: ended.trustedDevicesCleared,
+      },
     })
-    return c.json({ success: true })
-  } catch (_error: unknown) {
-    return c.json({ error: 'Failed to revoke session' }, 500)
+    return c.json({
+      success: true,
+      data: { app: ended.app, trustedDevicesCleared: ended.trustedDevicesCleared },
+    })
+  } catch (error: unknown) {
+    logError(error, { context: '[staff] revoke session' })
+    return c.json({ error: 'Could not sign that device out. Try again.' }, 500)
+  }
+})
+
+/**
+ * DELETE /:id/sessions — sign out everywhere: the trust of the phones of every staff record of the
+ * login, then every session of the person (Better Auth rows, the legacy staff sessions, the kiosk
+ * operator tokens), in one transaction. On your own record the session you are using is kept.
+ */
+app.delete('/:id{[0-9a-fA-F-]{36}}/sessions', async (c) => {
+  const authUser = await getCurrentUser(c)
+  if (!authUser) return c.json({ error: 'Not authenticated' }, 401)
+  if (await denyUnless(c, authUser.id, SESSIONS_END)) {
+    return c.json({ error: NOT_ALLOWED_TO_SIGN_OUT, code: 'NOT_ALLOWED' }, 403)
+  }
+
+  try {
+    const db = getDb(process.env.DATABASE_URL as string)
+    const owner = await loginOwner(db, c.req.param('id'))
+    if (!owner) return c.json({ error: 'Staff member not found' }, 404)
+    const userId = owner.userId
+    if (!userId) {
+      return c.json(
+        { error: 'This staff member has no login, so there is nothing to sign out.' },
+        404
+      )
+    }
+    if (!canManageSessionsOf(isAdminUser(authUser), owner.role)) {
+      return c.json({ error: LOGIN_ACTION_REFUSALS.signOut, code: 'ADMINISTRATOR_ONLY' }, 403)
+    }
+
+    // Your own record keeps the session you are using; not at all if it cannot be told.
+    let keep: string | null = null
+    if (userId === authUser.id) {
+      keep = await getCurrentSessionId(c)
+      if (!keep)
+        return c.json(
+          { error: CURRENT_SESSION_UNKNOWN_ERROR, code: 'CURRENT_SESSION_UNKNOWN' },
+          409
+        )
+    }
+    const keepSessionId = keep
+
+    // Review M1/M2: the trust of every phone of the login first, then the sessions, together.
+    const sessionsEnded = await db.transaction(async (tx) => {
+      await revokeTrustedDevicesOfLogin(tx, userId)
+      if (keepSessionId) return revokeOtherSessions(tx, userId, keepSessionId)
+      const live = await countLiveSessions(tx, userId)
+      await revokeAllSessionsForUser(tx, userId)
+      return live
+    })
+    // Again once committed (see the single sign-out above).
+    invalidateSessionCache()
+    const keptCurrentSession = keepSessionId !== null
+
+    c.set('skipAudit', true)
+    await createAuditLog(db, {
+      userId: authUser.id,
+      action: 'revoke_staff_sessions_all',
+      module: 'staff',
+      entityId: owner.staffId,
+      entityName: owner.fullName,
+      changes: { sessionsEnded, keptCurrentSession, trustedDevicesCleared: true },
+    })
+    return c.json({ success: true, data: { sessionsEnded, keptCurrentSession } })
+  } catch (error: unknown) {
+    logError(error, { context: '[staff] sign out everywhere' })
+    return c.json({ error: 'Could not sign this person out everywhere. Try again.' }, 500)
   }
 })
 
@@ -1780,7 +2059,7 @@ app.patch('/requests/:id/review', async (c) => {
  * has an auth account. Used to recover staff who were created with a temporary
  * password the admin never saw, or to issue a fresh credential out-of-band.
  *
- * Body: { newPassword: string (≥10 chars) }
+ * Body: { newPassword: string } — it must meet the one password rule (lib/password-policy.ts).
  * Side effect: marks isFirstLogin=true so the staff is forced to change it on
  * next login.
  */
@@ -1795,10 +2074,6 @@ app.post('/:id{[0-9a-fA-F-]{36}}/reset-password', async (c) => {
     const staffRecordId = c.req.param('id')
     const body = await c.req.json().catch(() => ({}))
     const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
-    const policy = checkPasswordPolicy(newPassword)
-    if (!policy.ok) {
-      return c.json({ error: policy.error }, 400)
-    }
 
     const db = getDb(process.env.DATABASE_URL!)
     const [staffRecord] = await db.select().from(staff).where(eq(staff.id, staffRecordId)).limit(1)
@@ -1811,13 +2086,28 @@ app.post('/:id{[0-9a-fA-F-]{36}}/reset-password', async (c) => {
     // password for an ADMINISTRATOR's login and then sign in as them. Only an
     // administrator can reset an administrator's password.
     const [targetLogin] = await db
-      .select({ roleId: user.roleId })
+      .select({ roleId: user.roleId, role: user.role, email: user.email })
       .from(user)
       .where(eq(user.id, staffRecord.userId))
       .limit(1)
     if (isAdminUser(targetLogin) && !isAdminUser(authUser)) {
       return c.json({ error: "Only an administrator can reset an administrator's password." }, 403)
     }
+    // OQ-5a — a password the caller sets is a password the caller knows: it signs the person out
+    // and hands over the login. So it follows the same rule as a sign-out: an HR Administrator may
+    // reset only the people whose role they may manage (not a Doctor, another HR Administrator or
+    // an External Trainer, nor a login Better Auth's own role column makes an administrator).
+    const refusal = await refuseLoginAction(db, {
+      callerId: authUser.id,
+      callerIsAdministrator: isAdminUser(authUser),
+      targetUserId: staffRecord.userId,
+      action: 'resetPassword',
+    })
+    if (refusal) return c.json(refusal.body, refusal.status)
+
+    // The one password rule, told whose login it is so the password cannot contain their address.
+    const policy = checkPasswordPolicy(newPassword, targetLogin?.email)
+    if (!policy.ok) return c.json({ error: policy.error }, 400)
 
     const hashedPw = await hashPassword(newPassword)
     const [existingCred] = await db
@@ -1912,11 +2202,48 @@ app.post('/:id{[0-9a-fA-F-]{36}}/setup-credentials', async (c) => {
       .limit(1)
 
     if (existingUser) {
-      // Link this existing user to the staff record instead of creating a new one
-      await db
-        .update(staff)
-        .set({ userId: existingUser.id, updatedAt: new Date() })
-        .where(eq(staff.id, staffRecordId))
+      // sec-1, the sibling door — linking this record to an EXISTING login makes that login the
+      // record's, and the record's phone number is what "Forgot password?" texts: an HR
+      // Administrator could set the record's e-mail to an Administrator's, link it, then plant a
+      // phone number. So the login's owner must be someone the caller may manage, as for a reset.
+      const refusal = await refuseLoginAction(db, {
+        callerId: authUser.id,
+        callerIsAdministrator: isAdminUser(authUser),
+        targetUserId: existingUser.id,
+        action: 'linkLogin',
+      })
+      if (refusal) return c.json(refusal.body, refusal.status)
+
+      // Link this existing user to the staff record instead of creating a new one — unless the
+      // login already belongs to another staff record. Its row is locked, so two requests cannot
+      // both claim it.
+      const linked = await db.transaction(async (tx) => {
+        await tx
+          .select({ id: user.id })
+          .from(user)
+          .where(eq(user.id, existingUser.id))
+          .for('update')
+        const [owner] = await tx
+          .select({ id: staff.id })
+          .from(staff)
+          .where(and(eq(staff.userId, existingUser.id), ne(staff.id, staffRecordId)))
+          .limit(1)
+        if (owner) return false
+        await tx
+          .update(staff)
+          .set({ userId: existingUser.id, updatedAt: new Date() })
+          .where(eq(staff.id, staffRecordId))
+        return true
+      })
+      if (!linked) {
+        return c.json(
+          {
+            error: 'That login already belongs to another staff record.',
+            code: 'LOGIN_ALREADY_LINKED',
+          },
+          409
+        )
+      }
       c.set('skipAudit', true)
       await createAuditLog(db, {
         userId: authUser.id,
@@ -1929,19 +2256,12 @@ app.post('/:id{[0-9a-fA-F-]{36}}/setup-credentials', async (c) => {
       return c.json({ success: true, linked: true, message: 'Linked to existing user account' })
     }
 
-    // SECURITY: require an explicit, strong password from the admin. We no
-    // longer fall back to phone number / zeros, and we never echo the
-    // password back in the response body.
+    // SECURITY: require an explicit password from the admin that meets the one password rule
+    // (lib/password-policy.ts). We no longer fall back to phone number / zeros, and we never
+    // echo the password back in the response body.
     const defaultPassword = typeof body.defaultPassword === 'string' ? body.defaultPassword : ''
-    if (defaultPassword.length < 10) {
-      return c.json(
-        {
-          error:
-            'defaultPassword is required and must be at least 10 characters. The admin sets it once and shares it with the staff out-of-band; staff is required to change it on first login.',
-        },
-        400
-      )
-    }
+    const policy = checkPasswordPolicy(defaultPassword, loginEmail)
+    if (!policy.ok) return c.json({ error: policy.error }, 400)
 
     const now = new Date()
     const newUserId = crypto.randomUUID()

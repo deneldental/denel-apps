@@ -3,6 +3,7 @@ import { env } from '../config/env'
 import { type DB, getDb } from '../db'
 import { auditLogs } from '../db/schema'
 import { logError } from './logger'
+import { clientIp } from './rate-limiter'
 import { getCurrentUser } from './rbac'
 import type { HonoEnv } from './types'
 
@@ -253,7 +254,10 @@ export const auditMiddleware = (): MiddlewareHandler<HonoEnv> => {
           if (method === 'DELETE') action = 'delete'
 
           // Additional context
-          const ipAddress = c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip')
+          // What the trusted proxy reports (audit sec-14) — never x-forwarded-for, which a caller
+          // can write. Until the Cloudflare Tunnel is live and TRUSTED_IP_MODE=enforce, the proxy's
+          // own header is still the caller's to set (project-docs/api-edge-topology.md).
+          const ipAddress = clientIp(c)
           const userAgent = c.req.header('user-agent')
 
           // If it's a POST to /api/auth/login etc, we might handle it differently but Better Auth is complex.

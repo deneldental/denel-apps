@@ -98,10 +98,6 @@ export default defineConfig({
           if (id.includes('node_modules/pdf-lib')) {
             return 'vendor-pdf'
           }
-          // xlsx → loaded only on spreadsheet export
-          if (id.includes('node_modules/xlsx')) {
-            return 'vendor-xlsx'
-          }
           // TanStack (Query + Table) in a shared vendor chunk
           if (id.includes('node_modules/@tanstack')) {
             return 'vendor-tanstack'

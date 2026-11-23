@@ -1,3 +1,4 @@
+import { appScopeLabel, BUNDLE_SCOPE_OPTIONS } from '@denel/rbac'
 import { ChevronDown, ChevronRight, Network, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { setBundleParent } from '@/lib/actions/hr-phase2-4'
@@ -243,7 +244,7 @@ export function BundlesSection() {
 
   if (error) {
     return (
-      <div className="rounded-lg border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive">
+      <div className="rounded-lg border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive-text">
         {error}
         <Button variant="link" size="sm" className="ml-2 p-0" onClick={reload}>
           Retry
@@ -273,7 +274,7 @@ export function BundlesSection() {
           <TableHeader>
             <TableRow>
               <TableHead>Bundle</TableHead>
-              <TableHead>Scope</TableHead>
+              <TableHead>App</TableHead>
               <TableHead className="w-[100px]" />
             </TableRow>
           </TableHeader>
@@ -304,9 +305,9 @@ export function BundlesSection() {
                   <TableCell>
                     <Badge
                       variant={bundle.scope === 'all' ? 'secondary' : 'outline'}
-                      className="text-xs capitalize"
+                      className="text-xs"
                     >
-                      {bundle.scope}
+                      {appScopeLabel(bundle.scope)}
                     </Badge>
                   </TableCell>
                   <TableCell>
@@ -379,23 +380,25 @@ export function BundlesSection() {
               </div>
             )}
 
-            {/* Scope */}
+            {/* The app the bundle is for, or all of them */}
             {!editingBundle?.isSystem && (
               <div className="space-y-1.5">
-                <Label>Scope</Label>
+                <Label htmlFor="bundle-app">App</Label>
                 <Select
                   value={editState.scope}
                   onValueChange={(v) =>
                     setEditState((s) => ({ ...s, scope: v as 'portal' | 'pwa' | 'all' }))
                   }
                 >
-                  <SelectTrigger className="w-40">
+                  <SelectTrigger id="bundle-app" className="w-40">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="portal">Portal</SelectItem>
-                    <SelectItem value="pwa">PWA</SelectItem>
-                    <SelectItem value="all">All</SelectItem>
+                    {BUNDLE_SCOPE_OPTIONS.map(({ value, label }) => (
+                      <SelectItem key={value} value={value}>
+                        {label}
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>

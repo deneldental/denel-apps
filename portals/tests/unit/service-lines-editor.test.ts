@@ -11,11 +11,14 @@
 import { describe, expect, it } from 'vitest'
 import type { ApplicationScope, ServiceMatrix, ServicePriceCell } from '@/lib/actions/services'
 import {
+  computeServiceLinesTax,
   computeServiceLinesTotal,
   previewServiceLine,
   type ServiceLine,
   serviceLinesNeedSurchargeConfirm,
+  toEstimateLineInput,
 } from '@/shared/components/service-lines-editor'
+import { SERVER_TAX } from './_tax-fixtures'
 
 function makeScope(overrides: Partial<ApplicationScope> = {}): ApplicationScope {
   return {
@@ -494,5 +497,205 @@ describe('serviceLinesNeedSurchargeConfirm', () => {
   it('is false when no line does, and for no lines', () => {
     expect(serviceLinesNeedSurchargeConfirm([fine])).toBe(false)
     expect(serviceLinesNeedSurchargeConfirm([])).toBe(false)
+  })
+})
+
+// Task 8.1 — tax is part of a line's total.
+//
+// A payment for services is an invoice on the server, and the invoice's line total INCLUDES the line's
+// tax (`computeLine`: the line after its surcharge and discount times the service's rate, rounded to the
+// pesewa PER LINE; the invoice total is the sum of its lines). The payment has to equal that total
+// exactly, so the figure on screen has to be the same one. The rate arrives with each catalogue row
+// (`taxRatePct`, worked out on the server), and the preview applies it the way the server does.
+//
+// SERVER_TAX (./_tax-fixtures) holds the figures backend/tests/integration/visit-invoice.test.ts pins for
+// the same lines, in one place for every portal test that needs them. If one of them changes there,
+// change it in that module: the two tests are meant to agree.
+
+describe('previewServiceLine — tax', () => {
+  it('has none for a line with no rate: it comes to what it did before tax was in the total', () => {
+    const p = previewServiceLine(makeLine({ baseAmount: 15000 }))
+    expect(p.taxAmount).toBe(0)
+    expect(p.total).toBe(15000)
+  })
+
+  it('has none at a rate of 0 (an exempt or zero-rated service)', () => {
+    const p = previewServiceLine(makeLine({ baseAmount: 15000, taxRatePct: 0 }))
+    expect(p.taxAmount).toBe(0)
+    expect(p.total).toBe(15000)
+  })
+
+  it('adds the rate to the line: 100.00 at 15% comes to 115.00', () => {
+    const p = previewServiceLine(
+      makeLine({ baseAmount: SERVER_TAX.vat.base, taxRatePct: SERVER_TAX.vat.ratePct })
+    )
+    expect(p.taxAmount).toBe(SERVER_TAX.vat.tax)
+    expect(p.total).toBe(SERVER_TAX.vat.total)
+  })
+
+  it('previews a standard-rated line at exactly the invoice total the server makes of it', () => {
+    const p = previewServiceLine(
+      makeLine({ baseAmount: SERVER_TAX.standard.base, taxRatePct: SERVER_TAX.standard.ratePct })
+    )
+    expect(p.taxAmount).toBe(SERVER_TAX.standard.tax)
+    expect(p.total).toBe(SERVER_TAX.standard.total)
+  })
+
+  it('previews the exempt line the server pins at 160.00 as 160.00, with no tax', () => {
+    const p = previewServiceLine(
+      makeLine({
+        baseAmount: SERVER_TAX.exempt.base,
+        surchargeType: 'percent',
+        surchargeValue: SERVER_TAX.exempt.surchargePct,
+        discountType: 'amount',
+        discountValue: SERVER_TAX.exempt.discountCedis,
+      })
+    )
+    expect(p.total).toBe(SERVER_TAX.exempt.total)
+    expect(p.taxAmount).toBe(0)
+  })
+
+  it('taxes the line AFTER its surcharge and discount', () => {
+    // 150.00 + a 10% surcharge (15.00) − 5.00 = 160.00; 15% of that is 24.00.
+    const p = previewServiceLine(
+      makeLine({
+        baseAmount: 15000,
+        surchargeType: 'percent',
+        surchargeValue: 10,
+        discountType: 'amount',
+        discountValue: 5,
+        taxRatePct: 15,
+      })
+    )
+    expect(p.taxAmount).toBe(2400)
+    expect(p.total).toBe(18400)
+  })
+
+  it('taxes the whole of a stepped line', () => {
+    // 100.00 + 2 × 60.00 = 220.00; 15% of that is 33.00.
+    const matrix = makeMatrix({
+      scope: makeScope({ additionalUnitPriceEnabled: true }),
+      additionalUnitPrice: 6000,
+    })
+    const p = previewServiceLine(
+      makeLine({ baseAmount: 10000, quantity: 3, matrix, taxRatePct: 15 })
+    )
+    expect(p.subtotal).toBe(22000)
+    expect(p.taxAmount).toBe(3300)
+    expect(p.total).toBe(25300)
+  })
+
+  it('rounds the tax of a half pesewa to even, as the server does', () => {
+    // 15% of 10 pesewas is 1.5 and of 30 is 4.5: half to even is 2 and 4 (Math.round would say 2 and 5).
+    const tax = (baseAmount: number) =>
+      previewServiceLine(makeLine({ baseAmount, taxRatePct: 15 })).taxAmount
+    expect(tax(10)).toBe(2)
+    expect(tax(30)).toBe(4)
+  })
+
+  it('adds no tax to a line a discount takes down to nothing', () => {
+    const p = previewServiceLine(
+      makeLine({ baseAmount: 10000, taxRatePct: 15, discountType: 'percent', discountValue: 100 })
+    )
+    expect(p.taxAmount).toBe(0)
+    expect(p.total).toBe(0)
+  })
+
+  it('ignores a rate that is not a positive number, rather than let it change the total', () => {
+    for (const taxRatePct of [Number.NaN, Number.POSITIVE_INFINITY, -5]) {
+      const p = previewServiceLine(makeLine({ baseAmount: 10000, taxRatePct }))
+      expect(p.taxAmount).toBe(0)
+      expect(p.total).toBe(10000)
+    }
+  })
+
+  it('is rounded line by line, so the total is the sum of the lines and not a tax on the sum', () => {
+    // Two lines of 10 pesewas at 15%: the 1.5 rounds to 2 on each line, 4 in all. On the sum it would
+    // be 3.0, and the payment would be a pesewa short of what the server's invoice comes to.
+    const lines = [
+      makeLine({ key: 'a', baseAmount: 10, taxRatePct: 15 }),
+      makeLine({ key: 'b', baseAmount: 10, taxRatePct: 15 }),
+    ]
+    expect(computeServiceLinesTax(lines)).toBe(4)
+    expect(computeServiceLinesTotal(lines)).toBe(24)
+  })
+
+  it('adds up what every line comes to, tax included, when only some lines are taxed', () => {
+    const lines = [
+      makeLine({ key: 'a', baseAmount: SERVER_TAX.vat.base, taxRatePct: SERVER_TAX.vat.ratePct }),
+      makeLine({ key: 'b', baseAmount: 15000 }),
+    ]
+    expect(computeServiceLinesTotal(lines)).toBe(SERVER_TAX.vat.total + 15000)
+    expect(computeServiceLinesTax(lines)).toBe(SERVER_TAX.vat.tax)
+  })
+})
+
+// The body a line sends to the server in the three places that name services: an estimate, a one-time
+// payment (check-in or not) and Create invoice. The doctor's estimate sheet used to build it inline; it is
+// one function now, so the three cannot drift apart. Money in it is pesewas; a percent is a percent.
+describe('toEstimateLineInput — the body a line sends', () => {
+  it('sends the service, one unit and nothing else for a plain line', () => {
+    expect(toEstimateLineInput(makeLine({ serviceId: 'svc-9' }))).toEqual({
+      serviceId: 'svc-9',
+      variantName: null,
+      toothClassId: null,
+      quantity: 1,
+      surcharge: null,
+      discount: null,
+    })
+  })
+
+  it('sends the variant and the tooth class that were chosen', () => {
+    const body = toEstimateLineInput(
+      makeLine({ variantName: 'Standard', toothClassId: 'tc-molar' })
+    )
+    expect(body).toMatchObject({ variantName: 'Standard', toothClassId: 'tc-molar' })
+  })
+
+  it('sends the quantity the application type allows, not the one that was typed', () => {
+    const capped = makeMatrix({ scope: makeScope({ maxQuantity: 4 }) })
+    expect(toEstimateLineInput(makeLine({ matrix: capped, quantity: 9 })).quantity).toBe(4)
+    const once = makeMatrix({ scope: makeScope({ quantityMode: 'single' }) })
+    expect(toEstimateLineInput(makeLine({ matrix: once, quantity: 5 })).quantity).toBe(1)
+  })
+
+  it('sends an amount surcharge in pesewas and a percentage as typed', () => {
+    expect(
+      toEstimateLineInput(makeLine({ surchargeType: 'amount', surchargeValue: 12.5 })).surcharge
+    ).toEqual({ type: 'amount', value: 1250 })
+    expect(
+      toEstimateLineInput(makeLine({ surchargeType: 'percent', surchargeValue: 10 })).surcharge
+    ).toEqual({ type: 'percent', value: 10 })
+  })
+
+  it('sends a discount with its reason, and null for a reason left blank', () => {
+    expect(
+      toEstimateLineInput(
+        makeLine({ discountType: 'amount', discountValue: 5, discountReason: 'VIP' })
+      ).discount
+    ).toEqual({ type: 'amount', value: 500, reason: 'VIP' })
+    expect(
+      toEstimateLineInput(makeLine({ discountType: 'percent', discountValue: 10 })).discount
+    ).toEqual({ type: 'percent', value: 10, reason: null })
+  })
+
+  it('sends null for a surcharge or discount that is nothing: no value, or the type "none"', () => {
+    const body = toEstimateLineInput(
+      makeLine({
+        surchargeType: 'percent',
+        surchargeValue: 0,
+        discountType: 'none',
+        discountValue: 50,
+        discountReason: 'left behind',
+      })
+    )
+    expect(body.surcharge).toBeNull()
+    expect(body.discount).toBeNull()
+  })
+
+  it('never sends the tax: the server works it out from the service, whatever the screen holds', () => {
+    const body = toEstimateLineInput(makeLine({ taxRatePct: 15 }))
+    expect(body).not.toHaveProperty('taxRatePct')
+    expect(body).not.toHaveProperty('taxAmount')
   })
 })

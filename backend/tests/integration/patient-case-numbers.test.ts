@@ -50,6 +50,8 @@ const db = localDb() as DB
 const TAG = `IT case ${Date.now()}`
 
 let patientId = ''
+/** The patients of the six-presses test, one each (see there). */
+const sixPatientIds: string[] = []
 const planIds: string[] = []
 const loginIds: string[] = []
 
@@ -118,6 +120,8 @@ describe.skipIf(skip)('case numbers survive a lost race (F25)', () => {
 
   afterAll(async () => {
     await deleteLoginUsers(db, loginIds)
+    // Their cases go with them.
+    if (sixPatientIds.length) await db.delete(patients).where(inArray(patients.id, sixPatientIds))
     if (!patientId) return
     // cases first (they point at plans), then plans, then the patient
     await db.delete(patientCases).where(eq(patientCases.patientId, patientId))
@@ -181,9 +185,25 @@ describe.skipIf(skip)('case numbers survive a lost race (F25)', () => {
       )
       const cookie = await signInAs(app, email, 'portal')
 
+      // One patient each: "New case" hands a patient's empty case of the day back instead of opening a
+      // second one (Task 8.15, P2-17), so six presses for ONE patient would make one case. The numbers
+      // are still taken from the same table at the same moment, which is what this test is about.
+      for (let i = 0; i < 6; i++) {
+        const [p] = await db
+          .insert(patients)
+          .values({
+            name: `${TAG} six ${i}`,
+            dob: new Date('1990-01-01'),
+            gender: 'other',
+            phone: '0240000062',
+          })
+          .returning({ id: patients.id })
+        sixPatientIds.push(p.id)
+      }
+
       const answers = await Promise.all(
-        Array.from({ length: 6 }, () =>
-          callAs(app, 'portal', cookie, 'POST', '/api/patient-cases', { patientId })
+        sixPatientIds.map((id) =>
+          callAs(app, 'portal', cookie, 'POST', '/api/patient-cases', { patientId: id })
         )
       )
 

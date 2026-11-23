@@ -14,7 +14,7 @@ const TABS = [
   { to: '/access-management/roles', label: 'Roles' },
   { to: '/access-management/bundles', label: 'Bundles' },
   { to: '/access-management/matrix', label: 'Portal Matrix' },
-  { to: '/access-management/pwa-matrix', label: 'PWA Matrix' },
+  { to: '/access-management/pwa-matrix', label: 'Team app Matrix' },
 ]
 
 export function AccessLayout() {

@@ -64,12 +64,6 @@
     {
       "app": "reports",
       "method": "GET",
-      "path": "/api/ortho-consent/template",
-      "reason": "reports/ is outside the current scope (audit §11): no such route exists."
-    },
-    {
-      "app": "reports",
-      "method": "GET",
       "path": "/api/settings/finance-visibility",
       "reason": "reports/ is outside the current scope: finance visibility is not implemented (CLAUDE.md 'Reports visibility'; settings audit D7). Every report is treated as visible."
     },

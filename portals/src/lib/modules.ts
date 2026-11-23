@@ -15,7 +15,9 @@ export {
   MODULES,
   type Module,
   type Permission,
+  ROLE_NAMES,
   ROLES,
   type Role,
+  roleLabel,
   type UserWithRole,
 } from '@denel/rbac'

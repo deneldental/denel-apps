@@ -38,6 +38,14 @@ vi.mock('../../src/lib/payment-service', () => ({
   getPatientsWithCredit: vi.fn(),
   applyCreditToInvoice: vi.fn(),
 }))
+// A payment for services (`lines`) is priced, invoiced and paid by this helper, which has its own tests
+// (visit-invoice, payments-split): the route only hands it the body, so it is replaced like the services
+// it calls.
+vi.mock('../../src/lib/visit-invoice', () => ({
+  invoiceAndPay: vi.fn(),
+  visitInvoiceLinesSchema: { safeParse: vi.fn() },
+  VisitAlreadyInvoicedError: class VisitAlreadyInvoicedError extends Error {},
+}))
 vi.mock('../../src/lib/branding', () => ({ getBranding: vi.fn().mockResolvedValue({}) }))
 vi.mock('../../src/lib/ledger-utils', () => ({ recalculatePlanBalances: vi.fn() }))
 

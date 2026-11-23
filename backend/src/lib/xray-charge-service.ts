@@ -35,9 +35,17 @@
  */
 
 import { computeGhanaTax, Money } from '@denel/utils'
-import { and, asc, eq, gte, lte, sql } from 'drizzle-orm'
+import { and, asc, eq, gte, lte, ne, sql } from 'drizzle-orm'
 import type { DB } from '../db'
-import { accounts, expenses, invoiceLines, invoices, services, xrayRecords } from '../db/schema'
+import {
+  accounts,
+  expenses,
+  invoiceLines,
+  invoices,
+  services,
+  xrayRecords,
+  xrayTypes,
+} from '../db/schema'
 import { resolveChannelAccountId } from './channel-accounts'
 import { FINANCE_ACCOUNTS } from './finance-accounts'
 import { postInOpenPeriod } from './gl-service'
@@ -73,6 +81,8 @@ export interface XrayChargeResult {
   kind: XrayChargeKind
   /** Set when an internal invoice was created. */
   invoiceId?: string
+  /** The number of that invoice, so a screen can name it. */
+  invoiceNumber?: string
   /** Set when a direct (external) receipt was posted to the GL. */
   journalPosted?: boolean
   /** The resolved unit price actually charged (override or catalog). */
@@ -89,9 +99,57 @@ export interface XrayPrice {
 }
 
 /**
+ * Which services price an X-ray type: category `xray`, linked to the type, switched on and approved
+ * (a service waiting for review, or switched off, does not). The Services routes refuse a second one
+ * (`findServicePricingXrayType`), and the price lookup below asks the same question.
+ */
+function pricesXrayType(xrayTypeId: string) {
+  return and(
+    eq(services.category, 'xray'),
+    eq(services.xrayTypeId, xrayTypeId),
+    eq(services.isActive, true),
+    eq(services.status, 'active')
+  )
+}
+
+/**
+ * The active `xray` service that prices an X-ray type, or null when none does. An X-ray type has one
+ * price, so the Services routes (create, edit, approve, restore) refuse to give a second service the
+ * same type; `name` and `typeName` are for the sentence that says so. `exceptServiceId` leaves one
+ * service out of the question (a restore does not count the service being restored).
+ */
+export async function findServicePricingXrayType(
+  db: DB,
+  xrayTypeId: string,
+  exceptServiceId?: string
+): Promise<{ id: string; name: string; typeName: string | null } | null> {
+  const [row] = await db
+    .select({ id: services.id, name: services.name })
+    .from(services)
+    .where(
+      exceptServiceId
+        ? and(pricesXrayType(xrayTypeId), ne(services.id, exceptServiceId))
+        : pricesXrayType(xrayTypeId)
+    )
+    .orderBy(asc(services.createdAt), asc(services.id))
+    .limit(1)
+  if (!row) return null
+  const [type] = await db
+    .select({ displayName: xrayTypes.displayName })
+    .from(xrayTypes)
+    .where(eq(xrayTypes.id, xrayTypeId))
+    .limit(1)
+  return { ...row, typeName: type?.displayName ?? null }
+}
+
+/**
  * Resolve the active `xray` catalog price for an X-ray type. Returns null when
  * the type is unpriced (no active xray service points at it) — the caller then
  * treats the charge as a no-op (non-blocking).
+ *
+ * A type should have ONE such service (the Services routes refuse a second); where older data or two
+ * administrators acting at once left two, the oldest is the price (then the lowest id), so the figure
+ * does not change from one call to the next. `getXrayDailySummary` picks the same row.
  */
 export async function resolveXrayPrice(
   db: DB,
@@ -106,14 +164,8 @@ export async function resolveXrayPrice(
       taxStatus: services.taxStatus,
     })
     .from(services)
-    .where(
-      and(
-        eq(services.category, 'xray'),
-        eq(services.xrayTypeId, xrayTypeId),
-        eq(services.isActive, true),
-        eq(services.status, 'active')
-      )
-    )
+    .where(pricesXrayType(xrayTypeId))
+    .orderBy(asc(services.createdAt), asc(services.id))
     .limit(1)
   if (!row) return null
   return {
@@ -237,7 +289,7 @@ async function chargeInternal(
   })
 
   try {
-    const invoiceId = await db.transaction(async (tx) => {
+    const { invoiceId, invoiceNumber } = await db.transaction(async (tx) => {
       const invoiceNumber = await generateInvoiceNumber(tx)
       const [invoice] = await tx
         .insert(invoices)
@@ -279,9 +331,9 @@ async function chargeInternal(
       })
 
       await issueInvoice(tx, invoice.id, args.userId, { entryDate: args.entryDate })
-      return invoice.id
+      return { invoiceId: invoice.id, invoiceNumber }
     })
-    return { charged: true, kind: 'invoice', invoiceId, amount: args.amount }
+    return { charged: true, kind: 'invoice', invoiceId, invoiceNumber, amount: args.amount }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e).toLowerCase()
     if (msg.includes('period') || msg.includes('closed')) {
@@ -428,7 +480,7 @@ export async function getXrayDailySummary(db: DB, date: Date): Promise<ModuleSum
       )
     )
     .where(and(gte(xrayRecords.uploadedAt, dayStart), lte(xrayRecords.uploadedAt, dayEnd)))
-    .orderBy(xrayRecords.id, asc(services.createdAt))
+    .orderBy(xrayRecords.id, asc(services.createdAt), asc(services.id))
 
   let internalCount = 0
   let externalCount = 0

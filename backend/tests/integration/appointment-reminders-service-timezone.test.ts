@@ -69,7 +69,8 @@ describe.skipIf(noDb)('on-booking reminder SMS text is anchored to clinic time [
 
       // 2026-09-30T00:05Z: 00:05 on Sept 30 in Accra (UTC+0), but 12:05pm on
       // Sept 29 in Etc/GMT+12 (UTC-12) — the old naive formatting would have
-      // rendered "29/09/2026", not the correct "30/09/2026".
+      // rendered the 29th, not the 30th. The text is written like every patient text (batch B1,
+      // 3-4): "Wed, 30 Sept" and "12:05 am", no seconds.
       const appointmentDate = new Date('2026-09-30T00:05:00Z')
 
       await handleOnBookingReminders(
@@ -81,8 +82,10 @@ describe.skipIf(noDb)('on-booking reminder SMS text is anchored to clinic time [
       expect(mockSendSMS).toHaveBeenCalledTimes(1)
       const [recipients] = mockSendSMS.mock.calls[0]
       const message = recipients[0].message
-      expect(message).toContain('30/09/2026')
-      expect(message).not.toContain('29/09/2026')
+      expect(message).toContain('30 Sep')
+      expect(message).not.toContain('29 Sep')
+      expect(message).toContain('12:05 am')
+      expect(message).not.toContain('12:05:00')
     })
   })
 })

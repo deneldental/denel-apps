@@ -36,6 +36,12 @@ const envSchema = z.object({
   PORTAL_URL: z.string().url().optional(),
   PATIENT_PORTAL_URL: z.string().url().optional(),
 
+  // ── Seeded administrator (scripts/seed-admin.ts reads these two straight from process.env) ──
+  // Only the address is read by the running backend: GET /api/auth/permissions tells the signed-in
+  // person whether they ARE the recovery account, so My profile can warn that its password is reset
+  // to SEED_ADMIN_PASSWORD at every deploy (lib/recovery-account.ts). Unset: admin@deneldental.com.
+  SEED_ADMIN_EMAIL: z.string().optional(),
+
   // ── Clinic branding (runtime fallback; preferred source is clinic_settings DB) ──
   CLINIC_NAME: z.string().default('Denel Dental Clinic'),
   CLINIC_PHONE: z.string().optional(),
@@ -51,8 +57,15 @@ const envSchema = z.object({
   HUBTEL_SENDER_ID: z.string().optional(),
   // Local development only: every SMS goes to this number instead of its real
   // recipient. Unset, nothing leaves the machine — messages are printed and
-  // logged as simulated (lib/sms.ts). Ignored in staging and production.
+  // logged as simulated (lib/sms.ts). Ignored in staging and production, and
+  // while SMS_DEV_SEND_TO_REAL_RECIPIENTS is on.
   SMS_REDIRECT_PHONE: z.string().optional(),
+  // Local development only: exactly `true` (any case, trimmed) sends every SMS
+  // to its real recipient, as production does, overriding SMS_REDIRECT_PHONE.
+  // Any other value leaves the redirect in force. Ignored in staging and
+  // production. Set only in the owner's Doppler `dev`, for the
+  // production-readiness walkthrough (project-docs/production-walkthrough-design.md).
+  SMS_DEV_SEND_TO_REAL_RECIPIENTS: z.string().optional(),
 
   // ── Google Calendar OAuth (per-user 2-way sync; all optional — integration
   //    is no-op if these aren't set, GET /status returns "unconfigured") ─────

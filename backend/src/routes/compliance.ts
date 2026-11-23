@@ -2,6 +2,7 @@ import { desc, eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
 import { complianceDocumentRenewals, complianceDocuments } from '../db/schema'
+import { complianceReminderMessageRefusal } from '../lib/compliance-reminder-message'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
@@ -45,6 +46,10 @@ complianceApp.post('/', async (c) => {
     const body = await c.req.json()
     const db = getDb(process.env.DATABASE_URL!)
 
+    // The document's own reminder message is checked now, not on every cron run (R2-6).
+    const refusal = complianceReminderMessageRefusal(body.reminderMessage)
+    if (refusal) return c.json({ error: refusal }, 400)
+
     const [doc] = await db
       .insert(complianceDocuments)
       .values({
@@ -84,6 +89,19 @@ complianceApp.patch('/:id', async (c) => {
     const id = c.req.param('id')
     const body = await c.req.json()
     const db = getDb(process.env.DATABASE_URL!)
+
+    // Only a CHANGED message is checked (R2-6): a document saved before this rule can still have
+    // the rest of it edited when the dialog sends its stored message back.
+    if (typeof body.reminderMessage === 'string' && body.reminderMessage.trim() !== '') {
+      const stored = await db.query.complianceDocuments.findFirst({
+        where: eq(complianceDocuments.id, id),
+        columns: { reminderMessage: true },
+      })
+      if (body.reminderMessage !== stored?.reminderMessage) {
+        const refusal = complianceReminderMessageRefusal(body.reminderMessage)
+        if (refusal) return c.json({ error: refusal }, 400)
+      }
+    }
 
     const patch: Record<string, any> = { updatedAt: new Date() }
     if (body.documentName !== undefined) patch.documentName = body.documentName

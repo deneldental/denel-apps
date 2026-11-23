@@ -1,3 +1,4 @@
+import { ADMINISTRATOR_NOT_CHECKED, humaniseActionName, humaniseModuleName } from '@denel/rbac'
 import { Search, ShieldQuestion, Users } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -5,7 +6,7 @@ import { toast } from 'sonner'
 import { bulkAssignRole, type WhoCanDoResult, whoCanDo } from '@/lib/actions/access-management'
 import { getRoles } from '@/lib/actions/users'
 import { api } from '@/lib/api-client'
-import { MODULES } from '@/lib/modules'
+import { MODULES, roleLabel } from '@/lib/modules'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -33,9 +34,12 @@ import {
   SheetTitle,
 } from '@/shared/components/ui/sheet'
 
-// Permission-module slugs sourced from the RBAC source of truth (@denel/rbac)
-// so the "Who can do X?" picker never drifts from the real module set.
-const COMMON_MODULES = (Object.values(MODULES) as string[]).sort()
+// Permission modules sourced from the RBAC source of truth (@denel/rbac) so the "Who can do X?"
+// picker never drifts from the real module set. The picker shows each by its name (in order of the
+// names), but still asks the server by id.
+const COMMON_MODULES = (Object.values(MODULES) as string[]).sort((a, b) =>
+  humaniseModuleName(a).localeCompare(humaniseModuleName(b))
+)
 
 const ACTIONS_LIST = ['read', 'create', 'update', 'delete'] as const
 const UNASSIGNED = '__unassigned__'
@@ -96,7 +100,8 @@ export default function AccessManagementOverviewPage() {
             Find someone
           </CardTitle>
           <CardDescription>
-            Jump straight to a staff member's Permissions tab to change role, scope, or offboard.
+            Jump straight to a staff member's Permissions tab to change their role, app access, or
+            offboard them.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -120,8 +125,8 @@ export default function AccessManagementOverviewPage() {
                       <p className="truncate text-xs text-muted-foreground">{s.email ?? '—'}</p>
                     </div>
                     {s.role && (
-                      <Badge variant="secondary" className="capitalize text-xs">
-                        {s.role.replace(/_/g, ' ')}
+                      <Badge variant="secondary" className="text-xs">
+                        {roleLabel(s.role)}
                       </Badge>
                     )}
                   </Link>
@@ -159,7 +164,7 @@ export default function AccessManagementOverviewPage() {
               Who can do X?
             </CardTitle>
             <CardDescription>
-              Reverse lookup. Pick a (module, action) and see which roles + users hold it.
+              Pick something people do, and see which roles and people can do it.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -212,37 +217,40 @@ function WhoCanDoSheet({
         <SheetHeader>
           <SheetTitle>Who can do X?</SheetTitle>
           <SheetDescription>
-            Returns every role + user that holds (module, action). Admin bypass is flagged
-            separately.
+            Pick something people do, and see which roles and people can do it.
           </SheetDescription>
         </SheetHeader>
         <div className="mt-4 space-y-4">
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <Label className="text-xs">Module</Label>
+              <Label htmlFor="who-can-module" className="text-xs">
+                Module
+              </Label>
               <Select value={moduleName} onValueChange={setModuleName}>
-                <SelectTrigger>
+                <SelectTrigger id="who-can-module">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {COMMON_MODULES.map((m) => (
                     <SelectItem key={m} value={m}>
-                      {m}
+                      {humaniseModuleName(m)}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Action</Label>
+              <Label htmlFor="who-can-action" className="text-xs">
+                Action
+              </Label>
               <Select value={action} onValueChange={setAction}>
-                <SelectTrigger>
+                <SelectTrigger id="who-can-action">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {ACTIONS_LIST.map((a) => (
                     <SelectItem key={a} value={a}>
-                      {a}
+                      {humaniseActionName(a)}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -257,7 +265,7 @@ function WhoCanDoSheet({
             <div className="space-y-3 pt-2">
               {result.adminBypass && (
                 <div className="rounded-md border border-amber-500/40 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
-                  Admins bypass this check via the admin-role short-circuit.
+                  {ADMINISTRATOR_NOT_CHECKED}
                 </div>
               )}
               <div>
@@ -267,14 +275,14 @@ function WhoCanDoSheet({
                 <div className="flex flex-wrap gap-1.5">
                   {result.viaRoles.map((r) => (
                     <Badge key={r} variant="secondary" className="text-xs">
-                      {r}
+                      {roleLabel(r)}
                     </Badge>
                   ))}
                 </div>
               </div>
               <div>
                 <p className="mb-1.5 text-xs font-medium uppercase text-muted-foreground">
-                  Users ({result.users.length})
+                  People ({result.users.length})
                 </p>
                 <ul className="space-y-1.5">
                   {result.users.map((u) => (
@@ -283,7 +291,7 @@ function WhoCanDoSheet({
                       <span className="text-muted-foreground"> · {u.email}</span>
                       {u.banned && (
                         <Badge variant="destructive" className="ml-2 text-[10px]">
-                          Banned
+                          Deactivated
                         </Badge>
                       )}
                     </li>
@@ -329,7 +337,7 @@ function BulkRoleSheet({
         .filter((r) => r.id !== 'doctor')
         .map((r) => ({
           value: r.id,
-          label: r.name || r.id.replace(/_/g, ' '),
+          label: roleLabel(r.id, r.name),
         })),
     enabled: open,
     staleTime: 5 * 60_000,
@@ -386,7 +394,7 @@ function BulkRoleSheet({
                   <span className="italic text-muted-foreground">Unassign role</span>
                 </SelectItem>
                 {roleOptions.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value} className="capitalize">
+                  <SelectItem key={opt.value} value={opt.value}>
                     {opt.label}
                   </SelectItem>
                 ))}
@@ -413,8 +421,8 @@ function BulkRoleSheet({
                     <p className="truncate text-xs text-muted-foreground">{s.email ?? '—'}</p>
                   </div>
                   {s.role && (
-                    <Badge variant="secondary" className="capitalize text-xs">
-                      {s.role.replace(/_/g, ' ')}
+                    <Badge variant="secondary" className="text-xs">
+                      {roleLabel(s.role)}
                     </Badge>
                   )}
                 </li>

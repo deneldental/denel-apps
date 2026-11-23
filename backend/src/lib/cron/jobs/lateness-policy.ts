@@ -11,6 +11,7 @@
  * Idempotent per (staff, week) via the unique constraint.
  */
 
+import { SMS_TEMPLATE_REGISTRY } from '@denel/utils'
 import { and, eq, gte, inArray, isNull, lt } from 'drizzle-orm'
 import { env } from '../../../config/env'
 import { getDb } from '../../../db'
@@ -50,8 +51,8 @@ function monthsBetween(startYmd: string, endYmd: string): string[] {
 }
 
 // Resolves the per-level lateness SMS from the central store (keys
-// `lateness:query_1|2|final`), falling back to the canonical text. Tokens
-// {lateCount} and {weekLabel} are substituted at send time.
+// `lateness:query_1|2|final`), falling back to the shipped text in
+// SMS_TEMPLATE_REGISTRY. Tokens {lateCount} and {weekLabel} are substituted at send time.
 async function messageForLevel(
   db: ReturnType<typeof getDb>,
   level: number,
@@ -60,13 +61,7 @@ async function messageForLevel(
 ): Promise<string> {
   const key =
     level <= 1 ? 'lateness:query_1' : level === 2 ? 'lateness:query_2' : 'lateness:query_final'
-  const fallback =
-    level <= 1
-      ? 'Lateness warning (1st): you were late {lateCount} times the week of {weekLabel}. This is your first warning — please improve your punctuality.'
-      : level === 2
-        ? 'Lateness query (2nd): you were late {lateCount} times the week of {weekLabel}. A written warning will be issued by HR. Continued lateness leads to a meeting with management.'
-        : 'Lateness query (final): you were late {lateCount} times the week of {weekLabel}. You are required to attend a meeting with management.'
-  const template = await resolveSmsTemplate(db, key, fallback)
+  const template = await resolveSmsTemplate(db, key, SMS_TEMPLATE_REGISTRY[key].defaultText)
   return renderSms(template, { lateCount, weekLabel })
 }
 

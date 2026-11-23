@@ -1,0 +1,22 @@
+-- Task 8.3 of the production walk's fix round (P2-46): a lab line pays commission on the margin.
+--
+-- Commission is a rate applied to what a line brought in (`line_after_discount`). A lab line is
+-- different when the clinic turns "Lab work pays doctor commission" on: the patient is charged GHS
+-- 900 for work the lab costs GHS 400, and the doctor is meant to earn on the margin, GHS 500 (at
+-- 40%, GHS 200), not on the whole charge (GHS 360). A rate cannot say that exactly: 40 x 500 / 900
+-- is 22.22...%, and `commission_rate` is an integer (22 pays GHS 198.00, GHS 2.00 short). So the
+-- amount the rate applies to is stored instead, in pesewas like every other money column:
+--
+--   invoice_lines.commission_base   the part of the line the commission rate applies to, held to the
+--                                   line's own amount when it is worked out. NULL = the whole line,
+--                                   which is every line there is today.
+--
+-- Additive and NULL: no existing line changes and nothing is back-filled. The old image does not
+-- read the column, and a line it inserts leaves it NULL, which means the whole line, as before.
+--
+-- Idempotent: ADD COLUMN IF NOT EXISTS.
+--
+-- Deploy. This runs BEFORE the new container starts, while the old one serves. A nullable column
+-- with no default rewrites no rows. The runner's own lock timeout applies (invoice_lines is not a
+-- table Better Auth reads).
+ALTER TABLE "invoice_lines" ADD COLUMN IF NOT EXISTS "commission_base" integer;

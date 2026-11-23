@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
+import { sendOutcome } from '@/features/messaging/lib/send-outcome'
 import type { AudienceRecipient } from '@/lib/actions/crm'
 import { getAdTemplates } from '@/lib/actions/crm'
 import { sendSMS } from '@/lib/actions/sms'
@@ -22,6 +23,13 @@ import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { AudienceBuilderPanel } from './audience-builder-panel'
 
+/** Who a text goes to when the audience builder is off: the patient the page opened the sheet for. */
+export interface SmsComposerTarget {
+  phone: string
+  patientId?: string
+  patientName?: string
+}
+
 interface SmsComposerSheetProps {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -30,10 +38,17 @@ interface SmsComposerSheetProps {
   /** Default body shown in the textarea when the sheet opens. */
   defaultMessage: string
   /**
-   * Called once the user clicks Send. The sheet handles the toast itself.
-   * In audience-builder mode the resolved recipient list is passed through.
+   * Called once the text has been accepted by the server (not before, and not when it was refused
+   * or skipped). The sheet handles the toast itself. In audience-builder mode the resolved
+   * recipient list is passed through.
    */
   onSend: (message: string, recipients?: AudienceRecipient[]) => void
+  /**
+   * Who the text goes to when the audience builder is off: the sheet sends it to them through
+   * `POST /api/sms/send` (final review R3a-01 — it used to send nothing here and say "queued").
+   * A target with no number is left out; with none left, the sheet says so and sends nothing.
+   */
+  to?: SmsComposerTarget[]
   /**
    * §13.4 — opt into the audience-builder panel. When enabled, the operator
    * picks a segment AND/OR treatment-type + tag filters; recipients resolve
@@ -44,11 +59,9 @@ interface SmsComposerSheetProps {
 }
 
 /**
- * Mock SMS composer used across all CRM campaign pages.
- *
- * TODO(backend-wiring): wire `onSend` to the real SMS endpoint
- * (`POST /api/sms/send`) and surface failures via the `statusMessage` prop on
- * `<SheetFormLayout>` instead of the optimistic toast we fire here.
+ * The SMS composer used across the CRM campaign pages. It sends through `POST /api/sms/send`
+ * itself — to the audience it resolved, or to `to` — and calls `onSend` only once the server
+ * accepted the text, so the page marks a row sent only for a text that exists.
  */
 export function SmsComposerSheet({
   open,
@@ -56,6 +69,7 @@ export function SmsComposerSheet({
   recipientLabel,
   defaultMessage,
   onSend,
+  to,
   audienceBuilder = false,
 }: SmsComposerSheetProps) {
   const [message, setMessage] = useState(defaultMessage)
@@ -67,9 +81,11 @@ export function SmsComposerSheet({
   const templatesQuery = useApiQuery(queryKeys.adTemplates.list(), () => getAdTemplates())
   const templates = templatesQuery.data ?? []
 
-  // Re-seed the textarea whenever the sheet (re)opens with a different default.
+  // Re-seed the textarea whenever the sheet (re)opens with a different default, and put it back when
+  // the sheet closes: a closed sheet must not look "changed" (it would make the browser ask "Leave
+  // site?" on a page with nothing open, final review R3a-06).
   useEffect(() => {
-    if (open) setMessage(defaultMessage)
+    setMessage(defaultMessage)
   }, [open, defaultMessage])
 
   // Reset the resolved audience each time the sheet (re)opens.
@@ -95,6 +111,7 @@ export function SmsComposerSheet({
   const isDirty = message !== defaultMessage
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })
@@ -111,25 +128,42 @@ export function SmsComposerSheet({
         return
       }
 
-      const payload = audienceBuilder
-        ? finalRecipients.map((r) => ({
-            phone: r.phone,
-            message: trimmed,
-            patientId: r.patientId,
-            patientName: r.patientName,
-          }))
-        : [] // If not audience builder, the parent usually handles sending or we pass the message back
+      // Who it goes to: the audience, or the patient(s) the page named — with a number to text.
+      const targets = audienceBuilder
+        ? finalRecipients
+        : (to ?? []).filter((t) => t.phone.trim().length > 0)
+      if (!audienceBuilder && targets.length === 0) {
+        toast.error(
+          (to?.length ?? 0) > 1
+            ? 'None of these patients has a phone number.'
+            : 'This patient has no phone number.'
+        )
+        return
+      }
 
-      if (audienceBuilder) {
-        const res = await sendSMS(payload, undefined, 'bulk')
-        if (!res.success) {
-          toast.error(res.error || 'Failed to send SMS')
-          return
-        }
+      const payload = targets.map((r) => ({
+        phone: r.phone.trim(),
+        message: trimmed,
+        patientId: r.patientId,
+        patientName: r.patientName,
+      }))
+      const res = await sendSMS(payload, undefined, 'bulk')
+      if (!res.success) {
+        // The server's sentence, and the sheet stays open with the message in it.
+        toast.error(res.error || 'Failed to send SMS')
+        return
+      }
+
+      // What the server did: patients who asked not to be contacted are left out, and a batch with
+      // nobody left sends nothing (final review R2-1 / R3a-05). No row is marked for that.
+      const outcome = sendOutcome(res, payload.length, () => `SMS queued to ${effectiveLabel}`)
+      if (outcome.kind === 'nothing') {
+        toast.warning(outcome.text)
+        return
       }
 
       onSend(trimmed, audienceBuilder ? finalRecipients : undefined)
-      toast.success(`SMS queued to ${effectiveLabel}`)
+      toast.success(outcome.text)
       onOpenChange(false)
     })
 

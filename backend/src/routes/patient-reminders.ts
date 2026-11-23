@@ -14,6 +14,18 @@ import type { HonoEnv } from '../lib/types'
 
 const patientRemindersApp = new Hono<HonoEnv>()
 
+/**
+ * The columns the reminder list carries of the specialist a reminder is for (Task 8.18, fix round 1). A
+ * reminder for an external case is aimed at the referring doctor (`targetType: 'specialist'`), and the list
+ * used to load `targetSpecialist: true`: the WHOLE `specialists` row (the TIN, the payout method and account,
+ * the commission and withholding-tax rates, the calendar id, the contact e-mail and phone) went to everyone
+ * who holds `appointments:read`. The Overview's action items are the only reader and show the name; the list
+ * is explicit so that a column added to the table later is not sent by default, and a column goes on it only
+ * with a screen that shows it (`tests/routes/patient-reminders-read-named-columns.test.ts` pins it). The
+ * patient row is not narrowed: reception and the doctor read patients.
+ */
+export const REMINDER_TARGET_SPECIALIST_COLUMNS = { id: true, name: true } as const
+
 // GET /api/patient-reminders — list all with optional filters
 // Query: ?status=pending&dueBefore=YYYY-MM-DD&assignedToMe=true
 patientRemindersApp.get('/', async (c) => {
@@ -42,7 +54,7 @@ patientRemindersApp.get('/', async (c) => {
   const [rows, totalRow] = await Promise.all([
     db.query.patientReminders.findMany({
       where,
-      with: { patient: true, targetSpecialist: true },
+      with: { patient: true, targetSpecialist: { columns: REMINDER_TARGET_SPECIALIST_COLUMNS } },
       orderBy: [asc(patientReminders.reminderDate)],
       limit,
       offset,

@@ -50,6 +50,11 @@ export type UserPermissions = {
     roleId: string | null
     role: string | null
     banned: boolean
+    /**
+     * Why the login cannot sign in, in one of `LOGIN_SUSPENSION_SENTENCES` (@denel/rbac) — or null
+     * when it can. Never the stored reason itself. Absent from a server that predates it.
+     */
+    suspension?: string | null
   }
   adminBypass: boolean
   bundles: Array<{ id: string; name: string; scope: string; isSystem: boolean }>

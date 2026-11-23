@@ -7,10 +7,10 @@
  * assignments and one-off (`none`) tasks are never reminded.
  */
 
-import { and, eq, ne } from 'drizzle-orm'
+import { and, eq, isNull, ne, or } from 'drizzle-orm'
 import { env } from '../../../config/env'
 import { getDb } from '../../../db'
-import { taskAssignments, tasks } from '../../../db/schema'
+import { staff, taskAssignments, tasks } from '../../../db/schema'
 import { notifyTaskAssignees } from '../../task-notify'
 import type { JobContext, JobRunResult } from '../types'
 
@@ -39,7 +39,21 @@ export async function runTaskReminders(ctx: JobContext): Promise<JobRunResult> {
     })
     .from(taskAssignments)
     .innerJoin(tasks, eq(taskAssignments.taskId, tasks.id))
-    .where(and(eq(taskAssignments.status, 'pending'), ne(tasks.repeat, 'none')))
+    .leftJoin(staff, eq(staff.id, taskAssignments.staffId))
+    .where(
+      and(
+        eq(taskAssignments.status, 'pending'),
+        ne(tasks.repeat, 'none'),
+        // An assignee named by staff record must still be on the staff: active and not deleted. A
+        // deactivated, deleted or offboarded person kept getting "Reminder: <task>" every day, by
+        // real text message (audit sec-8). A task a login assigned to ITSELF names no staff record
+        // and stays; whether that login is suspended is the push sender's rule (lib/push.ts).
+        or(
+          isNull(taskAssignments.staffId),
+          and(eq(staff.status, 'active'), isNull(staff.deletedAt))
+        )
+      )
+    )
 
   const due = rows.filter((r) => {
     const cutoff = r.repeat === 'weekly' ? weeklyCutoff : dailyCutoff

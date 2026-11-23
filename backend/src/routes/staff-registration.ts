@@ -40,7 +40,6 @@ import {
   userScopes,
 } from '../db/schema'
 import { createAuditLog } from '../lib/audit'
-import { getBranding } from '../lib/branding'
 import { DEFAULT_EMPLOYMENT_TYPE, resolveEmploymentType } from '../lib/employment-type'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
@@ -51,6 +50,7 @@ import { checkPasswordPolicy } from '../lib/password-policy'
 import { uniqueViolationOf } from '../lib/pg-errors'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
+import { clinicNameForSms } from '../lib/sms-templates'
 import { nextStaffId } from '../lib/staff-id'
 import { syncPersonalChildRecords } from '../lib/staff-personal-sync'
 import { uploadToCategory } from '../lib/storage-router'
@@ -405,8 +405,7 @@ app.post('/public/:token/send-otp', async (c) => {
       .set({ otpHash, otpPhone: phone, otpExpiresAt, otpAttempts: 0, updatedAt: new Date() })
       .where(eq(staffRegistrationInvites.id, inv.id))
 
-    const branding = await getBranding().catch(() => null)
-    const brandShort = branding?.shortName ?? 'Denel'
+    const brandShort = await clinicNameForSms()
     const smsRes = await sendSMS([
       {
         phone,

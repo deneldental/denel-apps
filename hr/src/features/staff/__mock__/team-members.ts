@@ -1,7 +1,7 @@
 // Team-member shape and role-options constants.
 // Real data comes from `GET /api/staff` (see lib/actions/staff.ts).
 
-import { assignableRoleIds } from '@/lib/modules'
+import { assignableRoleIds, ROLE_NAMES } from '@/lib/modules'
 
 export interface MockTeamMember {
   id: string
@@ -46,12 +46,12 @@ export interface MockTeamMember {
  * them, an HR administrator only the everyday three. Use `roleOptionsFor`.
  */
 export const TEAM_ROLE_OPTIONS = [
-  { value: 'admin', label: 'Admin' },
-  { value: 'receptionist', label: 'Receptionist' },
-  { value: 'lab_technician', label: 'Lab Technician' },
-  { value: 'hr_admin', label: 'HR Administrator' },
-  { value: 'staff', label: 'Staff' },
-  { value: 'external_trainer', label: 'External Trainer' },
+  { value: 'admin', label: ROLE_NAMES.admin },
+  { value: 'receptionist', label: ROLE_NAMES.receptionist },
+  { value: 'lab_technician', label: ROLE_NAMES.lab_technician },
+  { value: 'hr_admin', label: ROLE_NAMES.hr_admin },
+  { value: 'staff', label: ROLE_NAMES.staff },
+  { value: 'external_trainer', label: ROLE_NAMES.external_trainer },
 ] as const
 
 export type TeamRole = (typeof TEAM_ROLE_OPTIONS)[number]['value']
@@ -69,5 +69,5 @@ export function roleOptionsFor(canAssignAnyRole: boolean) {
  * Portal → Specialists.
  */
 export const SPECIALIST_ONLY_ROLES: Record<string, string> = {
-  doctor: 'Doctor',
+  doctor: ROLE_NAMES.doctor,
 }

@@ -1,3 +1,4 @@
+import { SUSPENDED_SIGN_IN_MESSAGE } from '@denel/rbac'
 import { z } from 'zod'
 import { checkPortalAccess, NO_PORTAL_ACCESS_MESSAGE } from '@/features/auth/portal-access'
 import { authClient } from '@/lib/auth-client'
@@ -28,13 +29,22 @@ export async function login(
     })
 
     if (result.error) {
-      const status = (result.error as { status?: number }).status
+      const { status, code } = result.error as { status?: number; code?: string }
       if (typeof status === 'number') {
         if (status === 429) {
-          return { error: 'Too many sign-in attempts. Please wait a minute before trying again.' }
+          return {
+            error: 'Too many sign-in attempts. Please wait a few minutes before trying again.',
+          }
         }
         if (status >= 500) {
           return { error: 'Authentication service error. Please try again shortly.' }
+        }
+        // A suspended login (deactivated, deleted or offboarded) is told so, not that its password
+        // is wrong. Only this refusal, and in our own words: any other 403 (an origin or CSRF
+        // refusal) stays generic below. Better Auth refuses a suspended account only after the
+        // password was verified, so this tells nothing to someone guessing passwords.
+        if (status === 403 && code === 'BANNED_USER') {
+          return { error: SUSPENDED_SIGN_IN_MESSAGE }
         }
       }
       return { error: 'Invalid email or password.' }

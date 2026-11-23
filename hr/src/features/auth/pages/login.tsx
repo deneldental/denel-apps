@@ -1,3 +1,4 @@
+import { SIGN_IN_SERVICE_ERROR_MESSAGE } from '@denel/app-kit'
 import { Button, Input, Label, PasswordInput } from '@denel/ui'
 import { Loader2 } from 'lucide-react'
 import { type FormEvent, useEffect, useState } from 'react'
@@ -33,17 +34,18 @@ export default function LoginPage() {
       if (result.success) {
         navigate('/dashboard', { replace: true })
       } else {
-        setError(result.error ?? 'Sign-in failed')
+        // `signIn` words every failure itself (app-kit's signInErrorMessage); this is only a backstop.
+        setError(result.error ?? SIGN_IN_SERVICE_ERROR_MESSAGE)
       }
     } catch {
-      setError('Sign-in failed — check your connection and try again.')
+      setError(SIGN_IN_SERVICE_ERROR_MESSAGE)
     } finally {
       setSubmitting(false)
     }
   }
 
   return (
-    <AuthShell description="Sign in to the HR admin portal">
+    <AuthShell title="Sign in" description="Sign in to the HR admin portal">
       <form onSubmit={handleSubmit} className="space-y-4">
         <div className="space-y-1.5">
           <Label htmlFor="email">Email</Label>
@@ -66,7 +68,11 @@ export default function LoginPage() {
             required
           />
         </div>
-        {error && <p className="text-sm text-destructive">{error}</p>}
+        {error && (
+          <p role="alert" className="text-sm text-destructive-text">
+            {error}
+          </p>
+        )}
         <Button type="submit" className={`w-full ${BRAND_BUTTON_CLASS}`} disabled={submitting}>
           {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
           Sign in

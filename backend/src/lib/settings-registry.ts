@@ -28,9 +28,7 @@
  * every client merges its own defaults, so a server-side default would change
  * what they receive. Revisit when a setting gains a backend consumer (S5).
  */
-import { normalizeCrmPolicies } from '@denel/utils'
 import { z } from 'zod'
-import type { DB } from '../db'
 import { ACTIONS, MODULES } from './modules'
 
 export type SettingGate = { module: string; action: string }
@@ -43,13 +41,6 @@ export interface SettingEntry {
   schema: z.ZodType
   read: SettingRead
   write: SettingWrite
-  /**
-   * Runs after a successful PUT, with the validated value. For the few keys
-   * whose value must be applied somewhere else (S5-B: CRM reminder stages).
-   * A throw makes the route answer 500 so the caller knows the automation
-   * was not applied, although the row itself is saved.
-   */
-  onWrite?: (ctx: { db: DB; value: unknown; userId: string }) => Promise<void>
   /** Who writes it and who reads it, so the entry can be judged without a grep. */
   description: string
 }
@@ -96,7 +87,7 @@ export const SETTINGS_REGISTRY: Readonly<Record<string, SettingEntry>> = {
   // ── Session-readable feature switches and policies (portal Settings) ──────
   module_visibility: clinicSetting(
     z.record(z.string(), z.boolean()),
-    'Module id → visible. Written by Settings → Module Visibility; read by the sidebar and mobile drawer.'
+    'Module id → visible (hidden only when the flag is false). Written by Settings → Module Visibility; read by the sidebar and mobile drawer and, for insurance, also by the Accept Payment card, the payment-method lists and the route guard (useInsuranceEnabled, DashboardLayout). Migration 0245 seeds {"insurance": false} where nobody chose.'
   ),
   monthly_threshold_config: clinicSetting(
     z.looseObject({ enabled: z.boolean() }),
@@ -135,7 +126,7 @@ export const SETTINGS_REGISTRY: Readonly<Record<string, SettingEntry>> = {
       defaultPrescriptionDays: z.number(),
       defaultLabTurnaroundDays: z.number(),
     }),
-    'Written by Settings → Clinical → Charting Preferences; notation + prescription days are read by the portal (odontogram, perio chart, treatment plans, x-rays, case prescription stage), defaultLabTurnaroundDays by routes/labs.ts via lib/settings-store.'
+    'Written by Settings → Clinical → Charting Preferences; notation + prescription days are read by the portal (odontogram, perio chart, treatment plans, x-rays, the case dental chart, case prescription stage), defaultLabTurnaroundDays by routes/labs.ts via lib/settings-store.'
   ),
   'clinical:perio_thresholds': clinicSetting(
     z.looseObject({
@@ -145,30 +136,23 @@ export const SETTINGS_REGISTRY: Readonly<Record<string, SettingEntry>> = {
     }),
     'Written by Settings → Clinical → Charting Preferences (perio card); read by the portal perio chart (cell colours, legend) and the clinical analytics page.'
   ),
-  'crm:automation_policies': {
-    ...clinicSetting(
-      z.looseObject({
-        reminder24h: z.boolean(),
-        reminder2h: z.boolean(),
-        reminderTemplate: z.string(),
-        birthdayGreetings: z.boolean(),
-        birthdaySendTime: clockTime,
-        birthdayTemplate: z.string(),
-        recallCheckupMonths: z.number(),
-        recallPerioMonths: z.number(),
-        recallScalingMonths: z.number(),
-        quietHoursEnabled: z.boolean(),
-        quietHoursStart: clockTime,
-        quietHoursEnd: clockTime,
-      }),
-      'Written by Settings → CRM → Automations; read by lib/crm-autoqueue (birthday segment), lib/scheduler (quiet hours) and the recare form (recall presets). Saving also syncs the two global reminder stages (lib/crm-reminder-stages).'
-    ),
-    onWrite: async ({ db, value, userId }) => {
-      // Lazy: keeps the registry free of DB-touching imports for the route tests.
-      const { syncCrmReminderStages } = await import('./crm-reminder-stages')
-      await syncCrmReminderStages(db, normalizeCrmPolicies(value), userId)
-    },
-  },
+  'crm:automation_policies': clinicSetting(
+    // Appointment reminders left this key (walk P1-11): they are set up in Scheduling →
+    // Appointment Reminders only. A value saved before still carries `reminder24h`, `reminder2h`
+    // and `reminderTemplate`; the object is loose, so they are accepted and nothing reads them.
+    z.looseObject({
+      birthdayGreetings: z.boolean(),
+      birthdaySendTime: clockTime,
+      birthdayTemplate: z.string(),
+      recallCheckupMonths: z.number(),
+      recallPerioMonths: z.number(),
+      recallScalingMonths: z.number(),
+      quietHoursEnabled: z.boolean(),
+      quietHoursStart: clockTime,
+      quietHoursEnd: clockTime,
+    }),
+    'Written by Settings → CRM → Automations; read by lib/crm-autoqueue (birthday segment), lib/scheduler (quiet hours) and the recare form (recall presets).'
+  ),
   'inventory:policies': clinicSetting(
     z.looseObject({
       expiryWarningDays: z.number(),
@@ -206,7 +190,7 @@ export const SETTINGS_REGISTRY: Readonly<Record<string, SettingEntry>> = {
     // in this list from what the Team app can see, for every staff account.
     write: 'admin',
     description:
-      'Module ids the Team app may expose. Written by Access Management → PWA matrix; read by routes/auth.ts on each PWA session.',
+      'Module ids the Team app may expose. Written by Access Management → Team app matrix; read by routes/auth.ts on each Team app session.',
   },
 
   // ── hr: keys owned by the HR app (staff:read / staff:update) ──────────────

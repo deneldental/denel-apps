@@ -119,6 +119,7 @@ export function EditEmploymentSheet({
   ])
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty: isDirty && !isSubmitting,
     onClose: () => onOpenChange(false),
   })
@@ -259,7 +260,8 @@ export function EditEmploymentSheet({
               className="max-w-[200px]"
             />
             <p className="text-xs text-muted-foreground">
-              Override the clinic-wide default for this staff. Used by the leave request flow.
+              Override the clinic-wide default for this staff member. Used by the leave request
+              flow.
             </p>
             {balanceLoading && <div className="mt-2 h-6 w-48 animate-pulse rounded-md bg-muted" />}
             {!balanceLoading && balance && (

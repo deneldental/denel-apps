@@ -221,11 +221,11 @@ function RevokeDialog({
     const res = await revokePatientPwa(patient.id, 'Revoked via Access Management')
     setSubmitting(false)
     if (res.success) {
-      toast.success(`PWA access revoked for ${patient.name}.`)
+      toast.success(`Patient app access revoked for ${patient.name}.`)
       onOpenChange(false)
       onRevoked()
     } else {
-      toast.error(res.error ?? 'Failed to revoke PWA access')
+      toast.error(res.error ?? 'Failed to revoke patient app access')
     }
   }
 
@@ -233,9 +233,9 @@ function RevokeDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-destructive">
+          <DialogTitle className="flex items-center gap-2 text-destructive-text">
             <ShieldOff className="h-4 w-4" />
-            Revoke PWA access
+            Revoke patient app access
           </DialogTitle>
           <DialogDescription>
             This will disable <strong>{patient?.name}</strong>'s patient-portal login, clear their
@@ -372,7 +372,7 @@ export default function PatientPwaPage() {
       {/* Header + search */}
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold">Patient PWA access</h2>
+          <h2 className="text-base font-semibold">Patient app access</h2>
           <p className="text-xs text-muted-foreground">
             Patients with portal login enabled — {total} total
           </p>
@@ -407,7 +407,7 @@ export default function PatientPwaPage() {
       {total === 0 && !loading && (
         <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          {search ? 'No patients match your search.' : 'No patients have PWA access enabled yet.'}
+          {search ? 'No patients match your search.' : 'No patients have patient app access yet.'}
         </div>
       )}
 

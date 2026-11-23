@@ -54,6 +54,7 @@ import {
   type StaffDetailRecord,
 } from '@/lib/actions/staff'
 import { useLoading } from '@/lib/loading-context'
+import { roleLabel } from '@/lib/modules'
 import { cn } from '@/lib/utils'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { StatusBadge } from '@/shared/components/status-badge'
@@ -258,7 +259,12 @@ export default function StaffDetailPage() {
             </TabsContent>
 
             <TabsContent value="sessions" className="mt-5">
-              <StaffSessionsTab staffId={staff.id} />
+              <StaffSessionsTab
+                staffId={staff.id}
+                staffName={staff.fullName}
+                targetRole={staff.loginRole ?? staff.role}
+                targetUserId={staff.userId}
+              />
             </TabsContent>
           </Tabs>
         </div>
@@ -398,11 +404,7 @@ function StaffBioPane({
             <BioRow icon={<Briefcase className="h-3.5 w-3.5" />} value={null} />
           )}
           {staff.role ? (
-            <BioRow
-              icon={<ShieldCheck className="h-3.5 w-3.5" />}
-              value={String(staff.role).replace(/_/g, ' ')}
-              valueClassName="capitalize"
-            />
+            <BioRow icon={<ShieldCheck className="h-3.5 w-3.5" />} value={roleLabel(staff.role)} />
           ) : (
             <BioRow
               icon={<ShieldCheck className="h-3.5 w-3.5" />}
@@ -771,8 +773,8 @@ function AccessStep({
               Access summary
             </CardTitle>
             <CardDescription>
-              Clinic tag, system role, surface access, and granted bundles. Edit to change any of
-              them.
+              Clinic tag, system role, where they can sign in, and their extra bundles. Edit to
+              change any of them.
             </CardDescription>
           </div>
           <Button variant="outline" size="sm" onClick={onEdit}>
@@ -786,11 +788,7 @@ function AccessStep({
               label="Clinic tag"
               value={staff.positionTag === 'non_staff' ? 'Non-staff' : 'Staff'}
             />
-            <Field
-              label="System role"
-              value={staff.role ? String(staff.role).replace(/_/g, ' ') : null}
-              capitalize
-            />
+            <Field label="System role" value={staff.role ? roleLabel(staff.role) : null} />
           </div>
         </CardContent>
       </Card>

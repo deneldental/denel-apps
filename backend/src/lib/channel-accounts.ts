@@ -24,7 +24,8 @@ export type PaymentMethod =
    *  transactions list with its own receipt, so the user sees every movement. */
   | 'wallet'
 
-const METHOD_TO_CODE: Record<PaymentMethod, string> = {
+/** Exported for migration 0236's guard test: its SQL map must equal this one. */
+export const METHOD_TO_CODE: Record<PaymentMethod, string> = {
   cash: '1000',
   card: '1030',
   momo: '1020',
@@ -105,6 +106,36 @@ export async function unknownPaymentMethods(db: DB, methods: string[]): Promise<
     if (isActive !== undefined) return !isActive
     return !Object.hasOwn(METHOD_TO_CODE, method)
   })
+}
+
+/** `mobile_money` -> `Mobile Money`: how a method with no name of its own is written. */
+function titleCaseSlug(slug: string): string {
+  return slug
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ')
+}
+
+/**
+ * The words a person reads for each payment method: the `payment_methods` lookup row's display name
+ * (Settings → Payment Methods), else its slug in title case. Keyed by the slug a payment stores.
+ *
+ * Used wherever a payment's method is shown on a document or a list that a person did not type (the
+ * daily report's payments, a patient statement), so `mobile_money` is never printed as it is stored.
+ * A slug with no row at all (a method that was deleted, or an old canonical one) is not in the map:
+ * ask `paymentMethodLabel`.
+ */
+export async function loadPaymentMethodLabels(db: DB): Promise<Map<string, string>> {
+  const rows = await db
+    .select({ name: paymentMethods.name, displayName: paymentMethods.displayName })
+    .from(paymentMethods)
+  return new Map(rows.map((row) => [row.name, row.displayName?.trim() || titleCaseSlug(row.name)]))
+}
+
+/** The label for a stored method slug, from `loadPaymentMethodLabels`; title case when it has no row. */
+export function paymentMethodLabel(labels: Map<string, string>, slug: string): string {
+  return labels.get(slug) ?? titleCaseSlug(slug)
 }
 
 /**

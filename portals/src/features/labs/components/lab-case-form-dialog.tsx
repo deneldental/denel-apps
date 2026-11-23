@@ -1,3 +1,4 @@
+import { defaultPatientCharge } from '@denel/utils'
 import { Loader2, Plus, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
@@ -25,9 +26,9 @@ import {
 import { Textarea } from '@/shared/components/ui/textarea'
 import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
-import { surfaceApiError } from '@/shared/lib/api-error'
+import { surfaceApiError, surfaceApiWarning } from '@/shared/lib/api-error'
 import { localDateISO } from '@/shared/lib/dates'
-import { centsToInput, formatAmount, inputToCents } from '@/shared/utils/currency'
+import { centsToInput, formatAmount, formatCurrency, inputToCents } from '@/shared/utils/currency'
 import type { LabCase, LabCaseDomain, LabVendor, ServiceCatalogEntry } from '../types'
 
 interface Props {
@@ -53,6 +54,21 @@ function entryScopeName(entry: ServiceCatalogEntry | undefined | null): string {
   if (entry?.unitType === 'per_tooth') return 'tooth'
   if (entry?.unitType === 'per_arch') return 'arch'
   return 'unit'
+}
+
+/**
+ * What an express tier adds to the starting charge, for the hint under the box: the charge starts at the
+ * clinic price a unit PLUS the tier's extra cost a unit (less, if the tier is cheaper than the regular one),
+ * so the hint must say so or it understates the figure in the box. Nothing for the regular tier.
+ */
+function expressTierNote(extraPerUnit: number): string {
+  if (extraPerUnit > 0) {
+    return `, plus the express tier’s extra cost (${formatCurrency(extraPerUnit)} a unit)`
+  }
+  if (extraPerUnit < 0) {
+    return `, less what the express tier saves (${formatCurrency(-extraPerUnit)} a unit)`
+  }
+  return ''
 }
 
 function defaultUnitsFor(scopeName: string, unitPriceCents: number): UnitRow[] {
@@ -100,7 +116,7 @@ export function LabCaseFormDialog({ open, onOpenChange, vendors, initialCase, on
   // ── Units ──────────────────────────────────────────────────────────────────
   const [units, setUnits] = useState<UnitRow[]>([])
 
-  // ── Internal-only: patient charge override (defaults to labCost) ───────────
+  // ── Internal-only: patient charge override (defaults to the clinic price, else the lab cost) ─
   const [patientCharge, setPatientCharge] = useState<string>('')
   const [patientChargeOverridden, setPatientChargeOverridden] = useState(false)
 
@@ -113,6 +129,7 @@ export function LabCaseFormDialog({ open, onOpenChange, vendors, initialCase, on
 
   // ── Dirty guard ────────────────────────────────────────────────────────────
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })
@@ -232,21 +249,39 @@ export function LabCaseFormDialog({ open, onOpenChange, vendors, initialCase, on
   const unitPrice = selectedExpressOption?.cost ?? selectedOffering?.regularCost ?? 0
   const labCost = units.reduce((s, u) => s + inputToCents(u.cost), 0)
 
-  // Auto-fill patient charge to labCost (until user overrides), or clinicPrice if set.
+  // What a NEW case's patient charge starts at, until the person types one: the offering's clinic price
+  // (the vendor's "Price to patient", per unit) times the units, plus what the chosen express tier costs
+  // per unit above the regular cost so the margin does not shrink, else the lab cost. It is the
+  // function the server uses when a case arrives with no charge, so the two agree.
+  const expressExtraPerUnit =
+    selectedExpressOption && selectedOffering
+      ? selectedExpressOption.cost - selectedOffering.regularCost
+      : 0
+
+  // A case that is already saved keeps its charge: opening it for edit never fills in a new one, and
+  // neither does changing its lab cost or units (its invoice is not re-priced either).
   useEffect(() => {
+    if (isEdit) return
     if (domain === 'external') return // external charge always = labCost
     if (patientChargeOverridden) return
-    const chargePerUnit = selectedOffering?.clinicPrice ?? selectedOffering?.regularCost ?? 0
-    const defaultCharge =
-      selectedOffering?.clinicPrice != null ? chargePerUnit * (units.length || 1) : labCost
-    setPatientCharge(centsToInput(defaultCharge))
+    setPatientCharge(
+      centsToInput(
+        defaultPatientCharge({
+          clinicPricePerUnit: selectedOffering?.clinicPrice ?? null,
+          unitCount: units.length,
+          labCost,
+          expressExtraPerUnit,
+        })
+      )
+    )
   }, [
+    isEdit,
     labCost,
     domain,
     patientChargeOverridden,
     selectedOffering?.clinicPrice,
-    selectedOffering?.regularCost,
     units.length,
+    expressExtraPerUnit,
   ])
 
   // When base service changes, clear the offering.
@@ -395,6 +430,8 @@ export function LabCaseFormDialog({ open, onOpenChange, vendors, initialCase, on
       if (res.success) {
         setIsDirty(false)
         toast.success(isEdit ? 'Lab case updated' : 'Lab case created')
+        // The case is saved; a closed accounting month may have stopped its cost reaching the books.
+        surfaceApiWarning(res)
         onSaved()
       } else {
         surfaceApiError(res, 'Unexpected error — please try again')
@@ -437,8 +474,8 @@ export function LabCaseFormDialog({ open, onOpenChange, vendors, initialCase, on
                     type="button"
                     onClick={() => {
                       setDomain('internal')
+                      // The starting charge is filled in by the effect above.
                       setPatientChargeOverridden(false)
-                      setPatientCharge(labCost.toString())
                       setIsDirty(true)
                     }}
                     className={`rounded-md border px-3 py-2 text-left text-sm transition-colors ${
@@ -735,7 +772,11 @@ export function LabCaseFormDialog({ open, onOpenChange, vendors, initialCase, on
                   }}
                 />
                 <p className="text-[10px] text-muted-foreground">
-                  Defaults to lab cost. Adjust to add clinic margin.
+                  {isEdit
+                    ? 'The charge saved with this case.'
+                    : selectedOffering.clinicPrice != null
+                      ? `Starts at the price to patient set on the vendor’s page (${formatCurrency(selectedOffering.clinicPrice)} a unit)${expressTierNote(expressExtraPerUnit)}. Change it to charge something else.`
+                      : 'The vendor’s page sets no price to patient, so this starts at the lab cost. Change it to add the clinic’s margin.'}
                 </p>
               </div>
             )}

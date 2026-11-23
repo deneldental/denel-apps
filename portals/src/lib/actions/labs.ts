@@ -6,7 +6,8 @@ export interface LabExpenseReadyCase {
   serviceName: string
   labCost: number | null
   cost: number | null
-  expenseReadyAt: string
+  /** Not used any more: nothing stamps it (the lab's cost is booked when the case is ordered). */
+  expenseReadyAt: string | null
   externalExpenseId: string | null
   patient?: { id: string; name: string } | null
   externalPatientName: string | null
@@ -14,9 +15,9 @@ export interface LabExpenseReadyCase {
 }
 
 /**
- * Cases that have crossed the patient-payment threshold (or 2-week fallback)
- * and still owe the lab. Daily-report-form uses this to block submission
- * until each is cleared as an expense.
+ * The lab bills still to pay: every case that costs something, is not cancelled and has no payment
+ * recorded yet. Their cost is already on the books; the daily report lists them so the receptionist can
+ * record paying each lab, and never waits on them.
  */
 export async function getLabExpenseReadyCases() {
   const res = await api.get<LabExpenseReadyCase[]>('/api/labs/cases/expense-ready')

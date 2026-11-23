@@ -20,6 +20,7 @@ import { ServiceCsvControls } from '@/features/services/components/service-csv-c
 import { ServiceDoctorsSection } from '@/features/services/components/service-doctors-section'
 import { ServicePricingMatrix } from '@/features/services/components/service-pricing-matrix'
 import { ToothClassSection } from '@/features/services/components/tooth-class-section'
+import type { XrayType } from '@/features/xrays/types'
 import { getLabBaseServices, type LabBaseService } from '@/lib/actions/lab-base-services'
 import {
   type ApplicationScope,
@@ -35,6 +36,7 @@ import {
   type SalesTax,
   updateService,
 } from '@/lib/actions/services'
+import { getXrayTypes } from '@/lib/actions/xray-types'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { DataTable } from '@/shared/components/data-table/data-table'
@@ -88,6 +90,11 @@ interface ServiceRow {
   currency: string
   isActive: boolean
   discountEligible: boolean
+  /**
+   * "Pays doctor commission" (0240). Absent on a row fetched from a backend that did not know the field
+   * yet: the form shows the switch on but sends nothing about it until it is touched (`sendsCommission`).
+   */
+  earnsCommission?: boolean
   taxStatus: 'exempt' | 'standard' | 'zero_rated'
   icd10Code: string | null
   /** Approval state, not "sellable right now" (that's `isActive`). A rejected
@@ -158,6 +165,7 @@ const CHANGE_FIELD_LABELS: Record<string, string> = {
   category: 'Category',
   currency: 'Currency',
   discountEligible: 'Discount',
+  earnsCommission: 'Pays doctor commission',
   taxStatus: 'Tax status',
   taxIds: 'Taxes',
   tags: 'Tags',
@@ -182,7 +190,11 @@ const CHANGE_FIELD_LABELS: Record<string, string> = {
 
 const MONEY_FIELDS = new Set(['amount', 'priceMin', 'priceMax', 'costPrice'])
 
-function formatChangeValue(field: string, value: unknown): string {
+function formatChangeValue(
+  field: string,
+  value: unknown,
+  xrayTypeNames?: ReadonlyMap<string, string>
+): string {
   if (value === null || value === undefined || value === '') return '—'
   if (typeof value === 'boolean') return value ? 'Yes' : 'No'
   if (Array.isArray(value)) {
@@ -191,6 +203,9 @@ function formatChangeValue(field: string, value: unknown): string {
     return field === 'tags' ? value.join(', ') : `${value.length} selected`
   }
   if (MONEY_FIELDS.has(field) && typeof value === 'number') return formatGHS(value)
+  // An X-ray type is a uuid: say which type it is. One that is not among the types read (the list could not
+  // be read, or the type is gone) prints as it was, never blank.
+  if (field === 'xrayTypeId' && typeof value === 'string') return xrayTypeNames?.get(value) ?? value
   return String(value)
 }
 
@@ -238,7 +253,13 @@ interface ServiceFormProps {
   onSaved: () => void
 }
 
-function ServiceFormDialog({
+/**
+ * Services in these catalogues earn the doctor nothing, whatever the switch says (the server holds the
+ * same rule: `NO_COMMISSION_CATEGORIES`), so the form shows the switch off and does not let it be turned on.
+ */
+const CATEGORIES_THAT_EARN_NOTHING: ServiceCategory[] = ['xray', 'lab']
+
+export function ServiceFormDialog({
   category: initialCategory,
   existing,
   isAdmin,
@@ -248,12 +269,32 @@ function ServiceFormDialog({
   const [step, setStep] = useState(1)
   const [category, setCategory] = useState<ServiceCategory>(existing?.category ?? initialCategory)
   const [labBaseServiceId, setLabBaseServiceId] = useState<string>(existing?.labBaseServiceId ?? '')
+  // The X-ray type an X-ray service prices (P2-13): an X-ray is charged the price of the one active
+  // service linked to its type.
+  const [xrayTypeId, setXrayTypeId] = useState<string>(existing?.xrayTypeId ?? '')
   const [name, setName] = useState(existing?.name ?? '')
   // Inputs are cedis; the columns are integer pesewas (cents). Seed converts
   // down, `saveDetails` converts back up via `cedisToCents`.
   const [amount, setAmount] = useState(existing ? centsToCedisInput(existing.amount) : '')
   const [isActive, setIsActive] = useState(existing?.isActive ?? true)
   const [discountEligible, setDiscountEligible] = useState(existing?.discountEligible ?? true)
+  // What the administrator chose for a service that can earn; for X-ray and Lab it is off whatever this holds.
+  const [earnsCommission, setEarnsCommission] = useState(existing?.earnsCommission ?? true)
+  // Whether the administrator has touched the switch in this form.
+  const [commissionTouched, setCommissionTouched] = useState(false)
+  const paysNothingHere = CATEGORIES_THAT_EARN_NOTHING.includes(category)
+  const paysCommission = earnsCommission && !paysNothingHere
+  // A row that did not say whether the service pays (fetched from a backend that did not know the field yet,
+  // for the minutes a deploy takes) shows the switch on, but an "on" it never held must not be saved over
+  // what the server has: the Consultation is stored off. So a save of such a row sends nothing about the
+  // switch until it is touched; a new service, a row that says, a touched switch and the X-ray and Lab
+  // categories (which earn nothing) always send it.
+  const sendsCommission = !(
+    existing &&
+    existing.earnsCommission === undefined &&
+    !commissionTouched &&
+    !paysNothingHere
+  )
   const [scopeId, setScopeId] = useState<string>(existing?.scopeId ?? '')
   const [taxIds, setTaxIds] = useState<string[]>(existing?.taxIds ?? [])
   // Clinical work is exempt in the common case, so the form defaults there and
@@ -280,6 +321,16 @@ function ServiceFormDialog({
   const labBaseServices = useMemo(
     () => (labBaseServicesQuery.data ?? []).filter((b) => b.isActive),
     [labBaseServicesQuery.data]
+  )
+
+  // The X-ray types to pick from, read only once X-ray is the category. The key is the one the X-ray screens
+  // share. A type that was switched off still shows for the service that has it.
+  const xrayTypesQuery = useApiQuery<XrayType[]>(queryKeys.xrays.types(), () => getXrayTypes(), {
+    enabled: category === 'xray',
+  })
+  const xrayTypes = useMemo(
+    () => (xrayTypesQuery.data ?? []).filter((t) => t.active || t.id === xrayTypeId),
+    [xrayTypesQuery.data, xrayTypeId]
   )
 
   const scopesQuery = useApiQuery<ApplicationScope[]>(queryKeys.services.scopes(), () =>
@@ -331,10 +382,14 @@ function ServiceFormDialog({
       priceMax: null,
       isActive,
       discountEligible,
+      ...(sendsCommission ? { earnsCommission: paysCommission } : {}),
       tags,
       // Cleared when the category moves away from Lab, so a re-categorised
       // service never keeps a dangling base-template reference.
       labBaseServiceId: category === 'lab' && labBaseServiceId ? labBaseServiceId : null,
+      // Same for the X-ray type: only an X-ray service has one, and a service moved to another category
+      // is unlinked. The server refuses a type another active service already prices (409, a sentence).
+      xrayTypeId: category === 'xray' && xrayTypeId ? xrayTypeId : null,
     }
     const target = existing ?? saved
     const res = target
@@ -375,7 +430,10 @@ function ServiceFormDialog({
   }
 
   return (
-    <SheetContent className="!w-full overflow-y-auto sm:!max-w-[640px]">
+    <SheetContent
+      aria-describedby={undefined}
+      className="!w-full overflow-y-auto sm:!max-w-[640px]"
+    >
       <SheetHeader className="mb-2">
         <SheetTitle>
           {current ? 'Edit' : 'Create'} Service — {categoryLabel(category)}
@@ -476,6 +534,38 @@ function ServiceFormDialog({
               </div>
             )}
 
+            {/* An X-ray is charged the price of the one active X-ray service linked to its type, when the
+                X-ray is saved for a patient. The type list is the one the X-ray screens use. */}
+            {category === 'xray' && (
+              <div className="space-y-2">
+                <Label htmlFor="service-xray-type">X-ray type</Label>
+                <Select
+                  value={xrayTypeId || '__none'}
+                  onValueChange={(v) => setXrayTypeId(v === '__none' ? '' : v)}
+                  disabled={saving}
+                >
+                  <SelectTrigger id="service-xray-type">
+                    <SelectValue placeholder="Which X-ray this service prices" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none">Not linked</SelectItem>
+                    {xrayTypes.map((t) => (
+                      <SelectItem key={t.id} value={t.id}>
+                        {t.displayName}
+                        {t.active ? '' : ' (switched off)'}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  The X-ray is charged this price when it is saved for a patient with this type. A
+                  type has one price, and without a type nothing is charged automatically. A linked
+                  service is charged when the X-ray is saved, so it is not offered on estimates,
+                  walk-ins or payments.
+                </p>
+              </div>
+            )}
+
             <div className="space-y-2">
               <Label>Service name</Label>
               <Input
@@ -497,6 +587,13 @@ function ServiceFormDialog({
                 onChange={(e) => setAmount(e.target.value)}
                 disabled={saving}
               />
+              {/* A lab case is priced from the vendor's own page ("Price to patient"), not from here. */}
+              {category === 'lab' && (
+                <p className="text-xs text-muted-foreground">
+                  Used when this service is added to an estimate or a payment. A lab case uses the
+                  price set on the vendor's page.
+                </p>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -579,6 +676,25 @@ function ServiceFormDialog({
                 onCheckedChange={setDiscountEligible}
                 disabled={saving}
               />
+            </div>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <Label>Pays doctor commission</Label>
+                <Switch
+                  aria-label="Pays doctor commission"
+                  checked={paysCommission}
+                  onCheckedChange={(on) => {
+                    setCommissionTouched(true)
+                    setEarnsCommission(on)
+                  }}
+                  disabled={saving || paysNothingHere}
+                />
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {paysNothingHere
+                  ? 'X-ray and lab services earn nothing for the doctor, so this is off. The doctor still appears on the invoice line.'
+                  : 'Turn this off for a service the doctor should not earn from, such as the consultation. The doctor still appears on the invoice line.'}
+              </p>
             </div>
             {!isAdmin && (
               <p className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
@@ -801,6 +917,22 @@ export default function ServicesPage() {
     { enabled: !permsLoading && isAdmin }
   )
   const changeRequests = changeRequestsQuery.data ?? []
+
+  // The review table names an X-ray type by its display name instead of printing its uuid. The types are
+  // read (the cache entry the Services form and the X-ray screens share) only when a request changes one.
+  const reviewNeedsXrayTypes =
+    isAdmin && changeRequests.some((r) => changedFields(r).includes('xrayTypeId'))
+  const xrayTypesForReview = useApiQuery<XrayType[]>(
+    queryKeys.xrays.types(),
+    () => getXrayTypes(),
+    {
+      enabled: reviewNeedsXrayTypes,
+    }
+  )
+  const xrayTypeNames = useMemo(
+    () => new Map((xrayTypesForReview.data ?? []).map((t) => [t.id, t.displayName] as const)),
+    [xrayTypesForReview.data]
+  )
 
   const loading =
     permsLoading || servicesQuery.isLoading || (isAdmin && changeRequestsQuery.isLoading)
@@ -1154,8 +1286,8 @@ export default function ServicesPage() {
                                     {CHANGE_FIELD_LABELS[f] ?? f}
                                   </span>{' '}
                                   <span className="font-mono text-muted-foreground">
-                                    {formatChangeValue(f, r.currentValue?.[f])} →{' '}
-                                    {formatChangeValue(f, r.requestedValue?.[f])}
+                                    {formatChangeValue(f, r.currentValue?.[f], xrayTypeNames)} →{' '}
+                                    {formatChangeValue(f, r.requestedValue?.[f], xrayTypeNames)}
                                   </span>
                                 </div>
                               ))}

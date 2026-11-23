@@ -5,10 +5,10 @@ import { createEstimate, createStandaloneEstimate } from '@/lib/actions/worklist
 import { PatientPicker } from '@/shared/components/patient-picker'
 import {
   computeServiceLinesTotal,
-  previewServiceLine,
   type ServiceLine,
   ServiceLinesEditor,
   serviceLinesNeedSurchargeConfirm,
+  toEstimateLineInput,
   useServiceCatalog,
 } from '@/shared/components/service-lines-editor'
 import { Button } from '@/shared/components/ui/button'
@@ -22,7 +22,6 @@ import {
   SheetTitle,
 } from '@/shared/components/ui/sheet'
 import { Textarea } from '@/shared/components/ui/textarea'
-import { inputToCents } from '@/shared/utils/currency'
 import { ghs } from './shared'
 
 interface Props {
@@ -99,28 +98,7 @@ export function CreateEstimateSheet({
       return
     }
 
-    const mappedLines = lines.map((l) => ({
-      serviceId: l.serviceId,
-      variantName: l.variantName || null,
-      toothClassId: l.toothClassId || null,
-      quantity: previewServiceLine(l).quantity,
-      surcharge:
-        l.surchargeType !== 'none' && l.surchargeValue > 0
-          ? {
-              type: l.surchargeType as 'percent' | 'amount',
-              value:
-                l.surchargeType === 'amount' ? inputToCents(l.surchargeValue) : l.surchargeValue,
-            }
-          : null,
-      discount:
-        l.discountType !== 'none' && l.discountValue > 0
-          ? {
-              type: l.discountType as 'percent' | 'amount',
-              value: l.discountType === 'amount' ? inputToCents(l.discountValue) : l.discountValue,
-              reason: l.discountReason || null,
-            }
-          : null,
-    }))
+    const mappedLines = lines.map(toEstimateLineInput)
 
     const res =
       !isStandalone && appointmentId
@@ -156,7 +134,9 @@ export function CreateEstimateSheet({
         </SheetHeader>
 
         <div className="space-y-4 pt-4">
-          {!planId && !patientId && (
+          {/* A visit already names its patient: there is nobody to pick, and picking one here used to
+              make the estimate WITHOUT the visit (Task 8.15). */}
+          {!planId && !patientId && !appointmentId && (
             <div className="space-y-1.5">
               <Label>Patient</Label>
               <PatientPicker

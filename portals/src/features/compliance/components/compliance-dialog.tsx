@@ -62,9 +62,10 @@ export function ComplianceDialog({
     reminderEnabled: editRecord?.reminderEnabled ?? false,
     reminderMonthsBefore: editRecord?.reminderMonthsBefore ?? 3,
     reminderPhones: editRecord?.reminderPhones ?? ([] as string[]),
-    reminderMessage:
-      editRecord?.reminderMessage ??
-      'Reminder: Your {documentName} expires on {dateExpired}. Please renew soon.',
+    // Empty unless the document has a message of its own: blank means the shared text (CRM → SMS
+    // Templates → Compliance — Renewal reminder). It used to start with a sentence that was saved
+    // with every document, which left the shared text unused (batch B2, 3-12).
+    reminderMessage: editRecord?.reminderMessage ?? '',
     documentUrl: editRecord?.documentUrl ?? '',
   }
 
@@ -89,6 +90,7 @@ export function ComplianceDialog({
     form.reminderPhones.join(',') !== initialForm.reminderPhones.join(',')
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })
@@ -392,13 +394,19 @@ export function ComplianceDialog({
                       id="compliance-reminderMessage"
                       value={form.reminderMessage}
                       onChange={(e) => set('reminderMessage', e.target.value)}
-                      placeholder="e.g. Reminder: Your {documentName} expires on {dateExpired}. Please renew soon."
+                      placeholder="Leave blank to use the shared text"
                       maxLength={500}
                       rows={3}
+                      aria-describedby="compliance-reminderMessage-hint"
                     />
-                    <p className="text-xs text-muted-foreground">
-                      Use <code>{'{documentName}'}</code> and <code>{'{dateExpired}'}</code> as
-                      template tokens.
+                    <p
+                      id="compliance-reminderMessage-hint"
+                      className="text-xs text-muted-foreground"
+                    >
+                      Leave blank to use the shared text (CRM → SMS Templates → Compliance — Renewal
+                      reminder). To write your own for this document, you can use{' '}
+                      <code>{'{documentName}'}</code>, <code>{'{dateExpired}'}</code> and{' '}
+                      <code>{'{daysLabel}'}</code>.
                     </p>
                   </div>
                 </div>

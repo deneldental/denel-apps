@@ -143,7 +143,10 @@ describe('one method, the common case', () => {
     await waitFor(() => expect(createPayment).toHaveBeenCalledTimes(1))
     const sent = vi.mocked(createPayment).mock.calls[0][0] as unknown as Record<string, unknown>
     expect(sent.sources).toEqual([{ method: 'cash', amount: 15000 }])
-    // The methods ARE the amount: no total of its own for the server to disagree with.
+    // The methods ARE the amount: the body carries no total of its own beside them. The payment names
+    // its services (`lines`), so the server prices those itself and refuses methods that do not add up
+    // to that price, tax included; the sheet checks the sum before it sends
+    // (`one-time-payment-service-lines.test.tsx`).
     expect(sent).not.toHaveProperty('amount')
     expect(sent).not.toHaveProperty('method')
   })
@@ -163,8 +166,9 @@ describe('adding a second method', () => {
     expect(options).toEqual(['Cash', 'Mobile Money'])
   })
 
-  // Review §8.16: a one-time payment pays no invoice, so wallet credit would pay nothing (the
-  // server refuses it); the desk is not offered it.
+  // The desk is not offered the wallet: paying from stored credit is done on Receive Payment, which
+  // shows the credit available and checks the payment against it (Review §8.16; the sheet's
+  // `NOT_A_ONE_TIME_METHOD` says why).
   it('never offers the wallet, and never starts with it', async () => {
     lookup.methods = [WALLET, CARD, MOMO]
     mount()

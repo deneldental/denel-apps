@@ -1,8 +1,10 @@
-import { ChevronDown, Loader2, Lock, LogOut } from 'lucide-react'
+import { ChevronDown, Loader2, Lock, LogOut, UserRound } from 'lucide-react'
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { lockKiosk } from '@/lib/actions/kiosk'
 import { authClient } from '@/lib/auth-client'
+import { roleLabel } from '@/lib/modules'
 import { cn } from '@/lib/utils'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import {
@@ -23,16 +25,6 @@ export interface UserMenuUser {
   role?: string | null
 }
 
-/** "external_trainer" → "External Trainer" */
-function formatRoleLabel(raw: string | null | undefined): string {
-  if (!raw) return 'No role'
-  return raw
-    .split(/[_\-\s]+/)
-    .filter(Boolean)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
-    .join(' ')
-}
-
 function initialsOf(name: string): string {
   return name
     .split(' ')
@@ -49,14 +41,14 @@ function initialsOf(name: string): string {
  * avatar + caret on narrow screens.
  */
 export function UserMenu({ user, className }: { user: UserMenuUser | null; className?: string }) {
-  const [isLoggingOut, setIsLoggingOut] = useState(false)
+  const [isSigningOut, setIsSigningOut] = useState(false)
   // sessionStorage is synchronous, so this reads correctly on first render —
   // no effect needed, and `handleLockStation` full-page-navigates away
   // whenever it changes, so there's nothing to resync later.
   const [isKioskMode] = useState(() => sessionStorage.getItem('kiosk_mode') === 'true')
 
   const fullName = user?.name || 'User'
-  const roleName = formatRoleLabel(user?.roleId || user?.role)
+  const roleName = roleLabel(user?.roleId || user?.role)
 
   const handleLockStation = async () => {
     try {
@@ -67,29 +59,31 @@ export function UserMenu({ user, className }: { user: UserMenuUser | null; class
     window.location.href = '/kiosk'
   }
 
-  const handleLogout = async () => {
+  // One word for it everywhere (UX-20): the menu item, the toasts, My profile and the HR Sessions tab
+  // all say "sign out".
+  const handleSignOut = async () => {
     try {
-      setIsLoggingOut(true)
-      toast.loading('Logging out...', { id: 'logout' })
+      setIsSigningOut(true)
+      toast.loading('Signing out…', { id: 'logout' })
 
       await authClient.signOut({
         fetchOptions: {
           onSuccess: () => {
-            toast.success('Logged out successfully', { id: 'logout' })
+            toast.success('Signed out successfully', { id: 'logout' })
             // Hard reload clears all client-side state/cache
             window.location.href = '/auth/login'
           },
           onError: (error) => {
-            console.error('Logout error:', error)
-            toast.error('Failed to logout. Please try again.', { id: 'logout' })
-            setIsLoggingOut(false)
+            console.error('Sign-out error:', error)
+            toast.error('Could not sign out. Please try again.', { id: 'logout' })
+            setIsSigningOut(false)
           },
         },
       })
     } catch (error) {
-      console.error('Logout error:', error)
-      toast.error('An error occurred during logout', { id: 'logout' })
-      setIsLoggingOut(false)
+      console.error('Sign-out error:', error)
+      toast.error('Could not sign out. Please try again.', { id: 'logout' })
+      setIsSigningOut(false)
     }
   }
 
@@ -167,16 +161,27 @@ export function UserMenu({ user, className }: { user: UserMenuUser | null; class
             <DropdownMenuSeparator />
           </>
         )}
-        <DropdownMenuItem onClick={handleLogout} disabled={isLoggingOut} className="cursor-pointer">
-          {isLoggingOut ? (
+        {/* P1-04 — every role's own page (route-access SELF_SERVICE_PREFIXES). */}
+        <DropdownMenuItem asChild className="cursor-pointer">
+          <Link to="/profile">
+            <UserRound className="mr-2 h-4 w-4" />
+            My profile
+          </Link>
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onClick={handleSignOut}
+          disabled={isSigningOut}
+          className="cursor-pointer"
+        >
+          {isSigningOut ? (
             <>
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              Logging out...
+              Signing out…
             </>
           ) : (
             <>
               <LogOut className="mr-2 h-4 w-4" />
-              Logout
+              Sign out
             </>
           )}
         </DropdownMenuItem>

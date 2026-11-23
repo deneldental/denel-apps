@@ -12,10 +12,10 @@
 import { and, count, desc, eq, gt, isNull, lt, sql } from 'drizzle-orm'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import * as schema from '../db/schema'
-import { getBranding } from './branding'
 import { logError } from './logger'
 import { hashOtp, timingSafeEqualHex } from './otp-hash'
 import { sendSMS } from './sms'
+import { clinicNameForSms } from './sms-templates'
 
 type DB = NodePgDatabase<typeof schema>
 
@@ -106,8 +106,7 @@ export async function requestStaffOtp(
   // an auth event) so they stay visible to operators rather than to attackers.
   void (async () => {
     try {
-      const branding = await getBranding().catch(() => null)
-      const brandShort = branding?.shortName ?? 'Denel'
+      const brandShort = await clinicNameForSms()
       const result = await sendSMS([
         { phone, message: smsBody(code, purpose, brandShort), sensitive: true },
       ])

@@ -44,18 +44,18 @@ describe('Consents sub-navigation', () => {
     expect(linkLabels()).toEqual(['Ortho'])
   })
 
-  it('shows reception the pages they can open, without Templates', () => {
+  it('shows reception the pages they can open, without Templates or Surgical', () => {
     renderLayout({
       ...base,
       isAdmin: false,
       accessibleModules: ['ortho_consent', 'compliance', 'messaging'],
     })
-    expect(linkLabels()).toEqual(['All Consents', 'Pending', 'Ortho', 'Surgical', 'Sign'])
+    expect(linkLabels()).toEqual(['All Consents', 'Pending', 'Ortho', 'Sign'])
   })
 
-  it('shows an admin everything that is still in use, without Templates', () => {
+  it('shows an admin everything that is still in use, without Templates or Surgical', () => {
     renderLayout({ ...base, isAdmin: true, accessibleModules: [] })
-    expect(linkLabels()).toEqual(['All Consents', 'Pending', 'Ortho', 'Surgical', 'Sign'])
+    expect(linkLabels()).toEqual(['All Consents', 'Pending', 'Ortho', 'Sign'])
   })
 
   it('never offers Templates, to anyone (D5)', () => {
@@ -63,8 +63,15 @@ describe('Consents sub-navigation', () => {
     expect(screen.queryByRole('link', { name: /templates/i })).not.toBeInTheDocument()
   })
 
+  // Task 8.10: the Surgical page is a "coming soon" placeholder (no forms exist yet), so it is not
+  // offered. Hidden, not removed: its route and the old compliance link still work (consent-routes).
+  it('never offers Surgical, to anyone: its page is only a placeholder', () => {
+    renderLayout({ ...base, isAdmin: true, accessibleModules: [] })
+    expect(screen.queryByRole('link', { name: /surgical/i })).not.toBeInTheDocument()
+  })
+
   it('shows a compliance holder without ortho_consent no Ortho tab', () => {
     renderLayout({ ...base, isAdmin: false, accessibleModules: ['compliance'] })
-    expect(linkLabels()).toEqual(['All Consents', 'Pending', 'Surgical', 'Sign'])
+    expect(linkLabels()).toEqual(['All Consents', 'Pending', 'Sign'])
   })
 })

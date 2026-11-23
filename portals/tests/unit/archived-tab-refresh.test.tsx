@@ -9,6 +9,7 @@ import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArchivedTab } from '@/features/patients/components/archived-tab'
+import { PermissionsProvider } from '@/lib/permissions-context'
 import { renderWithRouter } from './_test-utils'
 
 vi.mock('@/lib/actions/invoices-v2', () => ({
@@ -40,7 +41,13 @@ describe('ArchivedTab — restore refreshes the ledger [Medium]', () => {
   it('calls onRefresh after successfully restoring an invoice', async () => {
     const onRefresh = vi.fn()
     const user = userEvent.setup()
-    renderWithRouter(<ArchivedTab patientId="p-1" isAdmin={true} onRefresh={onRefresh} />)
+    // Restore asks payments:delete (fix round 1 of Task 8.10), so the person is an administrator here, as
+    // the tab's own `isAdmin` already said. The gate itself is pinned in documents-tab-delete-gate.test.tsx.
+    renderWithRouter(
+      <PermissionsProvider value={{ isAdmin: true, scopes: ['portal'], accessibleModules: [] }}>
+        <ArchivedTab patientId="p-1" isAdmin={true} onRefresh={onRefresh} />
+      </PermissionsProvider>
+    )
 
     const restoreButton = await screen.findByRole('button', { name: /restore/i })
     await user.click(restoreButton)

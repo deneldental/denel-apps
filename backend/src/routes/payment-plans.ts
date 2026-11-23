@@ -1,4 +1,4 @@
-﻿import { formatAmount } from '@denel/utils'
+﻿import { formatAmount, SMS_TEMPLATE_REGISTRY, textAudience } from '@denel/utils'
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from 'drizzle-orm'
 import { type Context, Hono } from 'hono'
 import { z } from 'zod'
@@ -12,8 +12,7 @@ import {
   paymentPlanTemplates,
 } from '../db/schema'
 import { verifyAdminPassword } from '../lib/archive'
-import { getBranding } from '../lib/branding'
-import { DEFAULT_SMS_TEMPLATES } from '../lib/constants'
+import { COMMISSION_RATE_MESSAGE, commissionRateSchema } from '../lib/commission-rate'
 import { errMessage } from '../lib/error-message'
 import { issueInvoice } from '../lib/invoice-service'
 import {
@@ -23,6 +22,7 @@ import {
 } from '../lib/ledger-service'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { contactPhoneOf } from '../lib/patient-contact'
 import { getPlanDetail, postedPaidByPlan } from '../lib/payment-plan-detail'
 import {
   type CreatePlanInput,
@@ -30,9 +30,10 @@ import {
   recomputeScheduleStatuses,
   refreshPlanStatus,
 } from '../lib/payment-plan-service'
+import { computeOverdueAmount } from '../lib/plan-overdue'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
-import { resolveSmsTemplate } from '../lib/sms-templates'
+import { clinicNameForSms, renderSms, resolveSmsTemplate } from '../lib/sms-templates'
 import type { HonoEnv } from '../lib/types'
 
 const paymentPlansApp = new Hono<HonoEnv>()
@@ -196,8 +197,15 @@ paymentPlansApp.post('/', async (c) => {
       }
       const scheduleType: 'fixed' | 'flexible' = planType === 'flexible' ? 'flexible' : 'fixed'
 
-      // Validate discount shape per line — type/value must agree.
+      // Validate each line before any plan, invoice or line is written: a commission is a
+      // percentage of the line, 0–100 (batch B2, 3-13); the discount's type and value must agree.
       for (const ln of data.lines as any[]) {
+        if (
+          ln.commissionRate != null &&
+          !commissionRateSchema.safeParse(ln.commissionRate).success
+        ) {
+          return c.json({ error: COMMISSION_RATE_MESSAGE }, 400)
+        }
         if (ln.discountType && !['none', 'percent', 'amount'].includes(ln.discountType)) {
           return c.json({ error: `invalid discountType: ${ln.discountType}` }, 400)
         }
@@ -721,6 +729,9 @@ async function listPlansByStatus(c: Context<HonoEnv>, statuses: readonly string[
             phone: true,
             patientId: true,
             isChild: true,
+            // The dashboard previews the payment reminder ("what the server will send"), which is
+            // addressed to a child's guardian by name (Task 8.9).
+            guardianName: true,
             guardianPhone: true,
           },
         },
@@ -743,50 +754,8 @@ async function listPlansByStatus(c: Context<HonoEnv>, statuses: readonly string[
   }
 }
 
-// Authoritative overdue-amount calc. Treats numeric DECIMAL columns as either
-// number or string (DECIMAL arrives as string from some drivers — see commit
-// 2da763f for the same trap on the finance side).
-function computeOverdueAmount(
-  plan: {
-    amountPerInstallment: number | string | null
-    paymentFrequency: string | null
-    startDate: Date | string
-  },
-  paid: number
-): number {
-  const per = toNumber(plan.amountPerInstallment)
-  if (!per || !plan.paymentFrequency) return 0
-  const start = new Date(plan.startDate)
-  if (Number.isNaN(start.getTime())) return 0
-
-  const diffDays = Math.floor((Date.now() - start.getTime()) / (1000 * 60 * 60 * 24))
-  if (diffDays <= 0) return 0
-
-  let expectedInstallments = 0
-  switch (plan.paymentFrequency) {
-    case 'weekly':
-      expectedInstallments = Math.floor(diffDays / 7)
-      break
-    case 'biweekly':
-      expectedInstallments = Math.floor(diffDays / 14)
-      break
-    case 'monthly':
-      expectedInstallments = Math.floor(diffDays / 30)
-      break
-    default:
-      return 0
-  }
-
-  const expectedAmount = expectedInstallments * per
-  return Math.max(0, expectedAmount - paid)
-}
-
-function toNumber(v: number | string | null | undefined): number {
-  if (v == null) return 0
-  if (typeof v === 'number') return Number.isFinite(v) ? v : 0
-  const n = Number(v)
-  return Number.isFinite(n) ? n : 0
-}
+// The overdue amount (computeOverdueAmount) lives in lib/plan-overdue.ts: the payment reminder
+// states the same figure this list shows (batch B2, 3-10).
 
 // ── Templates ─────────────────────────────────────────────────────────────────
 
@@ -1103,8 +1072,8 @@ paymentPlansApp.get('/:id', async (c) => {
 
 /** Send the plan-created SMS to the patient (or guardian, if the patient is a
  *  child). Wrapped in try/catch — failure to deliver SMS never fails the
- *  underlying plan creation. */
-async function sendPlanCreatedSms(opts: {
+ *  underlying plan creation. Exported for tests. */
+export async function sendPlanCreatedSms(opts: {
   db: ReturnType<typeof getDb>
   patientId: string
   planTotal: number
@@ -1117,40 +1086,57 @@ async function sendPlanCreatedSms(opts: {
     const { db, patientId, planTotal, scheduleType, numberOfInstallments, lines, userId } = opts
     const [patient] = await db.select().from(patientsTable).where(eq(patientsTable.id, patientId))
     if (!patient) return
-    const phone = patient.isChild && patient.guardianPhone ? patient.guardianPhone : patient.phone
+    // The one phone rule every text to a patient uses (final review R2-9b).
+    const phone = contactPhoneOf(patient)
     if (!phone) return
 
-    const branding = await getBranding()
-    const template = await resolveSmsTemplate(
-      db,
-      'payment_plan:created',
-      process.env.PAYMENT_PLAN_CREATED_SMS || DEFAULT_SMS_TEMPLATES.paymentPlanCreated
-    )
     const treatmentTypes =
       (lines ?? [])
         .map((l) => l.description?.trim())
         .filter((s): s is string => !!s)
         .join(', ') || 'treatment'
-    const installments =
-      scheduleType === 'fixed' && numberOfInstallments ? String(numberOfInstallments) : 'flexible'
     // `planTotal` is integer CENTS (it comes straight off `invoices.total`), and
     // the template reads "a payment plan of GHS {total}". Formatting the raw cent
     // count quoted every patient 100x their real plan: a GHS 1,600.00 plan was
     // texted as "GHS 160000.00". `formatAmount` is the cents-aware formatter and
     // emits no symbol, which is what the template wants.
-    const perInstallmentCents =
-      scheduleType === 'fixed' && numberOfInstallments && numberOfInstallments > 0
-        ? Math.round(planTotal / numberOfInstallments)
-        : planTotal
-    const perInstallment = formatAmount(perInstallmentCents)
+    const total = formatAmount(planTotal)
+    const clinicName = await clinicNameForSms()
 
-    const message = template
-      .replace(/\{Patientname\}/g, patient.name)
-      .replace(/\{ClinicName\}/g, branding.shortName || branding.name || 'Denel')
-      .replace(/\{total\}/g, formatAmount(planTotal))
-      .replace(/\{installments\}/g, installments)
-      .replace(/\{perInstallment\}/g, perInstallment)
-      .replace(/\{treatmenttypes\}/g, treatmentTypes)
+    // A fixed plan tells the patient its instalments; the exact ones are on the plan itself, and the
+    // amount is the total over the count (a pesewa of rounding is accepted). A flexible plan — or a
+    // fixed one with no count — has none, so it gets the text of its own that promises none (batch
+    // B2, 3-11): it used to say "Payable in flexible installments of GHS {the whole total}".
+    const isFixed = scheduleType === 'fixed' && !!numberOfInstallments && numberOfInstallments > 0
+    // Who the text is for (Task 8.9): it goes to a child's guardian, so it is addressed to the
+    // guardian and says whose treatment the plan is for.
+    const audience = textAudience(patient)
+    const message = isFixed
+      ? renderSms(
+          await resolveSmsTemplate(
+            db,
+            'payment_plan:created',
+            process.env.PAYMENT_PLAN_CREATED_SMS ||
+              SMS_TEMPLATE_REGISTRY['payment_plan:created'].defaultText
+          ),
+          {
+            patientName: patient.name,
+            ...audience,
+            clinicName,
+            total,
+            installments: String(numberOfInstallments),
+            perInstallment: formatAmount(Math.round(planTotal / numberOfInstallments)),
+            treatmentTypes,
+          }
+        )
+      : renderSms(
+          await resolveSmsTemplate(
+            db,
+            'payment:plan_flexible',
+            SMS_TEMPLATE_REGISTRY['payment:plan_flexible'].defaultText
+          ),
+          { patientName: patient.name, ...audience, clinicName, total, treatmentTypes }
+        )
 
     await sendSMS([{ phone, message, patientId: patient.id }], undefined, 'bulk', userId)
   } catch (err) {

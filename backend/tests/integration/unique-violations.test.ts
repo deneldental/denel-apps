@@ -50,6 +50,7 @@ import {
   isLocalDb,
   localDb,
   signInAs,
+  TEST_PASSWORD,
   type TestApp,
 } from './_session'
 
@@ -282,7 +283,7 @@ describe.skipIf(skip)('a duplicate is answered with its own message (F25)', () =
     await isHeld
 
     const answer = send('POST', `/api/staff/${member.id}/setup-credentials`, {
-      defaultPassword: 'a-long-first-password',
+      defaultPassword: TEST_PASSWORD,
     })
     await new Promise((resolve) => setTimeout(resolve, 600)) // it is now waiting on the other row
     commit()

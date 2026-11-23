@@ -60,8 +60,8 @@ export class PermissionEngine {
       //
       // `roleId` ONLY — never `user.role` (L11). `role` is the column Better
       // Auth's admin() plugin writes via `/api/auth/admin/set-role` and
-      // `/admin/create-user`, both of which are mounted and reachable and
-      // neither of which touches `roleId`. `roleId` is the FK into our RBAC
+      // `/admin/create-user` (the latter answers 404 over HTTP since P1-36, but
+      // can still be called in-process), neither of which touches `roleId`. `roleId` is the FK into our RBAC
       // `roles` table that every other permission decision resolves from.
       //
       // The looser `|| user.role === 'admin'` form was removed from

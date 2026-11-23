@@ -1,3 +1,4 @@
+import { appScopeLabel, ROLE_DELEGATION_REFUSAL } from '@denel/rbac'
 import {
   Button,
   Label,
@@ -10,11 +11,24 @@ import {
   Separator,
   Switch,
 } from '@denel/ui'
+import { PASSWORD_RULE_HINT } from '@denel/utils'
 import { KeyRound, Layers, Loader2, Lock, ShieldCheck } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { roleOptionsFor } from '@/features/staff/__mock__/team-members'
-import { roleControlFor } from '@/features/staff/role-access'
+import {
+  NO_SIGN_IN_ACCOUNT,
+  RESET_PASSWORD_BUTTON,
+  RESET_PASSWORD_IDS,
+  RESET_PASSWORD_INTRO,
+  resetPasswordDescribedBy,
+  resetPasswordLabel,
+} from '@/features/staff/reset-password-copy'
+import {
+  loginActionRules,
+  passwordToSetProblem,
+  roleControlFor,
+} from '@/features/staff/role-access'
 import {
   type AvailableBundle,
   grantUserBundle,
@@ -30,6 +44,7 @@ import { SheetFormLayout } from '@/shared/components/sheet-form-layout'
 import { StatusBadge } from '@/shared/components/status-badge'
 import { TagBadge } from '@/shared/components/tag-badge'
 import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
+import { usePermissions } from '@/shared/hooks/use-permissions'
 import { useCanAssignAnyRole } from '@/shared/hooks/use-role-authority'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { surfaceApiError } from '@/shared/lib/api-error'
@@ -43,6 +58,8 @@ interface StaffAccessProps {
   userId?: string | null
   positionTag?: string | null
   role?: string | null
+  /** The role the login is judged by when someone acts on it (Better Auth's admin counts). */
+  loginRole?: string | null
   fullName?: string | null
 }
 
@@ -54,8 +71,8 @@ interface StaffAccessProps {
  *   • Clinic tag (positionTag): staff vs non-staff — drives default PWA
  *     bundle auto-grant.
  *   • System role: composes role bundles.
- *   • Portal/PWA scope toggles: per-user surface access.
- *   • Per-user bundle grants: granular additive permissions on top of role.
+ *   • Portal / Team app switches: where this person can sign in, as exceptions to their role.
+ *   • Extra bundles for this person: additive permissions on top of their role.
  *
  * The `bundle_pwa_standard` row is shown but disabled when granted via
  * positionTag — HR has to flip the tag, not the bundle, to revoke it.
@@ -74,6 +91,14 @@ export function EditAccessSheet({
   // An administrator may give any role, change scopes and grant bundles; an HR administrator
   // only the everyday roles, and not the scope/bundle controls (those calls need an administrator).
   const canAssignAnyRole = useCanAssignAnyRole()
+  // OQ-5a — resetting someone's password hands their login to whoever set it, so an HR
+  // administrator may do it only for the people whose role they may manage (the server refuses the
+  // rest with the same sentence). Decided once the viewer's permissions are known.
+  const { isAdmin, isLoading: permissionsLoading } = usePermissions()
+  const resetRefusal = permissionsLoading
+    ? null
+    : loginActionRules(isAdmin, staff.loginRole ?? staff.role, !!staff.userId).resetPassword
+  const resetBlocked = permissionsLoading || resetRefusal !== null
   const [positionTag, setPositionTag] = useState<PositionTag>('staff')
   const [role, setRole] = useState<string>(UNASSIGNED)
   // Initialised to null so scope rows render only after the data-fetch resolves,
@@ -89,6 +114,11 @@ export function EditAccessSheet({
   // already been typed.
   const [resetPassword, setResetPassword] = useState('')
   const [resettingPassword, setResettingPassword] = useState(false)
+  // The one password rule (P1-16) on exactly what is sent (trimmed). The server checks it again,
+  // against the person's e-mail too, which this sheet does not have; its refusal is shown as is.
+  const resetProblem = passwordToSetProblem(resetPassword)
+  // The problem is said once something has been typed; the box and the line are tied together.
+  const showResetProblem = resetPassword.length > 0 && resetProblem !== null
 
   // useSubmitGuard handles the batched positionTag+role submit with
   // double-submit prevention and guaranteed finally cleanup.
@@ -152,6 +182,7 @@ export function EditAccessSheet({
   const anyPending = pendingCount > 0
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty: isDirty && !isSubmitting && !anyPending,
     onClose: () => onOpenChange(false),
   })
@@ -191,8 +222,9 @@ export function EditAccessSheet({
   async function handleResetPassword() {
     if (!staff.id) return
     const next = resetPassword.trim()
-    if (next.length < 10) {
-      toast.error('New password must be at least 10 characters.')
+    const problem = passwordToSetProblem(resetPassword)
+    if (problem) {
+      toast.error(problem)
       return
     }
     setResettingPassword(true)
@@ -282,9 +314,13 @@ export function EditAccessSheet({
   // Portal → Specialists) or for a role only an administrator may change. Detected off the SAVED
   // role (initialState), not the live `role` state, since with no Select in the read-only
   // branches the two never diverge anyway.
+  // The role the login is judged by (`staff.loginRole`) decides it, not the stored one alone: a login
+  // with no role that an Administrator gave access of its own is Administrator-only too, because the
+  // server refuses an HR administrator who tries to give it a role.
   const roleControl = roleControlFor(
     initialState.role === UNASSIGNED ? null : initialState.role,
-    canAssignAnyRole
+    canAssignAnyRole,
+    staff.loginRole
   )
 
   return (
@@ -293,7 +329,7 @@ export function EditAccessSheet({
         open={open}
         onOpenChange={guardedOnOpenChange}
         title="Edit access"
-        description="Clinic tag, system role, portal/PWA scope, and per-user bundle grants."
+        description="Clinic tag, system role, where they can sign in, and extra bundles for this person."
         size="md"
         submitLabel="Save changes"
         submitting={isSubmitting}
@@ -309,14 +345,14 @@ export function EditAccessSheet({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="staff">Staff — auto-grant PWA Standard bundle</SelectItem>
-                <SelectItem value="non_staff">Non-staff — no auto PWA grant</SelectItem>
+                <SelectItem value="staff">Staff — gets the Team app standard bundle</SelectItem>
+                <SelectItem value="non_staff">Non-staff — no automatic Team app bundle</SelectItem>
               </SelectContent>
             </Select>
             <p className="text-xs text-muted-foreground">
-              The clinic tag drives the default PWA bundle. Flip to <strong>Staff</strong> to
-              auto-grant <em>PWA Standard Access</em>; flip to <strong>Non-staff</strong> to revoke
-              that auto-grant. Manual bundle grants below are unaffected.
+              The clinic tag decides the default Team app bundle. Flip to <strong>Staff</strong> to
+              give the Team app standard bundle automatically; flip to <strong>Non-staff</strong> to
+              take that automatic grant away. Bundles granted by hand below are unaffected.
             </p>
           </div>
 
@@ -335,8 +371,8 @@ export function EditAccessSheet({
                   </TagBadge>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Only an administrator can change this role. HR administrators can give Staff,
-                  Receptionist and Lab Technician, and only to people who hold one of those or none.
+                  {roleControl.why ? `${roleControl.why} ` : ''}
+                  {ROLE_DELEGATION_REFUSAL}
                 </p>
               </>
             ) : roleControl.kind === 'specialist-only' ? (
@@ -393,37 +429,63 @@ export function EditAccessSheet({
               <KeyRound className="h-4 w-4 text-muted-foreground" />
               <h4 className="text-sm font-medium">Reset password</h4>
             </div>
-            <p className="text-xs text-muted-foreground">
-              Set a new sign-in password for this staff. They'll be asked to change it on next
-              login. Share it privately.
-            </p>
-            <div className="flex items-start gap-2">
-              <PasswordInput
-                id="edit-reset-password"
-                placeholder="At least 10 characters"
-                value={resetPassword}
-                onChange={(e) => setResetPassword(e.target.value)}
-                className="flex-1"
-                disabled={!staff.userId || resettingPassword}
-                maxLength={128}
-              />
-              <Button
-                type="button"
-                variant="outline"
-                onClick={handleResetPassword}
-                disabled={!staff.userId || resettingPassword || resetPassword.trim().length < 10}
-              >
-                {resettingPassword ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Reset'}
-              </Button>
+            <p className="text-xs text-muted-foreground">{RESET_PASSWORD_INTRO}</p>
+            <div className="space-y-1.5">
+              <Label htmlFor={RESET_PASSWORD_IDS.input}>{resetPasswordLabel(staff.fullName)}</Label>
+              <div className="flex items-start gap-2">
+                <div className="min-w-0 flex-1">
+                  <PasswordInput
+                    id={RESET_PASSWORD_IDS.input}
+                    autoComplete="new-password"
+                    value={resetPassword}
+                    onChange={(e) => setResetPassword(e.target.value)}
+                    aria-describedby={resetPasswordDescribedBy({
+                      problem: showResetProblem,
+                      refusal: resetRefusal !== null,
+                      noAccount: !staff.userId,
+                    })}
+                    aria-invalid={showResetProblem || undefined}
+                    disabled={!staff.userId || resettingPassword || resetBlocked}
+                  />
+                </div>
+                {/* The name stays while the request runs: the spinner sits beside it. */}
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="shrink-0"
+                  onClick={handleResetPassword}
+                  disabled={
+                    !staff.userId || resettingPassword || resetProblem !== null || resetBlocked
+                  }
+                >
+                  {resettingPassword && (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+                  )}
+                  {RESET_PASSWORD_BUTTON}
+                </Button>
+              </div>
             </div>
-            {resetPassword.length > 0 && resetPassword.trim().length < 10 && (
-              <p className="text-xs text-destructive">Password must be at least 10 characters.</p>
-            )}
-            {!staff.userId && (
-              <p className="text-[11px] text-muted-foreground">
-                This staff has no linked sign-in account yet.
+            <p id={RESET_PASSWORD_IDS.hint} className="text-xs text-muted-foreground">
+              {PASSWORD_RULE_HINT}
+            </p>
+            {showResetProblem && (
+              <p id={RESET_PASSWORD_IDS.problem} className="text-xs text-destructive-text">
+                {resetProblem}
               </p>
             )}
+            {!staff.userId && (
+              <p id={RESET_PASSWORD_IDS.noAccount} className="text-[11px] text-muted-foreground">
+                {NO_SIGN_IN_ACCOUNT}
+              </p>
+            )}
+            {resetRefusal ? (
+              <p
+                id={RESET_PASSWORD_IDS.refusal}
+                className="text-xs font-medium text-muted-foreground"
+              >
+                {resetRefusal}
+              </p>
+            ) : null}
           </div>
 
           {canAssignAnyRole ? (
@@ -433,10 +495,10 @@ export function EditAccessSheet({
               {/* Scope toggles — save on flip (no batched submit) */}
               <div className="space-y-3">
                 <div>
-                  <h4 className="text-sm font-medium">Surface access</h4>
+                  <h4 className="text-sm font-medium">Where they can sign in</h4>
                   <p className="text-xs text-muted-foreground">
-                    Where this person can sign in. Normally this follows their system role; a switch
-                    here is a per-person exception. Toggling saves immediately.
+                    Normally this follows their system role; a switch here is an exception for this
+                    person. Toggling saves immediately.
                   </p>
                 </div>
                 {loading || portalAccess === null || pwaAccess === null ? (
@@ -451,7 +513,7 @@ export function EditAccessSheet({
                       disabled={!staff.userId}
                     />
                     <ScopeRow
-                      label="PWA"
+                      label="Team app"
                       description="Can sign into the Team app on their phone."
                       checked={pwaAccess}
                       onChange={(v) => handleScopeToggle('pwa', v)}
@@ -468,7 +530,7 @@ export function EditAccessSheet({
                 <div>
                   <h4 className="text-sm font-medium flex items-center gap-1.5">
                     <Layers className="h-3.5 w-3.5" />
-                    Granular access — per-user bundles
+                    Extra access for this person (bundles)
                   </h4>
                   <p className="text-xs text-muted-foreground">
                     Extra bundles attached directly to this person, on top of their role.
@@ -491,8 +553,8 @@ export function EditAccessSheet({
                           <div className="min-w-0 space-y-0.5">
                             <div className="flex items-center gap-2">
                               <Label className="text-sm font-medium">{b.name}</Label>
-                              <TagBadge label={b.scope} className="h-4 px-1 text-[10px] capitalize">
-                                {b.scope}
+                              <TagBadge label={b.scope} className="h-4 px-1 text-[10px]">
+                                {appScopeLabel(b.scope)}
                               </TagBadge>
                               {isAuto && (
                                 <StatusBadge tone="warning" className="h-4 gap-1 px-1 text-[10px]">

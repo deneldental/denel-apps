@@ -100,7 +100,10 @@ async function main() {
           .set({
             specialistId: spec.id,
             isClinicalPractitioner: true,
-            receivesCommission: false, // internal doctors don't earn commission
+            // The staff record's tag only. This script leaves the specialist's rates
+            // alone, and those decide commission (lib/commission-service.ts), for
+            // internal and external doctors alike.
+            receivesCommission: false,
             hasPayslip: true,
             tracksAttendance: false,
             requiresLicense: true,

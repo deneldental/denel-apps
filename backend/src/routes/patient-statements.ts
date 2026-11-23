@@ -7,13 +7,17 @@
 //
 // RBAC: MODULES.PAYMENTS — READ for list/download, CREATE for generate.
 
-import { desc, eq } from 'drizzle-orm'
+import { Money } from '@denel/utils'
+import { and, asc, desc, eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
 import {
+  creditNotes,
+  invoiceLines,
   invoices,
   patientStatements,
   patients,
+  paymentAllocations,
   paymentPlans,
   payments,
   user,
@@ -21,11 +25,18 @@ import {
 } from '../db/schema'
 import { createAuditLog } from '../lib/audit'
 import { getBranding } from '../lib/branding'
+import { loadPaymentMethodLabels } from '../lib/channel-accounts'
+import { getWalletBalance } from '../lib/ledger-service'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { renderHtmlToPdf } from '../lib/pdf-render'
 import { checkPermission, getCurrentUser, isAdmin } from '../lib/rbac'
-import { renderStatementHtml, type StatementEntry } from '../lib/statement-html'
+import { renderStatementHtml } from '../lib/statement-html'
+import {
+  buildStatementLines,
+  type StatementEntry,
+  type StatementTotals,
+} from '../lib/statement-lines'
 import {
   deleteFromCategory,
   getSignedDownloadUrlForCategory,
@@ -67,165 +78,233 @@ async function loadClinicInfo(): Promise<{
   }
 }
 
-// Build the windowed statement rows PLUS the authoritative current amount due.
+// Build the statement of a window: its lines with a running balance from an opening balance, the totals
+// that add up to the closing balance, PLUS the authoritative current amount due and the credit on account.
+//
+// The lines are `buildStatementLines`' (lib/statement-lines.ts, Task 8.6 / P2-21): a net-position
+// statement, one line per money movement. This function loads what that needs, and only what it needs:
+// every query names its columns, so what staff typed (an invoice's description and the doctor's note on
+// an estimate, a payment's description, a credit note's reason, a wallet row's description) is never read.
 //
 // `amountDue` is the same figure the ledger / patient profile shows — the sum of
 // the remaining balance on outstanding invoices — NOT a cash-basis running total.
-// The two diverge (per-invoice overpayments clamp at 0; wallet round-trips), so
-// the statement must anchor to this number rather than derive it from the rows.
+// The closing balance of a window that ends now equals `amountDue - creditOnAccount` for a patient with
+// no written-off invoice; for an earlier window it is where the account stood then.
 export async function buildLedgerEntries(
   db: ReturnType<typeof getDb>,
   patientId: string,
   fromDate: Date,
   toDate: Date
-): Promise<{ entries: StatementEntry[]; amountDue: number }> {
-  const [patientInvoices, patientPayments, patientWalletTxns, patientPlans] = await Promise.all([
-    db.query.invoices.findMany({
-      where: eq(invoices.patientId, patientId),
-      orderBy: [desc(invoices.createdAt)],
-    }),
-    db.query.payments.findMany({
-      where: eq(payments.patientId, patientId),
-      orderBy: [desc(payments.createdAt)],
-    }),
-    db.query.walletTransactions.findMany({
-      where: eq(walletTransactions.patientId, patientId),
-      orderBy: [desc(walletTransactions.createdAt)],
-    }),
-    db.select().from(paymentPlans).where(eq(paymentPlans.patientId, patientId)),
+): Promise<{
+  entries: StatementEntry[]
+  opening: number
+  totals: StatementTotals
+  amountDue: number
+  creditOnAccount: number
+}> {
+  const [
+    patientInvoices,
+    patientPayments,
+    patientWalletTxns,
+    patientPlans,
+    patientCreditNotes,
+    methodLabels,
+    creditOnAccount,
+  ] = await Promise.all([
+    db
+      .select({
+        id: invoices.id,
+        invoiceNumber: invoices.invoiceNumber,
+        type: invoices.type,
+        status: invoices.status,
+        archived: invoices.archived,
+        amount: invoices.amount,
+        balance: invoices.balance,
+        issuedAt: invoices.issuedAt,
+        createdAt: invoices.createdAt,
+        planId: invoices.planId,
+        // The deprecated list of treatments an old invoice kept INSTEAD of invoice lines: the only
+        // names such an invoice has to be described by.
+        treatments: invoices.treatments,
+      })
+      .from(invoices)
+      .where(eq(invoices.patientId, patientId)),
+    db
+      .select({
+        id: payments.id,
+        paymentNumber: payments.paymentNumber,
+        method: payments.method,
+        status: payments.status,
+        direction: payments.direction,
+        partyType: payments.partyType,
+        amount: payments.amount,
+        unallocatedAmount: payments.unallocatedAmount,
+        createdAt: payments.createdAt,
+        postedAt: payments.postedAt,
+        reversedAt: payments.reversedAt,
+      })
+      .from(payments)
+      .where(eq(payments.patientId, patientId)),
+    db
+      .select({
+        id: walletTransactions.id,
+        type: walletTransactions.type,
+        amount: walletTransactions.amount,
+        sourceType: walletTransactions.sourceType,
+        createdAt: walletTransactions.createdAt,
+      })
+      .from(walletTransactions)
+      .where(eq(walletTransactions.patientId, patientId)),
+    db
+      .select({
+        id: paymentPlans.id,
+        numberOfInstallments: paymentPlans.numberOfInstallments,
+        amountPerInstallment: paymentPlans.amountPerInstallment,
+      })
+      .from(paymentPlans)
+      .where(eq(paymentPlans.patientId, patientId)),
+    db
+      .select({
+        id: creditNotes.id,
+        creditNoteNumber: creditNotes.creditNoteNumber,
+        invoiceId: creditNotes.invoiceId,
+        status: creditNotes.status,
+        amount: creditNotes.amount,
+        postedAt: creditNotes.postedAt,
+        createdAt: creditNotes.createdAt,
+      })
+      .from(creditNotes)
+      .where(and(eq(creditNotes.patientId, patientId), eq(creditNotes.status, 'posted'))),
+    loadPaymentMethodLabels(db),
+    getWalletBalance(db, patientId),
   ])
 
-  const planById = new Map(patientPlans.map((p) => [p.id, p]))
+  const invoiceIds = patientInvoices.map((inv) => inv.id)
+  const paymentIds = patientPayments.map((p) => p.id)
+  const [lineRows, allocationRows] = await Promise.all([
+    invoiceIds.length > 0
+      ? db
+          .select({ invoiceId: invoiceLines.invoiceId, description: invoiceLines.description })
+          .from(invoiceLines)
+          .where(inArray(invoiceLines.invoiceId, invoiceIds))
+          .orderBy(asc(invoiceLines.lineNumber))
+      : [],
+    paymentIds.length > 0
+      ? db
+          .select({
+            paymentId: paymentAllocations.paymentId,
+            invoiceNumber: invoices.invoiceNumber,
+            amount: paymentAllocations.amount,
+          })
+          .from(paymentAllocations)
+          .innerJoin(invoices, eq(invoices.id, paymentAllocations.targetId))
+          .where(
+            and(
+              inArray(paymentAllocations.paymentId, paymentIds),
+              eq(paymentAllocations.targetType, 'invoice')
+            )
+          )
+          .orderBy(asc(paymentAllocations.allocatedAt))
+      : [],
+  ])
 
-  type Kind = 'payment' | 'charge' | 'wallet_credit' | 'wallet_debit'
-
-  interface Staged {
-    at: string
-    kind: Kind
-    description: string
-    amount: number
+  // What each invoice was for is the names of its lines; an old invoice that has none falls back to the
+  // names its deprecated treatments list kept.
+  const invoiceLineNames = new Map<string, string[]>()
+  for (const row of lineRows) {
+    const names = invoiceLineNames.get(row.invoiceId) ?? []
+    names.push(row.description)
+    invoiceLineNames.set(row.invoiceId, names)
+  }
+  for (const inv of patientInvoices) {
+    if (invoiceLineNames.has(inv.id) || !Array.isArray(inv.treatments)) continue
+    const legacy = inv.treatments
+      .map((t) => (t && typeof t.name === 'string' ? t.name : ''))
+      .filter(Boolean)
+    if (legacy.length > 0) invoiceLineNames.set(inv.id, legacy)
   }
 
-  // `numeric` columns come back from the pg driver as STRINGS despite the
-  // `.$type<number>()` annotation. Coerce every amount to a real number here —
-  // otherwise the running-balance `+=` below does string concatenation and the
-  // balance column ends up NaN.
+  // Money columns are integer pesewas; `Number` only guards a driver that hands one back as text.
   const num = (v: unknown): number => {
     const n = Number(v)
     return Number.isFinite(n) ? n : 0
   }
-  /** Integer CENTS in — statement amounts are money columns. */
-  const fmtGhs = (cents: number): string => {
-    const [whole, frac = '00'] = (Math.abs(cents) / 100).toFixed(2).split('.')
-    return `GHS ${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${frac}`
-  }
 
-  // A payment-plan is billed as ONE `plan_total` master invoice; the per-
-  // installment child invoices are voided + archived (superseded) and must be
-  // excluded from the statement, otherwise the plan is double-counted. Give the
-  // master a plain-English description that spells out the total + schedule so
-  // the patient understands the single charge covers the whole plan.
-  const describeInvoice = (inv: (typeof patientInvoices)[number]): string => {
-    if (inv.type === 'plan_total') {
-      const plan = inv.planId ? planById.get(inv.planId) : undefined
-      const n = plan?.numberOfInstallments ?? null
-      const per = plan?.amountPerInstallment != null ? num(plan.amountPerInstallment) : null
-      if (n && per) return `Treatment plan total — ${n} installments of ${fmtGhs(per)}`
-      return inv.description || `Treatment plan total (${inv.invoiceNumber})`
-    }
-    return inv.description || `Invoice ${inv.invoiceNumber}`
-  }
-
-  const staged: Staged[] = [
-    ...patientPayments.map<Staged>((p) => ({
-      at: p.createdAt.toISOString(),
-      kind: 'payment',
-      description: p.description ?? `Payment — ${p.method}`,
-      amount: -Math.abs(num(p.amount)),
-    })),
-    // Exclude archived / void / written-off / draft invoices — matches the
-    // on-screen ledger (patients.ts) and drops the superseded installment rows.
-    ...patientInvoices
-      .filter(
-        (inv) =>
-          !inv.archived &&
-          inv.status !== 'void' &&
-          inv.status !== 'written_off' &&
-          inv.status !== 'draft'
-      )
-      .map<Staged>((inv) => ({
-        at: inv.createdAt.toISOString(),
-        kind: 'charge',
-        description: describeInvoice(inv),
+  const { opening, entries, totals } = buildStatementLines(
+    {
+      invoices: patientInvoices.map((inv) => ({
+        id: inv.id,
+        invoiceNumber: inv.invoiceNumber,
+        type: inv.type,
+        status: inv.status,
+        archived: inv.archived,
         amount: num(inv.amount),
+        issuedAt: inv.issuedAt,
+        createdAt: inv.createdAt,
+        planId: inv.planId,
       })),
-    ...patientWalletTxns.map<Staged>((wt) => ({
-      at: wt.createdAt.toISOString(),
-      kind: wt.type === 'credit' ? 'wallet_credit' : 'wallet_debit',
-      description: wt.description,
-      amount: wt.type === 'credit' ? num(wt.amount) : -num(wt.amount),
-    })),
-  ].sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime())
-
-  let outstanding = 0
-  // Patient-facing labels — plainer than the internal kind names.
-  const kindLabel: Record<Kind, string> = {
-    payment: 'Payment received',
-    charge: 'Invoice / Charge',
-    wallet_credit: 'Wallet credit',
-    wallet_debit: 'Wallet applied',
-  }
-  // A charge adds to what the patient owes (debit, red −); everything else is in
-  // the patient's favour (credit, green +).
-  const kindDirection: Record<Kind, 'credit' | 'debit'> = {
-    payment: 'credit',
-    charge: 'debit',
-    wallet_credit: 'credit',
-    wallet_debit: 'credit',
-  }
-
-  const forward: StatementEntry[] = staged.map((e) => {
-    switch (e.kind) {
-      case 'charge':
-      case 'payment':
-        outstanding += e.amount
-        break
-      case 'wallet_debit':
-        outstanding -= Math.abs(e.amount)
-        break
-      case 'wallet_credit':
-        // wallet credits don't move outstanding
-        break
-    }
-    return {
-      at: e.at,
-      type: kindLabel[e.kind],
-      description: e.description,
-      amount: e.amount,
-      balanceAfter: outstanding,
-      direction: kindDirection[e.kind],
-    }
-  })
+      invoiceLineNames,
+      plans: new Map(
+        patientPlans.map((plan) => [
+          plan.id,
+          {
+            numberOfInstallments: plan.numberOfInstallments,
+            amountPerInstallment:
+              plan.amountPerInstallment != null ? num(plan.amountPerInstallment) : null,
+          },
+        ])
+      ),
+      payments: patientPayments.map((p) => ({
+        id: p.id,
+        paymentNumber: p.paymentNumber,
+        method: p.method,
+        status: p.status,
+        direction: p.direction,
+        partyType: p.partyType,
+        amount: num(p.amount),
+        unallocatedAmount: num(p.unallocatedAmount),
+        createdAt: p.createdAt,
+        postedAt: p.postedAt,
+        reversedAt: p.reversedAt,
+      })),
+      allocations: allocationRows.map((a) => ({
+        paymentId: a.paymentId,
+        invoiceNumber: a.invoiceNumber,
+        amount: num(a.amount),
+      })),
+      creditNotes: patientCreditNotes.map((cn) => ({
+        id: cn.id,
+        creditNoteNumber: cn.creditNoteNumber,
+        invoiceId: cn.invoiceId,
+        status: cn.status,
+        amount: num(cn.amount),
+        postedAt: cn.postedAt,
+        createdAt: cn.createdAt,
+      })),
+      walletTransactions: patientWalletTxns.map((wt) => ({
+        id: wt.id,
+        type: wt.type,
+        amount: num(wt.amount),
+        sourceType: wt.sourceType,
+        createdAt: wt.createdAt,
+      })),
+      methodLabels,
+    },
+    // Inclusive window — anything on fromDate 00:00 up to toDate 23:59:59.999.
+    { from: fromDate, to: toDate }
+  )
 
   // Authoritative amount due — Σ remaining balance of outstanding invoices,
   // clamped ≥ 0 per invoice (mirrors GET /:patientId/ledger). Independent of the
   // statement window: it's the balance owed *now*.
   const OUTSTANDING_STATUSES = ['issued', 'partially_paid', 'pending', 'partial', 'overdue']
-  const remainingOf = (inv: (typeof patientInvoices)[number]): number =>
-    inv.balance != null ? num(inv.balance) : num(inv.amount) - num(inv.paidAmount)
-  const amountDue = patientInvoices
-    .filter((inv) => !inv.archived && OUTSTANDING_STATUSES.includes(inv.status))
-    .reduce((sum, inv) => sum + Math.max(0, remainingOf(inv)), 0)
+  const amountDue = Money.sum(
+    patientInvoices
+      .filter((inv) => !inv.archived && OUTSTANDING_STATUSES.includes(inv.status))
+      .map((inv) => Math.max(0, num(inv.balance)))
+  ).toDbValue()
 
-  // Inclusive window — include anything on fromDate 00:00 up to toDate 23:59:59.999.
-  const fromMs = fromDate.getTime()
-  const toMs = toDate.getTime()
-  const entries = forward.filter((e) => {
-    const t = new Date(e.at).getTime()
-    return t >= fromMs && t <= toMs
-  })
-
-  return { entries, amountDue }
+  return { entries, opening, totals, amountDue, creditOnAccount }
 }
 
 // ── GET /patient/:patientId — list statements ────────────────────────────────
@@ -315,7 +394,7 @@ patientStatementsApp.post('/patient/:patientId', async (c) => {
     if (!patient) return c.json({ error: 'Patient not found' }, 404)
 
     const clinic = await loadClinicInfo()
-    const { entries, amountDue } = await buildLedgerEntries(
+    const { entries, opening, totals, amountDue, creditOnAccount } = await buildLedgerEntries(
       db,
       patientId,
       fromDate,
@@ -333,7 +412,10 @@ patientStatementsApp.post('/patient/:patientId', async (c) => {
       fromDate,
       toDate: toDateInclusive,
       entries,
+      opening,
+      totals,
       amountDue,
+      creditOnAccount,
       generatedAt,
       generatedByName: currentUser.name ?? currentUser.email ?? 'Unknown',
     })

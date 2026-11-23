@@ -56,9 +56,6 @@ const doctorUser: UserWithRole = {
     { module: MODULES.MEDICAL_RECORDS, action: ACTIONS.READ },
     { module: MODULES.MEDICAL_RECORDS, action: ACTIONS.CREATE },
     { module: MODULES.MEDICAL_RECORDS, action: ACTIONS.UPDATE },
-    { module: MODULES.CLINICAL, action: ACTIONS.READ },
-    { module: MODULES.CLINICAL, action: ACTIONS.CREATE },
-    { module: MODULES.CLINICAL, action: ACTIONS.UPDATE },
     { module: MODULES.XRAYS, action: ACTIONS.READ },
     { module: MODULES.XRAYS, action: ACTIONS.CREATE },
   ],
@@ -189,8 +186,11 @@ describe('doctor role permissions', () => {
   })
 
   it('can manage clinical records and xrays', () => {
-    expect(can(doctorUser, MODULES.CLINICAL, ACTIONS.READ)).toBe(true)
-    expect(can(doctorUser, MODULES.CLINICAL, ACTIONS.CREATE)).toBe(true)
+    // `MODULES.CLINICAL` does not exist (it was `undefined`, so this compared nothing with
+    // nothing); a doctor's clinical records are the real `medical_records` module.
+    expect(MODULES.MEDICAL_RECORDS).toBe('medical_records')
+    expect(can(doctorUser, MODULES.MEDICAL_RECORDS, ACTIONS.READ)).toBe(true)
+    expect(can(doctorUser, MODULES.MEDICAL_RECORDS, ACTIONS.CREATE)).toBe(true)
     expect(can(doctorUser, MODULES.XRAYS, ACTIONS.READ)).toBe(true)
     expect(can(doctorUser, MODULES.XRAYS, ACTIONS.CREATE)).toBe(true)
   })

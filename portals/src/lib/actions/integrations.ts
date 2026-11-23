@@ -144,6 +144,12 @@ export const saveHubtel = (payload: HubtelWritePayload) =>
 export const testHubtel = (phone: string) =>
   api.post<HubtelTestResult>('/api/integrations/hubtel/test', { phone })
 
+// ── Resend (e-mail) ─────────────────────────────────────────────────────────
+
+/** Whether the server holds the Resend key. The key itself never reaches the browser. */
+export const getEmailIntegrationStatus = () =>
+  api.get<{ configured: boolean }>('/api/integrations/resend')
+
 // ── Database backup ─────────────────────────────────────────────────────────
 
 export type BackupSchedule = 'daily-6pm' | 'weekly-sunday-6pm'
@@ -286,10 +292,11 @@ export const getCronEngineStatus = () => api.get<CronEngineStatus>('/api/integra
 export const saveCronEngine = (payload: CronEngineWritePayload) =>
   api.put('/api/integrations/cron-engine', payload)
 // Waits for the job to finish — a database backup takes minutes, well past the
-// client's default 30-second timeout (the backend's own call to the job gives
-// up after 5 minutes too).
+// client's default 30-second timeout. A job that runs longer than the five
+// minutes allowed here keeps running on the server; its result shows in the
+// jobs table.
 export const runCronJobNow = (jobId: string) =>
-  api.post<{ status: string; summary?: string; error?: string }>(
+  api.post<{ status: string; summary?: string }>(
     `/api/integrations/cron-engine/run/${encodeURIComponent(jobId)}`,
     {},
     { timeout: 5 * 60 * 1000 }

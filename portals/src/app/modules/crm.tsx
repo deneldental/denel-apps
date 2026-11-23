@@ -16,6 +16,10 @@ export const crmModule: Module = {
   label: 'CRM',
   order: 4.5,
   hasAccess: (can) => can('messaging', 'read'),
+  // Every CRM route sits under <AdminRoute />, so the sidebar link is the administrator's too. Without
+  // the flag the Receptionist (who holds messaging:read, all `hasAccess` asks) was offered "Messaging"
+  // and sent to "Administrator access only". `admin-only-modules.test.ts` keeps the two in step.
+  adminOnly: true,
   routes: [
     <Route key="crm-admin" element={<AdminRoute />}>
       <Route element={<CrmLayout />}>

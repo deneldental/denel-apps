@@ -52,7 +52,31 @@ export type ReferenceType =
 
 // ─── Invoice number generator ─────────────────────────────────────────────────
 
+/**
+ * The key of the advisory lock every invoice-number allocation takes (`hashtext(key)`). Exported so a test
+ * that holds the lock from outside to force an overlap (`holdInvoiceNumberLock`, tests/integration/_fixtures.ts)
+ * takes the very same one: a renamed key must not turn its gate into a lock on nothing.
+ */
+export const INVOICE_NUMBER_LOCK_KEY = 'invoice-number'
+
+/**
+ * The next invoice number, `INV-<year>-<five digits>`: the highest number taken so far, plus one.
+ *
+ * Two invoices raised at the same moment would both read the same highest number, and the second would
+ * die on the unique key. So the read is made under a transaction-scoped advisory lock: a second caller
+ * waits at the lock until the first one's transaction has ended, and then reads the number the first
+ * one took. The lock belongs to the TRANSACTION, so it holds only for a caller that hands over a
+ * transaction handle and inserts the invoice on that same handle before it commits (check-in, Create
+ * invoice, a payment for services, a manual invoice, every estimate, walk-in, x-ray and lab charge,
+ * and a payment plan's own invoice in `payment-plan-service.ts` do): such callers cannot collide with
+ * one another. A caller that hands over the database itself (`generateFixedPlanInvoices` and
+ * `generateSingleInvoice` below, reached through `routes/payment-plans.ts`, and the legacy backfill
+ * script) takes the lock and drops it in the same autocommit statement, reads the highest number in
+ * the next and inserts later: it keeps the old behaviour and can still collide with ANY other caller,
+ * with either side losing on the unique key (rare; a retry works).
+ */
 export async function generateInvoiceNumber(db: DB): Promise<string> {
+  await db.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${INVOICE_NUMBER_LOCK_KEY}))`)
   const year = new Date().getFullYear()
   const prefix = `INV-${year}-`
 
@@ -86,6 +110,26 @@ export async function getOrCreateWallet(db: DB, patientId: string) {
     .values({ patientId, creditBalance: 0 })
     .returning()
   return wallet
+}
+
+/**
+ * What the patient's wallet holds right now, in pesewas; 0 when the patient has no wallet row yet.
+ *
+ * The wallet is THE patient-credit figure: the ledger's Wallet card, Receive Payment's "wallet
+ * credit", the refund list, `GET /api/payments/patient/:id/credit`, `postRefund`'s own check and the
+ * books (GL 2200 against SUM(wallets), `lib/reconciliation.ts`) all read it. `patient_balances.
+ * deposit_balance` is not credit: only `recomputeFromLedger` (the legacy backfill) writes it, and
+ * nothing reads it.
+ *
+ * A pure read. `getOrCreateWallet` inserts the row when it is missing, so it cannot serve a GET.
+ */
+export async function getWalletBalance(db: DB, patientId: string): Promise<number> {
+  const [row] = await db
+    .select({ creditBalance: patientWallets.creditBalance })
+    .from(patientWallets)
+    .where(eq(patientWallets.patientId, patientId))
+    .limit(1)
+  return Number(row?.creditBalance ?? 0)
 }
 
 /**

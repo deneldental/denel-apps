@@ -1,6 +1,6 @@
-import logoGold from '@denel/assets/logo-gold.png'
 import type { ReactNode } from 'react'
 import { useBranding } from '@/lib/branding-context'
+import { BrandLogoOnDark } from '@/shared/components/brand-logo-on-dark'
 import { resolvePanelSlides } from '@/shared/lib/brand-panel'
 
 type AuthLayoutProps = {
@@ -61,12 +61,10 @@ export function AuthLayout({ title, description, children, footer }: AuthLayoutP
         {/* The supplied gold lockup, used whole — it already carries the clinic
             name, so nothing is set in type beside it. `logo-gold.png` is the
             artwork from `Logo - Blue BG.png` with its flat #24296A ground lifted
-            to alpha; over this panel it recomposites pixel-identical. */}
-        <img
-          src={branding.logoHorizontalUrl || logoGold}
-          alt={branding.name}
-          className="h-auto w-44 max-w-full lg:w-72"
-        />
+            to alpha; over this panel it recomposites pixel-identical. An admin's
+            logo for dark backgrounds replaces it; the one made for the light
+            sidebar never does (its navy lettering would vanish here). */}
+        <BrandLogoOnDark className="h-auto w-44 max-w-full lg:w-72" />
 
         <p className="mt-6 hidden max-w-sm border-t border-[#B8873A]/50 pt-6 text-sm leading-relaxed text-white/75 lg:block">
           Patient records, appointments, billing and reporting for the {branding.shortName} team.

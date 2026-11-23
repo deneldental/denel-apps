@@ -1,9 +1,13 @@
-import { format } from 'date-fns'
+import { formatDateTime, isReminderStageSafe } from '@denel/utils'
 import { Bell, CheckCircle2, Loader2, Plus, Trash2 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api-client'
 import { PatientPicker, type PickerPatient } from '@/shared/components/patient-picker'
+import {
+  TemplateSelectItems,
+  UnavailableTemplatesNote,
+} from '@/shared/components/template-select-items'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import { DeleteConfirmationDialog } from '@/shared/components/ui/delete-confirmation-dialog'
@@ -33,6 +37,13 @@ import {
   TableHeader,
   TableRow,
 } from '@/shared/components/ui/table'
+import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
+import { previewReminder } from '@/shared/utils/reminder-preview'
+import {
+  isInThePast,
+  PAST_TIME_MESSAGE,
+  scheduleFailureMessage,
+} from '@/shared/utils/schedule-reminder'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -69,6 +80,7 @@ function isAwaitingConfirmation(r: Reminder): boolean {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export function ScheduledRemindersTab() {
+  const clinicName = useClinicSmsName()
   const [reminders, setReminders] = useState<Reminder[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
   const [loading, setLoading] = useState(true)
@@ -78,6 +90,9 @@ export function ScheduledRemindersTab() {
   const [selectedPatient, setSelectedPatient] = useState<PickerPatient | null>(null)
   const [selectedTemplateId, setSelectedTemplateId] = useState('')
   const [scheduledAt, setScheduledAt] = useState('')
+  // The time chosen has already gone: said under the box, which is marked invalid (UX-27).
+  const [timeInPast, setTimeInPast] = useState(false)
+  const timeBox = useRef<HTMLInputElement>(null)
   const [deleteTarget, setDeleteTarget] = useState<Reminder | null>(null)
   const [confirmingId, setConfirmingId] = useState<string | null>(null)
 
@@ -100,6 +115,7 @@ export function ScheduledRemindersTab() {
     setSelectedPatient(null)
     setSelectedTemplateId('')
     setScheduledAt('')
+    setTimeInPast(false)
     setSheetOpen(true)
   }
 
@@ -118,6 +134,11 @@ export function ScheduledRemindersTab() {
     }
     if (!scheduledAt) {
       toast.error('Set a scheduled date & time')
+      return
+    }
+    if (isInThePast(scheduledAt)) {
+      setTimeInPast(true)
+      timeBox.current?.focus()
       return
     }
 
@@ -143,7 +164,7 @@ export function ScheduledRemindersTab() {
       closeSheet()
       load()
     } else {
-      toast.error('Failed to schedule reminder')
+      toast.error(scheduleFailureMessage(res.error))
     }
   }
 
@@ -229,9 +250,12 @@ export function ScheduledRemindersTab() {
 
               {/* Template */}
               <div className="space-y-1.5">
-                <Label>Message Template</Label>
+                <Label htmlFor="reminder-template">Message Template</Label>
                 <Select value={selectedTemplateId} onValueChange={setSelectedTemplateId}>
-                  <SelectTrigger>
+                  <SelectTrigger
+                    id="reminder-template"
+                    aria-describedby="reminder-template-unavailable"
+                  >
                     <SelectValue placeholder="Choose a template…" />
                   </SelectTrigger>
                   <SelectContent>
@@ -240,26 +264,31 @@ export function ScheduledRemindersTab() {
                         No templates available
                       </SelectItem>
                     )}
-                    {templates.map((t) => (
-                      <SelectItem key={t.id} value={t.id}>
-                        {t.name}
-                      </SelectItem>
-                    ))}
+                    <TemplateSelectItems
+                      templates={templates}
+                      canFill={isReminderStageSafe}
+                      reason="needs details a reminder can't fill"
+                    />
                   </SelectContent>
                 </Select>
+                <UnavailableTemplatesNote
+                  id="reminder-template-unavailable"
+                  templates={templates}
+                  canFill={isReminderStageSafe}
+                />
                 {selectedTemplateId &&
                   (() => {
                     const tpl = templates.find((t) => t.id === selectedTemplateId)
                     if (!tpl) return null
-                    // Render-time variable substitution. Mirrors the worker's
-                    // expected behavior so the admin sees the actual recipient
-                    // text. Add a placeholder for any var we don't know yet.
-                    const renderedBody = tpl.messageTemplate
-                      .replace(/\{\{?\s*name\s*\}?\}/gi, selectedPatient?.name ?? '[patient name]')
-                      .replace(
-                        /\{\{?\s*patient_name\s*\}?\}/gi,
-                        selectedPatient?.name ?? '[patient name]'
-                      )
+                    // What the scheduler will send: the details a reminder fills, with
+                    // this patient where chosen; the rest as typed. {date} and {time} are the
+                    // patient's next appointment (Task 8.9), which this tab does not look up:
+                    // it shows the sample. The Schedule a Reminder form on the Reminders page
+                    // is the one that does.
+                    const renderedBody = previewReminder(tpl.messageTemplate, {
+                      clinicName,
+                      patientName: selectedPatient?.name,
+                    })
                     const charCount = renderedBody.length
                     // SMS segments: 160 chars for GSM-7 (most reminders); 70 for UCS-2.
                     // Hubtel bills per segment; approximate at 160-char boundary.
@@ -274,7 +303,7 @@ export function ScheduledRemindersTab() {
                           {segments > 1 ? 's' : ''}
                           {!selectedPatient && (
                             <span className="ml-1 text-amber-700">
-                              (select a patient to fill placeholders)
+                              (choose a patient to see their name in it)
                             </span>
                           )}
                         </p>
@@ -288,10 +317,21 @@ export function ScheduledRemindersTab() {
                 <Label htmlFor="sched-at">Send At</Label>
                 <Input
                   id="sched-at"
+                  ref={timeBox}
                   type="datetime-local"
                   value={scheduledAt}
-                  onChange={(e) => setScheduledAt(e.target.value)}
+                  aria-invalid={timeInPast || undefined}
+                  aria-describedby={timeInPast ? 'sched-at-problem' : undefined}
+                  onChange={(e) => {
+                    setScheduledAt(e.target.value)
+                    setTimeInPast(false)
+                  }}
                 />
+                {timeInPast && (
+                  <p id="sched-at-problem" role="alert" className="text-xs text-destructive-text">
+                    {PAST_TIME_MESSAGE}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -349,7 +389,7 @@ export function ScheduledRemindersTab() {
                     {r.template?.name ?? <span className="text-muted-foreground">—</span>}
                   </TableCell>
                   <TableCell className="text-sm text-muted-foreground">
-                    {r.scheduledAt ? format(new Date(r.scheduledAt), 'MMM d, yyyy · h:mm a') : '—'}
+                    {r.scheduledAt ? formatDateTime(r.scheduledAt) : '—'}
                   </TableCell>
                   <TableCell>
                     {isAwaitingConfirmation(r) ? (

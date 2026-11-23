@@ -48,6 +48,7 @@ import {
 import {
   type AuditLog,
   AuditLogDetailSheet,
+  formatAction,
   formatModule,
   getActionStyle,
 } from '../components/audit-log-detail-sheet'
@@ -318,7 +319,7 @@ export function AuditLogsContent({
               className={`capitalize gap-1 text-xs py-0.5 px-2 font-medium ${style.bg} ${style.border}`}
             >
               <Icon className="h-3 w-3" />
-              {action}
+              {formatAction(action)}
             </Badge>
           )
         },
@@ -595,7 +596,7 @@ export function AuditLogsContent({
                   </SelectItem>
                   {actionOptions.map((act) => (
                     <SelectItem key={act} value={act} className="text-xs capitalize">
-                      {act}
+                      {formatAction(act)}
                     </SelectItem>
                   ))}
                 </SelectContent>

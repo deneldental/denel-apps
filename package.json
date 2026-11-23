@@ -29,6 +29,7 @@
     "lint:fix": "biome check --write .",
     "format": "biome format --write .",
     "typecheck": "turbo run typecheck",
+    "typecheck:tests": "turbo run typecheck:tests",
     "test": "turbo run test",
     "db:migrate": "turbo run db:migrate --filter=backend",
     "db:generate": "turbo run db:generate --filter=backend",

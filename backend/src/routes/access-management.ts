@@ -1,4 +1,4 @@
-import { canDelegateRoleChange } from '@denel/rbac'
+import { canDelegateRoleChange, ELEVATED_NO_ROLE, ROLE_DELEGATION_REFUSAL } from '@denel/rbac'
 import { and, count, desc, eq, gt, inArray, isNull, like, ne, or, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
@@ -8,6 +8,7 @@ import {
   permissions,
   roleBundles,
   rolePermissions,
+  specialists,
   userBundles,
   userScopes,
 } from '../db/schema'
@@ -17,6 +18,8 @@ import { staff } from '../db/schema/staff'
 import { revokeAllSessionsForUser } from '../lib/account-sessions'
 import { createAuditLog } from '../lib/audit'
 import { logError, logger } from '../lib/logger'
+import { type LoginFacts, resolveLoginRoles } from '../lib/login-guard'
+import { OFFBOARDED_BAN_REASON, suspensionSentence } from '../lib/login-suspension'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { revokeAllDevices } from '../lib/patient-trusted-device'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
@@ -94,9 +97,22 @@ function delegatedMayChange(
   return target.role !== 'admin' && canDelegateRoleChange(target.roleId, nextRole)
 }
 
-const DELEGATED_REFUSAL =
-  'Only an administrator can do that. HR administrators can assign Staff, Receptionist and Lab ' +
-  'Technician, and only to people who hold one of those roles or none.'
+/**
+ * Does one of these logins have no role but access an Administrator gave on purpose — a bundle of
+ * its own, or the clinic portal or the HR app as a one-off exception (`ELEVATED_NO_ROLE`, judged by
+ * `resolveLoginRoles` as the staff routes judge it)? "No role" is open to a delegated caller only
+ * because it means nobody in particular; handing such a login the role Staff would put it in HR's
+ * reach — HR may reset a Staff member's password or change their phone — and so be a way round the
+ * rule that keeps HR from taking it over. All the logins are looked up together, in two queries, and
+ * only the ones with no role are asked about (nothing is asked when every one holds a role).
+ */
+async function holdsAccessOfItsOwn(
+  db: ReturnType<typeof getDb>,
+  targets: readonly LoginFacts[]
+): Promise<boolean> {
+  const roles = await resolveLoginRoles(db, targets)
+  return targets.some((t) => roles.get(t.id) === ELEVATED_NO_ROLE)
+}
 
 export const accessManagementApp = new Hono<HonoEnv>()
 
@@ -262,8 +278,9 @@ accessManagementApp.post('/staff/:id/scope', async (c) => {
 // ── POST /api/access-management/staff/:userId/offboard ───────────────────────
 //
 // One-click offboard: unset role, revoke both portal + pwa scopes, ban the
-// auth user (Better Auth admin-plugin field), soft-delete the staff record.
-// All inside one transaction with a single audit-log entry tagged with the
+// auth user (Better Auth admin-plugin field), soft-delete the staff record and
+// deactivate the specialist records of the login (a doctor leaves the appointment
+// book). All inside one transaction with a single audit-log entry tagged with the
 // HR reason so compliance can trace the chain.
 //
 // Body: { reason: string } — required, kept on the audit log.
@@ -303,11 +320,25 @@ accessManagementApp.post('/staff/:userId/offboard', async (c) => {
       .from(userScopes)
       .where(eq(userScopes.userId, targetUserId))
 
+    // How many specialist records of this login were still active and are now deactivated.
+    let specialistsDeactivated = 0
+
     await db.transaction(async (tx) => {
-      // 1. Unset role on the auth user + ban.
+      // 1. Unset role on the auth user + ban, with offboarding's own reason. Deactivating a staff
+      //    record or a specialist suspends a login too, and reactivating lifts a suspension it
+      //    recognises by its reason (lib/login-suspension.ts): a ban left with one of THEIR reasons
+      //    — the person was deactivated before being offboarded — would be lifted by the next
+      //    reactivation, undoing the offboarding.
       await tx
         .update(user)
-        .set({ roleId: null, role: null, banned: true, updatedAt: now })
+        .set({
+          roleId: null,
+          role: null,
+          banned: true,
+          banReason: OFFBOARDED_BAN_REASON,
+          banExpires: null,
+          updatedAt: now,
+        })
         .where(eq(user.id, targetUserId))
 
       // 2. Revoke both interface scopes (upsert to false).
@@ -341,6 +372,31 @@ accessManagementApp.post('/staff/:userId/offboard', async (c) => {
           .set({ deletedAt: now, deletedById: authUser.id, status: 'inactive', updatedAt: now })
           .where(eq(staff.id, targetStaff.id))
       }
+
+      // 3b. The specialist record of this login (`specialists.userId` is unique, so it is one at
+      //     most) leaves the appointment book, and so does any specialist linked through the
+      //     person's STAFF record (`specialists.staffId`): an external clinical specialist made from
+      //     the staff page has no login of its own on it (final review R1-6). A doctor made through
+      //     Add specialist has no staff record, so step 3 never reached them, and one that has a
+      //     staff record stayed bookable after leaving. The login is already banned and has no role,
+      //     so this is about scheduling and the kiosk, not about signing in. Written after the
+      //     login's and the staff record's rows - the order every writer of a login takes
+      //     (lib/login-suspension.ts) - and directly, not through setSpecialistActive: that would
+      //     suspend the login with the specialist side's reason, and this suspension is final and
+      //     already says "Offboarded".
+      const deactivated = await tx
+        .update(specialists)
+        .set({ isActive: false, updatedAt: now })
+        .where(
+          and(
+            targetStaff?.id
+              ? or(eq(specialists.userId, targetUserId), eq(specialists.staffId, targetStaff.id))
+              : eq(specialists.userId, targetUserId),
+            eq(specialists.isActive, true)
+          )
+        )
+        .returning({ id: specialists.id })
+      specialistsDeactivated = deactivated.length
 
       // 4. End every live session, every mechanism, in the same transaction.
       //    Setting `banned` above does NOT do this: Better Auth enforces bans
@@ -381,13 +437,19 @@ accessManagementApp.post('/staff/:userId/offboard', async (c) => {
         ],
         staffStatus: 'inactive',
         staffDeleted: !!targetStaff?.id,
+        specialistsDeactivated,
       },
       reason: body.reason,
     })
 
     return c.json({
       success: true,
-      data: { userId: targetUserId, offboarded: true, staffSoftDeleted: !!targetStaff?.id },
+      data: {
+        userId: targetUserId,
+        offboarded: true,
+        staffSoftDeleted: !!targetStaff?.id,
+        specialistsDeactivated,
+      },
     })
   } catch (error: unknown) {
     logError(error, { context: '[access-management offboard]' })
@@ -436,8 +498,11 @@ accessManagementApp.patch('/staff/:userId/role', async (c) => {
     })
     if (!targetUser) return c.json({ error: 'User not found' }, 404)
 
-    if (authority === 'delegated' && !delegatedMayChange(targetUser, nextRole)) {
-      return c.json({ error: DELEGATED_REFUSAL, code: 'ROLE_REQUIRES_ADMINISTRATOR' }, 403)
+    if (
+      authority === 'delegated' &&
+      (!delegatedMayChange(targetUser, nextRole) || (await holdsAccessOfItsOwn(db, [targetUser])))
+    ) {
+      return c.json({ error: ROLE_DELEGATION_REFUSAL, code: 'ROLE_REQUIRES_ADMINISTRATOR' }, 403)
     }
 
     // Self-lockout guard: an admin cannot downgrade themselves if no other
@@ -542,9 +607,14 @@ accessManagementApp.post('/staff/bulk-role', async (c) => {
     if (targets.length === 0) return c.json({ error: 'No matching users' }, 404)
 
     // One person out of reach refuses the whole request: a partial bulk change is worse
-    // than none.
-    if (authority === 'delegated' && !targets.every((t) => delegatedMayChange(t, nextRole))) {
-      return c.json({ error: DELEGATED_REFUSAL, code: 'ROLE_REQUIRES_ADMINISTRATOR' }, 403)
+    // than none. Out of reach is a role HR may not change, or a login with no role that holds
+    // access of its own (all of them looked up at once).
+    if (
+      authority === 'delegated' &&
+      (!targets.every((t) => delegatedMayChange(t, nextRole)) ||
+        (await holdsAccessOfItsOwn(db, targets)))
+    ) {
+      return c.json({ error: ROLE_DELEGATION_REFUSAL, code: 'ROLE_REQUIRES_ADMINISTRATOR' }, 403)
     }
 
     const now = new Date()
@@ -667,11 +737,25 @@ accessManagementApp.get('/users/:userId/permissions', async (c) => {
   const targetUserId = c.req.param('userId')
   const db = getDb(process.env.DATABASE_URL!)
   try {
-    const target = await db.query.user.findFirst({
+    const login = await db.query.user.findFirst({
       where: eq(user.id, targetUserId),
-      columns: { id: true, name: true, email: true, roleId: true, role: true, banned: true },
+      columns: {
+        id: true,
+        name: true,
+        email: true,
+        roleId: true,
+        role: true,
+        banned: true,
+        banReason: true,
+        banExpires: true,
+      },
     })
-    if (!target) return c.json({ error: 'User not found' }, 404)
+    if (!login) return c.json({ error: 'User not found' }, 404)
+    // Why the login cannot sign in, as the Access tabs say it (Task 4.8, fix round 1): a sentence by
+    // what suspended it — offboarding, a deactivated staff record or specialist, anything else —
+    // never the stored reason itself.
+    const { banReason: _banReason, banExpires: _banExpires, ...shown } = login
+    const target = { ...shown, suspension: suspensionSentence(login) }
 
     // Scope map, resolved exactly the way PermissionEngine.checkScope does:
     // a per-user override wins for that scope, otherwise the role grant decides.
@@ -1082,7 +1166,7 @@ accessManagementApp.get('/patients', async (c) => {
     return c.json({ success: true, data: { rows: data, total, page, limit } })
   } catch (error: unknown) {
     logError(error, { context: '[access-management patients]' })
-    return c.json({ error: 'Failed to list patient PWA access' }, 500)
+    return c.json({ error: 'Failed to list patient app access' }, 500)
   }
 })
 
@@ -1143,7 +1227,7 @@ accessManagementApp.post('/patients/:id/revoke-pwa', async (c) => {
       .limit(1)
 
     if (!target) return c.json({ error: 'Patient not found' }, 404)
-    if (!target.enabled) return c.json({ error: 'PWA access is already disabled' }, 400)
+    if (!target.enabled) return c.json({ error: 'Patient app access is already disabled' }, 400)
 
     let killedSessions = 0
     await db.transaction(async (tx) => {
@@ -1176,7 +1260,7 @@ accessManagementApp.post('/patients/:id/revoke-pwa', async (c) => {
     return c.json({ success: true, data: { id: patientId, killedSessions } })
   } catch (error: unknown) {
     logError(error, { context: '[access-management revoke-pwa]' })
-    return c.json({ error: 'Failed to revoke patient PWA access' }, 500)
+    return c.json({ error: 'Failed to revoke patient app access' }, 500)
   }
 })
 

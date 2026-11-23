@@ -40,6 +40,12 @@ export default function PatientsPage() {
     const params = new URLSearchParams(searchParams)
     if (next === 'archived') params.set('view', 'archived')
     else params.delete('view')
+    // The search box and the tag chips belong to the tab they were set on: carried over, they filtered the
+    // other list to nothing, and the Archived tab looked empty. The debounced copy is cleared with the box,
+    // so the new list is asked for at once instead of after the 300 ms the old text would still wait.
+    setSearch('')
+    setDebouncedSearch('')
+    params.delete('tagIds')
     setSearchParams(params)
   }
 
@@ -157,6 +163,10 @@ export default function PatientsPage() {
         globalFilter={search}
         onGlobalFilterChange={setSearch}
         loading={patientsQuery.isFetching}
+        loadError={patientsQuery.isError}
+        onRetry={() => {
+          void patientsQuery.refetch()
+        }}
         tagIds={tagIds}
         onTagIdsChange={handleTagIdsChange}
         tagCounts={tagCounts}

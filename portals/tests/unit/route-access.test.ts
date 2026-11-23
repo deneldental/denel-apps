@@ -18,6 +18,7 @@ import {
   isPortalPathAllowed,
   navItemsAllowed,
   PORTAL_HOME,
+  SELF_SERVICE_PREFIXES,
 } from '@/app/route-access'
 
 const Icon = () => null
@@ -62,6 +63,35 @@ describe('isPortalPathAllowed', () => {
 
   it('denies an unmapped path to non-admins (fail closed)', () => {
     expect(isPortalPathAllowed('/nowhere', ['patients', 'appointments'])).toBe(false)
+  })
+})
+
+// ── P1-04 — My profile is the person's own account, not a clinic module ──────
+//
+// No permission module maps it, so without a self-service rule the guard sent every
+// non-admin straight back to the dashboard. The rule must stay that narrow: the page
+// itself or below it, never another path that merely starts with the same letters.
+describe('self-service pages (My profile)', () => {
+  const roles: Record<string, string[]> = {
+    'no modules at all': [],
+    receptionist: ['dashboard', 'patients', 'appointments', 'payments', 'compliance'],
+    doctor: ['dashboard', 'patients', 'appointments', 'medical_records', 'ortho_consent'],
+  }
+
+  it('/profile is open to every signed-in role; /profiles is not', () => {
+    expect(SELF_SERVICE_PREFIXES).toContain('/profile')
+    for (const [who, modules] of Object.entries(roles)) {
+      expect(isPortalPathAllowed('/profile', modules), who).toBe(true)
+      expect(isPortalPathAllowed('/profile/', modules), who).toBe(true)
+      expect(isPortalPathAllowed('/profile?tab=password', modules), who).toBe(true)
+      expect(isPortalPathAllowed('/profiles', modules), who).toBe(false)
+      expect(isPortalPathAllowed('/profile-x', modules), who).toBe(false)
+    }
+  })
+
+  it('is no permission module: nothing else is opened through it', () => {
+    expect(getModuleForPath('/profile')).toBeNull()
+    expect(isPortalPathAllowed('/patients', roles['no modules at all'])).toBe(false)
   })
 })
 

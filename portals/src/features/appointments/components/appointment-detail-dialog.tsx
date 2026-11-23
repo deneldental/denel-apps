@@ -23,6 +23,7 @@ import { toast } from 'sonner'
 import { actionsFor, isYesterday } from '@/features/appointments/appointment-actions'
 import { SendReminderDialog } from '@/features/appointments/components/appointment-action-dialogs'
 import { CheckInFlow } from '@/features/appointments/components/check-in-flow'
+import { blocksDoctorTime } from '@/features/appointments/conflicts'
 import { updateAppointment } from '@/lib/actions/appointments'
 import { getDoctorUnavailability } from '@/lib/actions/doctor-availability'
 import { getDoctors } from '@/lib/actions/doctors'
@@ -57,6 +58,8 @@ import {
   TooltipTrigger,
 } from '@/shared/components/ui/tooltip'
 import { useLookup } from '@/shared/hooks/use-lookup'
+import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
+import { useAppointmentTypeLabel } from '@/shared/utils/appointment-type-label'
 
 export interface Appointment {
   id: string
@@ -70,6 +73,10 @@ export interface Appointment {
   patient?: {
     name: string
     phone?: string | null
+    /** A child's reminder goes to the guardian: the dialog names and gates on that number (Task 8.9). */
+    isChild?: boolean | null
+    guardianName?: string | null
+    guardianPhone?: string | null
   }
   doctor?: {
     specialty?: string | null
@@ -107,6 +114,10 @@ export function AppointmentDetailDialog({
   const [showSendReminderConfirm, setShowSendReminderConfirm] = useState(false)
   const [showNoShowDialog, setShowNoShowDialog] = useState(false)
   const [noShowNote, setNoShowNote] = useState('')
+  // "Mark completed" asks first (P2-24): a completed visit moves to Done and cannot be reopened. The
+  // guard makes two quick clicks on the answer send ONE request.
+  const [showCompleteDialog, setShowCompleteDialog] = useState(false)
+  const { isSubmitting: isCompleting, submit: submitComplete } = useSubmitGuard()
   interface Doctor {
     id: string
     user?: {
@@ -118,6 +129,8 @@ export function AppointmentDetailDialog({
   const { rows: appointmentTypesList } = useLookup('appointment-types', {
     enabled: isEditMode && open,
   })
+  // The type as the clinic wrote it ("Check-up"), for the title and the read-only Type line (P2-07).
+  const typeLabel = useAppointmentTypeLabel({ enabled: open })
   const [checkInOpen, setCheckInOpen] = useState(false)
   /** Reason captured when an admin edits a past appointment. */
   const [overrideReason, setOverrideReason] = useState('')
@@ -157,13 +170,9 @@ export function AppointmentDetailDialog({
 
   const editConflict = useMemo(() => {
     if (!formData.doctorId || !formData.date || !formData.time) return null
-    if (
-      formData.status !== 'scheduled' &&
-      formData.status !== 'rescheduled' &&
-      formData.status !== 'checked_in'
-    ) {
-      return null
-    }
+    // A visit that holds the doctor's time, by the rule the server and the block time sheet use
+    // (`blocksDoctorTime`): every status but an ended one, not three of them (final-fix V-13).
+    if (!blocksDoctorTime(formData.status)) return null
 
     const start = new Date(`${formData.date}T${formData.time}`)
     if (Number.isNaN(start.getTime())) return null
@@ -191,13 +200,7 @@ export function AppointmentDetailDialog({
     if (!appointment || blockTimes.length === 0) return false
     const apptStart = new Date(appointment.date).getTime()
     const apptEnd = apptStart + (appointment.durationMinutes || 30) * 60_000
-    if (
-      appointment.status !== 'scheduled' &&
-      appointment.status !== 'rescheduled' &&
-      appointment.status !== 'checked_in'
-    ) {
-      return false
-    }
+    if (!blocksDoctorTime(appointment.status)) return false
 
     return blockTimes.some((bt) => {
       const btStart = new Date(bt.startTime).getTime()
@@ -232,9 +235,11 @@ export function AppointmentDetailDialog({
     })
   }, [appointment])
 
-  // Fetch the Google Calendar sync status for the row we're viewing.
+  // Fetch the Google Calendar sync status for the row we're viewing — for an administrator only (P2-07):
+  // it is the Google Calendar set-up ("Not configured on server", a re-sync button), not something a
+  // front-desk screen has any use for, so nobody else asks the server for it.
   useEffect(() => {
-    if (!open || !appointment?.id) {
+    if (!open || !appointment?.id || !isAdmin) {
       setGcalSync(null)
       return
     }
@@ -246,7 +251,7 @@ export function AppointmentDetailDialog({
     return () => {
       cancelled = true
     }
-  }, [open, appointment?.id])
+  }, [open, appointment?.id, isAdmin])
 
   useEffect(() => {
     if (isEditMode && open) {
@@ -264,6 +269,8 @@ export function AppointmentDetailDialog({
     if (!open) {
       setIsEditMode(false)
       setIsRescheduleMode(false)
+      // A question left open when the visit closed must not be waiting for the next visit.
+      setShowCompleteDialog(false)
     }
   }, [open])
 
@@ -279,12 +286,16 @@ export function AppointmentDetailDialog({
   const isPast = appointmentDate < startOfToday
   // For non-admins, isPast collapses straight into the existing readOnly path
   // (Edit/Delete buttons in the header + the entire mutation footer disappear).
-  const lockedForRole = readOnly || (isPast && !isAdmin)
+  // A completed visit is history (it sits under Done and cannot be reopened): only an
+  // administrator edits it, so a non-admin gets the same read-only details at any date.
+  const lockedForRole =
+    readOnly || (isPast && !isAdmin) || (appointment.status === 'completed' && !isAdmin)
   const adminCanOverridePast = isPast && isAdmin && !readOnly
   // Decision D6: a non-admin may still close out YESTERDAY's visit (no-show, or
   // completed if the patient was here) and nothing else; older is read-only.
   const closeOutOnly = isPast && !isAdmin && !readOnly && isYesterday(appointmentDate)
-  const actions = actionsFor(appointment.status, { closeOutOnly })
+  // A no-show waits for the visit to start (P2-45): the date goes in, so the button is not offered early.
+  const actions = actionsFor(appointment.status, { closeOutOnly, startsAt: appointmentDate })
 
   const getStatusColor = (status: string) => {
     switch (status) {
@@ -378,17 +389,15 @@ export function AppointmentDetailDialog({
       )
 
       if (result.success) {
-        if (isRescheduled) {
-          if (result.smsError) {
-            toast.warning(`Appointment rescheduled, but SMS failed: ${result.smsError}`)
-          } else {
-            const message = result.smsSent
-              ? 'Appointment rescheduled and SMS notification sent.'
-              : 'Appointment rescheduled successfully.'
-            toast.success(message)
-          }
+        // What happened to the text, whatever was edited: a ticked "Send SMS notification" with no
+        // number to text, or a failed send, is said, not "updated successfully" (final review R2-3).
+        const done = isRescheduled ? 'Appointment rescheduled' : 'Appointment updated'
+        if (result.smsError) {
+          toast.warning(`${done}, but SMS failed: ${result.smsError}`)
+        } else if (result.smsSent) {
+          toast.success(`${done} and SMS notification sent.`)
         } else {
-          toast.success('Appointment updated successfully.')
+          toast.success(`${done} successfully.`)
         }
         setIsEditMode(false)
         setIsRescheduleMode(false)
@@ -509,6 +518,15 @@ export function AppointmentDetailDialog({
     if (!ok) return
     setShowNoShowDialog(false)
     setNoShowNote('')
+  }
+
+  async function confirmComplete() {
+    // One request however many times the answer is clicked; the question stays open when it did not go
+    // through (a missing reason for a past visit, a refusal from the server).
+    await submitComplete(async () => {
+      const ok = await runTransition('complete', 'Appointment completed')
+      if (ok) setShowCompleteDialog(false)
+    })
   }
 
   // Send-reminder is now delegated to <SendReminderDialog> (in
@@ -659,7 +677,7 @@ export function AppointmentDetailDialog({
                         icon={<CheckCircle2 className="h-4 w-4" />}
                         label="Mark completed"
                         tone="success"
-                        onClick={() => runTransition('complete', 'Appointment completed')}
+                        onClick={() => setShowCompleteDialog(true)}
                         disabled={isLoading}
                       />
                     )}
@@ -708,7 +726,7 @@ export function AppointmentDetailDialog({
                       {appointment.status.replace('_', ' ')}
                     </Badge>
                     <div className="text-2xl font-semibold">
-                      {`${appointment.type.charAt(0).toUpperCase() + appointment.type.slice(1)} — ${appointment.patient?.name || 'Unknown Patient'}`}
+                      {`${typeLabel(appointment.type)} — ${appointment.patient?.name || 'Unknown Patient'}`}
                     </div>
                   </div>
                 </div>
@@ -762,7 +780,8 @@ export function AppointmentDetailDialog({
                 </div>
               </div>
 
-              {/* Google Calendar sync state */}
+              {/* Google Calendar sync state — administrators only (P2-07): `gcalSync` is read only for
+                  one (the effect above), so nobody else has any to show. */}
               {gcalSync && (
                 <div className="flex items-start gap-3">
                   <Calendar className="h-5 w-5 text-muted-foreground mt-0.5" />
@@ -921,9 +940,7 @@ export function AppointmentDetailDialog({
                 <div className="flex-1">
                   <Label className="text-xs text-muted-foreground mb-1 block">Type</Label>
                   {isRescheduleMode ? (
-                    <div className="text-sm font-medium py-2 capitalize">
-                      {appointment.type || '—'}
-                    </div>
+                    <div className="text-sm font-medium py-2">{typeLabel(appointment.type)}</div>
                   ) : (
                     <Select
                       value={formData.type}
@@ -1085,6 +1102,32 @@ export function AppointmentDetailDialog({
             <Button onClick={confirmNoShow} disabled={isLoading}>
               {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
               Confirm
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Mark completed asks first (P2-24): the visit moves to Done and cannot be reopened (the server
+          refuses it — reopening could disturb commission and stock), so there is no undo to offer. */}
+      <Dialog open={showCompleteDialog} onOpenChange={setShowCompleteDialog}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Mark this visit as completed?</DialogTitle>
+            <DialogDescription className="mt-1">
+              It moves to Done and cannot be reopened.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setShowCompleteDialog(false)}
+              disabled={isLoading}
+            >
+              Keep open
+            </Button>
+            <Button onClick={confirmComplete} disabled={isLoading || isCompleting}>
+              {(isLoading || isCompleting) && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              Mark completed
             </Button>
           </DialogFooter>
         </DialogContent>

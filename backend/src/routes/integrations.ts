@@ -12,10 +12,11 @@ import { env as envCfg, isDevEnvironment } from '../config/env'
 import { getDb } from '../db'
 import { attendanceEvents, cronJobRuns, staff } from '../db/schema'
 import { type BrandingConfig, getBranding, setBranding } from '../lib/branding'
-import { getCronBootError, reloadCronEngine } from '../lib/cron'
+import { getCronBootError, reloadCronEngine, runJob } from '../lib/cron'
 import { buildPipelineSnapshot } from '../lib/cron/pipeline'
 import { normalizeQstashBase } from '../lib/cron/qstash-url'
 import { CRON_JOBS } from '../lib/cron/registry'
+import { cronRunReply } from '../lib/cron/run-reply'
 import {
   type AnvizConfig,
   type BackupConfig,
@@ -48,7 +49,7 @@ import {
   setUpstashConfig,
   type UpstashConfig,
 } from '../lib/integrations'
-import { logger } from '../lib/logger'
+import { logError, logger } from '../lib/logger'
 import { getHubtelCredentials, sendSMS } from '../lib/sms'
 import {
   buildS3CompatRuntime,
@@ -65,6 +66,9 @@ import { checkPermission } from '../rbac/middleware/checkPermission'
 import { verifySession } from '../rbac/middleware/verifySession'
 
 const integrationsApp = new Hono<HonoEnv>()
+
+/** What the Cron Engine card shows for a job whose last run failed (the stored text stays server-side). */
+const LAST_RUN_FAILED_SENTENCE = 'The last run failed. The details are in the server log.'
 
 const MODULE = 'settings'
 const READ = 'read'
@@ -272,9 +276,20 @@ integrationsApp.get('/hubtel', verifySession(), checkPermission(MODULE, READ), a
   })
 })
 
+/** Hubtel's own limit on a Sender ID. */
+const SENDER_ID_MAX_CHARS = 11
+
+// The sender name (the name text messages come from) is set here and nowhere else — Clinic Info used
+// to have a second box — so Hubtel's length rule lives here: nothing is saved when it is too long.
 integrationsApp.put('/hubtel', verifySession(), checkPermission(MODULE, UPDATE), async (c) => {
   const user = c.var.user
   const body = (await c.req.json()) as Partial<HubtelConfig>
+  if (typeof body.senderId === 'string') {
+    body.senderId = body.senderId.trim()
+    if (body.senderId.length > SENDER_ID_MAX_CHARS) {
+      return c.json({ error: 'Sender ID must be 11 characters or fewer' }, 400)
+    }
+  }
   const existing = await getHubtelConfig()
   const merged = mergeSecrets<HubtelConfig>(body, existing, ['clientId', 'clientSecret'])
   await setHubtelConfig(merged, user.id)
@@ -347,6 +362,15 @@ integrationsApp.post(
     }
   }
 )
+
+// ── Resend (e-mail) ──────────────────────────────────────────────────────────
+
+// E-mail is set up on the server (RESEND_API_KEY in Doppler or the VPS .env), not on a page, so this
+// tells the Integrations hub one thing: does this server hold the key routes/email.ts checks before
+// it sends? The key itself, any part of it, and its length never leave the server.
+integrationsApp.get('/resend', verifySession(), checkPermission(MODULE, READ), (c) => {
+  return c.json({ success: true, data: { configured: !!process.env.RESEND_API_KEY?.trim() } })
+})
 
 // ── Database backup ──────────────────────────────────────────────────────────
 
@@ -484,8 +508,12 @@ integrationsApp.get('/branding/public', async (c) => {
     success: true,
     data: {
       name: cfg.name,
+      // Pages that render before anyone has signed in read only this payload: the sign-in panel says
+      // "for the {shortName} team", and its navy ground needs the logo made for dark backgrounds.
+      shortName: cfg.shortName,
       logoIconUrl: cfg.logoIconUrl,
       logoHorizontalUrl: cfg.logoHorizontalUrl,
+      logoHorizontalDarkUrl: cfg.logoHorizontalDarkUrl,
       logoUrl: cfg.logoUrl,
       portalLoginImageUrl: cfg.portalLoginImageUrl,
       portalLoginImageUrls: cfg.portalLoginImageUrls,
@@ -518,10 +546,10 @@ integrationsApp.put('/branding', verifySession(), checkPermission(MODULE, UPDATE
     ...body,
     social: { ...existing.social, ...(body.social ?? {}) },
   }
-  // Validate SMS sender ID — Hubtel limit
-  if (merged.smsSenderId.length > 11) {
-    return c.json({ error: 'smsSenderId must be 11 characters or fewer' }, 400)
-  }
+  // The name text messages come from is set on the Hubtel page only. Whatever arrives here for it is
+  // dropped (the Clinic Info form still sends the whole config back); the value stored earlier stays,
+  // as the last fallback in lib/sms.ts.
+  merged.smsSenderId = existing.smsSenderId
   // Copyright defaults to name when blank
   if (!merged.copyrightHolder?.trim()) merged.copyrightHolder = merged.name
   await setBranding(merged, user.id)
@@ -556,7 +584,8 @@ integrationsApp.get('/dev-uploads/*', async (c) => {
   }
 })
 
-// Multipart branding asset upload — logo, favicon, logo-icon, logo-horizontal, portal/pwa-login-image.
+// Multipart branding asset upload — logo, favicon, logo-icon, logo-horizontal (for light backgrounds),
+// logo-horizontal-dark (for dark ones), portal/pwa-login-image.
 // Routes through `uploadToCategory` (cloud storage). In dev with no storage configured, falls back
 // to writing the file locally and serving it via /api/integrations/dev-uploads/*.
 integrationsApp.post(
@@ -570,12 +599,13 @@ integrationsApp.post(
     const file = formData.get('file') as File | null
     const kindRaw = (formData.get('kind') as string | null) ?? ''
 
-    const LOGO_KINDS = ['logo', 'logo-icon', 'logo-horizontal'] as const
+    const LOGO_KINDS = ['logo', 'logo-icon', 'logo-horizontal', 'logo-horizontal-dark'] as const
     const ALL_KINDS = [
       'logo',
       'favicon',
       'logo-icon',
       'logo-horizontal',
+      'logo-horizontal-dark',
       'portal-login-image',
       'pwa-login-image',
     ] as const
@@ -768,7 +798,10 @@ integrationsApp.get('/cron-engine', verifySession(), checkPermission(MODULE, REA
                 startedAt: last.startedAt,
                 finishedAt: last.finishedAt,
                 summary: last.summary,
-                errorMessage: last.errorMessage,
+                // Never the stored text: a failed query's message carries its parameters (phone
+                // numbers, message texts) or a connection string. It stays in `cron_job_runs` and
+                // the server log (final review R1-2).
+                errorMessage: last.errorMessage ? LAST_RUN_FAILED_SENTENCE : null,
               }
             : null,
         }
@@ -803,27 +836,23 @@ integrationsApp.put('/cron-engine', verifySession(), checkPermission(MODULE, UPD
   return c.json({ success: true })
 })
 
-// Manual fire — admin clicks "Run now" on a job from the UI. Routes through
-// the same internal cron endpoint so audit/lock/timeout behave identically.
+// Manual fire — an admin presses "Run" on a job. The job runs in this process through the same
+// `runJob` a scheduled run uses (same lock, timeout and run record), and the reply says what
+// happened (lib/cron/run-reply.ts). No secret is read or sent: the route is already behind a session
+// and settings:update. /api/internal/cron/:jobId stays as it is, for QStash.
 integrationsApp.post(
   '/cron-engine/run/:jobId',
   verifySession(),
   checkPermission(MODULE, UPDATE),
   async (c) => {
     const jobId = c.req.param('jobId')
-    const cfg = await getCronEngineConfig()
-    if (!cfg?.internalSecret) {
-      return c.json({ success: false, error: 'cron engine not configured' }, 400)
+    try {
+      const { status, body } = cronRunReply(jobId, await runJob(jobId, { source: 'manual' }))
+      return c.json(body, status)
+    } catch (err) {
+      logError(err, { context: '[integrations] manual cron run', jobId })
+      return c.json({ success: false, error: 'The job could not be started.' }, 500)
     }
-    const port = process.env.PORT ?? '3000'
-    const target = `http://127.0.0.1:${port}/api/internal/cron/${encodeURIComponent(jobId)}`
-    const res = await fetch(target, {
-      method: 'POST',
-      headers: { 'X-Cron-Secret': cfg.internalSecret, 'Content-Type': 'application/json' },
-      body: '{}',
-    })
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
-    return c.json({ success: res.ok, status: res.status, ...json })
   }
 )
 

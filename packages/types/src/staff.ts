@@ -351,7 +351,9 @@ export const WRITABLE_STAFF_FIELDS: readonly string[] = Object.keys(staffWritabl
  */
 export const createStaffSchema = staffWritableSchema.extend({
   name: z.string().trim().min(1, 'name is required').max(200),
-  defaultPassword: z.string().min(10, 'Password must be at least 10 characters'),
+  // Present here; the route checks it against the one password rule (`checkPasswordPolicy` in
+  // @denel/utils), which also needs the e-mail address.
+  defaultPassword: z.string().min(1, 'defaultPassword is required'),
   /** Sets `isFirstLogin`; defaults true when omitted. */
   forcePasswordChange: z.boolean().optional(),
 })

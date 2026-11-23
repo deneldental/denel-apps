@@ -7,7 +7,8 @@
  *   GET  /api/crm/birthdays    — patients with a birthday in the next 7 days
  *   POST /api/crm/audience     — §13.4 audience builder: resolve filters
  *                                (treatment-type / tags / fixed segment) to a
- *                                recipient list + count, opt-out applied.
+ *                                recipient list + count, opt-out and archived
+ *                                patients left out.
  *
  * Ad templates are persisted in `ad_templates`:
  *   GET/POST/PATCH/DELETE /api/crm/ad-templates[/:id]
@@ -21,7 +22,10 @@ import { adTemplates } from '../db/schema'
 import { appointments, medicalRecords, recarePlans } from '../db/schema/clinical'
 import { patientTagLinks } from '../db/schema/patient-tags'
 import { patients } from '../db/schema/patients'
+import { contactablePatientsWhere } from '../lib/comms-consent'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { hasRealBirthdayWhere } from '../lib/patient-birthday'
+import { contactPhoneOf } from '../lib/patient-contact'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -47,6 +51,8 @@ crmApp.get('/follow-ups', async (c) => {
       patientId: appointments.patientId,
       patientName: patients.name,
       phone: patients.phone,
+      isChild: patients.isChild,
+      guardianPhone: patients.guardianPhone,
       completedAt: appointments.completedAt,
     })
     .from(appointments)
@@ -56,7 +62,7 @@ crmApp.get('/follow-ups', async (c) => {
         eq(appointments.status, 'completed'),
         gte(appointments.completedAt, ago72h),
         lte(appointments.completedAt, ago48h),
-        eq(patients.doNotContact, false) // §13.3 — exclude opted-out patients
+        contactablePatientsWhere() // §13.3 — exclude opted-out and archived patients
       )
     )
     .orderBy(asc(appointments.completedAt))
@@ -65,7 +71,8 @@ crmApp.get('/follow-ups', async (c) => {
     id: r.id,
     patientId: r.patientId,
     patientName: r.patientName,
-    phone: r.phone ?? '',
+    // The number a text is sent to: a child's guardian, else the patient's own (R3a-02).
+    phone: contactPhoneOf(r) ?? '',
     context: `Completed visit ${r.completedAt ? new Date(r.completedAt).toLocaleDateString('en-GH', { month: 'short', day: 'numeric', year: 'numeric' }) : ''}`,
     dueAt: r.completedAt?.toISOString() ?? null,
     status: 'pending' as const,
@@ -93,6 +100,8 @@ crmApp.get('/recare-due', async (c) => {
       patientId: recarePlans.patientId,
       patientName: patients.name,
       phone: patients.phone,
+      isChild: patients.isChild,
+      guardianPhone: patients.guardianPhone,
       nextAlertDate: recarePlans.nextAlertDate,
     })
     .from(recarePlans)
@@ -102,7 +111,7 @@ crmApp.get('/recare-due', async (c) => {
         eq(recarePlans.status, 'pending'),
         eq(recarePlans.isActive, true),
         lte(recarePlans.nextAlertDate, in30Days),
-        eq(patients.doNotContact, false) // §13.3 — exclude opted-out patients
+        contactablePatientsWhere() // §13.3 — exclude opted-out and archived patients
       )
     )
     .orderBy(asc(recarePlans.nextAlertDate))
@@ -111,7 +120,7 @@ crmApp.get('/recare-due', async (c) => {
     id: r.id,
     patientId: r.patientId,
     patientName: r.patientName,
-    phone: r.phone ?? '',
+    phone: contactPhoneOf(r) ?? '',
     context: `Recare due ${r.nextAlertDate ? new Date(r.nextAlertDate).toLocaleDateString('en-GH', { month: 'short', day: 'numeric', year: 'numeric' }) : ''}`,
     dueAt: r.nextAlertDate?.toISOString() ?? null,
     status: 'pending' as const,
@@ -133,18 +142,23 @@ crmApp.get('/birthdays', async (c) => {
 
   // Match patients whose birthday (month+day) falls within the next 7 days.
   // MMDD comparison doesn't handle Dec→Jan wrap but is good for typical use.
+  // A placeholder date of birth (1900-01-01, what an online booking's patient is stored with) is no
+  // birthday: `hasRealBirthdayWhere` leaves it out (final-fix V-11).
   const rows = await db
     .select({
       id: patients.id,
       name: patients.name,
       phone: patients.phone,
+      isChild: patients.isChild,
+      guardianPhone: patients.guardianPhone,
       dob: patients.dob,
     })
     .from(patients)
     .where(
       and(
         sql`TO_CHAR(${patients.dob}, 'MMDD') BETWEEN TO_CHAR(NOW(), 'MMDD') AND TO_CHAR(NOW() + INTERVAL '7 days', 'MMDD')`,
-        eq(patients.doNotContact, false) // §13.3 — exclude opted-out patients
+        hasRealBirthdayWhere(),
+        contactablePatientsWhere() // §13.3 — exclude opted-out and archived patients
       )
     )
     .orderBy(sql`TO_CHAR(${patients.dob}, 'MMDD')`)
@@ -153,7 +167,7 @@ crmApp.get('/birthdays', async (c) => {
     id: r.id,
     patientId: r.id,
     patientName: r.name,
-    phone: r.phone ?? '',
+    phone: contactPhoneOf(r) ?? '',
     context: `Birthday ${r.dob ? new Date(r.dob).toLocaleDateString('en-GH', { month: 'long', day: 'numeric' }) : ''}`,
     dueAt: (() => {
       if (!r.dob) return null
@@ -172,8 +186,8 @@ crmApp.get('/birthdays', async (c) => {
 // ── Audience builder (§13.4) ────────────────────────────────────────────────
 //
 // Resolves a set of combinable filters to the matching patients + a recipient
-// count, ALWAYS excluding do-not-contact patients (§18.1). Filters AND together:
-// a patient must satisfy every supplied filter.
+// count, ALWAYS excluding do-not-contact (§18.1) and archived patients. Filters
+// AND together: a patient must satisfy every supplied filter.
 //
 //   treatmentTypeId — patients who have a medical_records row of that type
 //   tagIds[]        — patients linked to ANY of the given §2.7 tags
@@ -203,8 +217,12 @@ export interface AudienceRecipient {
 }
 
 export interface AudienceResult {
+  /** The people who can be texted: each carries the number a text is sent to. */
   recipients: AudienceRecipient[]
+  /** How many recipients there are (people with a number). */
   count: number
+  /** Patients who matched but have nobody to text (no number of their own, no guardian's). */
+  leftOutNoPhone: number
 }
 
 const audienceSchema = z.object({
@@ -221,8 +239,9 @@ export async function resolveAudience(db: DB, filters: AudienceFilters): Promise
   const { treatmentTypeId, tagIds, segment } = filters
 
   // §13.3/§18.1: opt-out is enforced unconditionally — an opted-out patient can
-  // never appear in an audience, regardless of which filters are supplied.
-  const conditions = [eq(patients.doNotContact, false)]
+  // never appear in an audience, regardless of which filters are supplied. So is an
+  // archived patient (Task 8.12): the clinic has put them away; Restore brings them back.
+  const conditions = [contactablePatientsWhere()]
 
   // ── treatment-type filter — patients with a record of that treatment type ──
   if (treatmentTypeId) {
@@ -289,25 +308,36 @@ export async function resolveAudience(db: DB, filters: AudienceFilters): Promise
         )
       )
     } else if (segment === 'birthday') {
+      // The same window as `GET /birthdays`, and the same rule: a placeholder date of birth is no birthday.
       conditions.push(
-        sql`TO_CHAR(${patients.dob}, 'MMDD') BETWEEN TO_CHAR(NOW(), 'MMDD') AND TO_CHAR(NOW() + INTERVAL '7 days', 'MMDD')`
+        sql`TO_CHAR(${patients.dob}, 'MMDD') BETWEEN TO_CHAR(NOW(), 'MMDD') AND TO_CHAR(NOW() + INTERVAL '7 days', 'MMDD')`,
+        hasRealBirthdayWhere()
       )
     }
   }
 
   const rows = await db
-    .select({ id: patients.id, name: patients.name, phone: patients.phone })
+    .select({
+      id: patients.id,
+      name: patients.name,
+      phone: patients.phone,
+      isChild: patients.isChild,
+      guardianPhone: patients.guardianPhone,
+    })
     .from(patients)
     .where(and(...conditions))
     .orderBy(asc(patients.name))
 
-  const recipients: AudienceRecipient[] = rows.map((r) => ({
-    patientId: r.id,
-    patientName: r.name,
-    phone: r.phone ?? '',
-  }))
+  // The number a text is sent to: a child's guardian, else the patient's own (final review R3a-02).
+  // A patient with nobody to text is not a recipient — a blank number was counted as a text to be
+  // sent — and is counted as left out, so the screen can say so.
+  const recipients: AudienceRecipient[] = []
+  for (const r of rows) {
+    const phone = contactPhoneOf(r)
+    if (phone) recipients.push({ patientId: r.id, patientName: r.name, phone })
+  }
 
-  return { recipients, count: recipients.length }
+  return { recipients, count: recipients.length, leftOutNoPhone: rows.length - recipients.length }
 }
 
 crmApp.post('/audience', async (c) => {

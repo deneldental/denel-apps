@@ -2,6 +2,8 @@ import { createContext, useContext } from 'react'
 
 export type PermissionsPayload = {
   roleId?: string | null
+  /** The role's stored name — what a custom role is called (`roleLabel` in `@denel/rbac`). */
+  roleName?: string | null
   isAdmin: boolean
   scopes: string[]
   accessibleModules: string[]
@@ -11,6 +13,11 @@ export type PermissionsPayload = {
    * `xrays:update`). Use `useCan()` rather than reading this directly.
    */
   permissions?: Record<string, string[]>
+  /**
+   * The signed-in person is the recovery administrator, the seeded account whose password is set
+   * again at every update (audit 2, L2-13): My profile says so beside the password form.
+   */
+  recoveryAccount?: boolean
 }
 
 const PermissionsContext = createContext<PermissionsPayload | null>(null)

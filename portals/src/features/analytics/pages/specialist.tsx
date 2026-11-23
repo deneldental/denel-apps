@@ -26,6 +26,7 @@ import {
   YAxis,
 } from 'recharts'
 import { useAnalyticsPeriod } from '@/features/analytics/period-context'
+import { useSpecialtyLabel } from '@/features/specialists/specialty-label'
 import {
   buildPeriodQuery,
   type CommissionAnalytics,
@@ -133,6 +134,7 @@ const FUNNEL_COLORS = ['#94a3b8', '#f59e0b', '#10b981']
 
 export default function SpecialistAnalyticsPage() {
   const { period } = useAnalyticsPeriod()
+  const specialtyName = useSpecialtyLabel()
   const periodQuery = useMemo(() => buildPeriodQuery(period), [period])
   const commissionQuery = useApiQuery(COMMISSION_KEY(periodQuery), () =>
     getCommissionAnalytics(periodQuery)
@@ -382,7 +384,7 @@ export default function SpecialistAnalyticsPage() {
               <thead>
                 <tr className="border-b text-xs text-muted-foreground">
                   <th className="pb-1 text-left font-medium">Specialist</th>
-                  <th className="pb-1 text-left font-medium">Specialty</th>
+                  <th className="pb-1 text-left font-medium">Specialisation</th>
                   <th className="pb-1 text-right font-medium">Accrued</th>
                   <th className="pb-1 text-right font-medium">Payable</th>
                   <th className="pb-1 text-right font-medium">Paid</th>
@@ -403,7 +405,9 @@ export default function SpecialistAnalyticsPage() {
                         )}
                       </div>
                     </td>
-                    <td className="py-1.5 text-muted-foreground text-xs">{row.specialty ?? '—'}</td>
+                    <td className="py-1.5 text-muted-foreground text-xs">
+                      {specialtyName(row.specialty) ?? '—'}
+                    </td>
                     <td className="py-1.5 text-right tabular-nums">{GHS(row.accrued)}</td>
                     <td
                       className={`py-1.5 text-right tabular-nums ${
@@ -464,7 +468,9 @@ export default function SpecialistAnalyticsPage() {
                 <div className="flex-1 min-w-0">
                   <p className="truncate font-medium">{earner.name}</p>
                   {earner.specialty && (
-                    <p className="text-[11px] text-muted-foreground truncate">{earner.specialty}</p>
+                    <p className="text-[11px] text-muted-foreground truncate">
+                      {specialtyName(earner.specialty)}
+                    </p>
                   )}
                 </div>
                 <span className="text-xs text-muted-foreground tabular-nums">
@@ -543,7 +549,7 @@ export default function SpecialistAnalyticsPage() {
                         {s.name}
                         {s.specialty && (
                           <span className="ml-1 text-[10px] text-muted-foreground">
-                            ({s.specialty})
+                            ({specialtyName(s.specialty)})
                           </span>
                         )}
                       </td>

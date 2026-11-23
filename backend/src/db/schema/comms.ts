@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm'
+import { relations, sql } from 'drizzle-orm'
 import { boolean, integer, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
 
 import { user } from './auth'
@@ -144,21 +144,36 @@ export const syncLog = pgTable('sync_log', {
 
 // ── Appointment Type Reminders ────────────────────────────────────────────────
 
-export const appointmentTypeReminders = pgTable('appointment_type_reminders', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  // If null, this applies as the global default for unconfigured types
-  appointmentTypeId: uuid('appointmentTypeId').references(() => appointmentTypes.id, {
-    onDelete: 'cascade',
-  }),
-  triggerType: text('triggerType').notNull(), // 'on_booking' | 'before_appointment'
-  offsetHours: integer('offsetHours'), // e.g., 24, 8. Null for 'on_booking'
-  templateId: uuid('templateId')
-    .notNull()
-    .references(() => reminderTemplates.id),
-  isActive: boolean('isActive').default(true).notNull(),
-  createdAt: timestamp('createdAt').defaultNow().notNull(),
-  updatedAt: timestamp('updatedAt').defaultNow().notNull(),
-})
+export const appointmentTypeReminders = pgTable(
+  'appointment_type_reminders',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    // If null, this applies as the global default for unconfigured types
+    appointmentTypeId: uuid('appointmentTypeId').references(() => appointmentTypes.id, {
+      onDelete: 'cascade',
+    }),
+    triggerType: text('triggerType').notNull(), // 'on_booking' | 'before_appointment'
+    offsetHours: integer('offsetHours'), // e.g., 24, 8. Null for 'on_booking'
+    templateId: uuid('templateId')
+      .notNull()
+      .references(() => reminderTemplates.id),
+    isActive: boolean('isActive').default(true).notNull(),
+    createdAt: timestamp('createdAt').defaultNow().notNull(),
+    updatedAt: timestamp('updatedAt').defaultNow().notNull(),
+  },
+  // One stage per (type, trigger, hours, template) — migration 0238, audit 2 L2-7. A NULL type (the
+  // default every type falls back to) and NULL hours (an on-booking stage) are compared as a value,
+  // which is why the key is made of expressions: a plain unique index treats every NULL as different.
+  // The stage save (routes/appointment-type-reminders.ts) matches stored stages on the same key.
+  (t) => [
+    uniqueIndex('appointment_type_reminders_unique_stage').on(
+      sql`coalesce(${t.appointmentTypeId}, '00000000-0000-0000-0000-000000000000'::uuid)`,
+      t.triggerType,
+      sql`coalesce(${t.offsetHours}, -1)`,
+      t.templateId
+    ),
+  ]
+)
 
 // H3 — one row per (appointment, policy) reminder actually sent. Unlike
 // scheduled_reminders (one row, one lastRunAt stamp), a `before_appointment`

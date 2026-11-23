@@ -18,7 +18,10 @@ interface Props {
 type EstimateRow = {
   id: string
   invoiceNumber: string
+  /** Empty on every estimate made since Task 8.6 (the doctor's note has its own field); older ones may hold text. */
   description: string | null
+  /** The doctor's own note, for the clinic (`invoices.internal_note`). */
+  note?: string | null
   status: string
   total: number | null
   createdAt: string | null
@@ -135,7 +138,13 @@ export function PatientEstimatesTab({ patientId, canEdit = false }: Props) {
                     {est.createdAt ? format(new Date(est.createdAt), 'MMM d, yyyy') : '—'}
                   </td>
                   <td className="px-4 py-3 font-mono text-xs">{est.invoiceNumber}</td>
-                  <td className="px-4 py-3">{est.description || 'Estimate'}</td>
+                  <td className="px-4 py-3">
+                    {/* An estimate has no title of its own: its number names it, as in the doctor's list. */}
+                    <p>{est.description?.trim() || `Estimate ${est.invoiceNumber}`}</p>
+                    {est.note?.trim() ? (
+                      <p className="mt-0.5 text-xs text-muted-foreground">{est.note.trim()}</p>
+                    ) : null}
+                  </td>
                   <td className="px-4 py-3">
                     <span
                       className={cn(

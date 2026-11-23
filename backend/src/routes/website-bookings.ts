@@ -1,8 +1,10 @@
+import { isBookingTimePast } from '@denel/utils'
 import { asc, desc, eq, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
 import { appointments, appointmentTypes, patients, websiteBookings } from '../db/schema'
 import { requireApiKey } from '../lib/api-keys'
+import { BOOKING_TIME_PAST } from '../lib/appointment-status'
 import { createAuditLog } from '../lib/audit'
 import { checkDoctorAvailable } from '../lib/doctor-availability'
 import { enrichAppointment, syncAppointmentCreated } from '../lib/google-calendar'
@@ -299,6 +301,10 @@ websiteBookingsApp.post('/:id/convert-to-appointment', async (c) => {
   // a booking is just a creation with a few extra steps.
   const pastGuard = rejectPastAppointmentDate(apptDate)
   if (pastGuard) return c.json(pastGuard, 400)
+
+  // …and the same time-of-day rule (P2-04): the booking is always `scheduled`, so a time that has gone
+  // (more than five minutes back) is refused with the sentence the New Appointment form uses.
+  if (isBookingTimePast(apptDate)) return c.json(BOOKING_TIME_PAST, 400)
 
   // …and the same block-time guard: a blocked doctor can't be booked, whether
   // the booking came from the calendar or the public website form.

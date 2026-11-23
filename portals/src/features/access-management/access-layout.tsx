@@ -6,8 +6,8 @@ const TABS = [
   { label: 'Roles', to: '/roles', exact: false },
   { label: 'Bundles', to: '/bundles', exact: false },
   { label: 'Portal Matrix', to: '/matrix', exact: false },
-  { label: 'PWA Matrix', to: '/pwa-matrix', exact: false },
-  { label: 'Patient PWA', to: '/access-management/patients', exact: false },
+  { label: 'Team app Matrix', to: '/pwa-matrix', exact: false },
+  { label: 'Patient app', to: '/access-management/patients', exact: false },
   { label: 'Kiosk', to: '/access-management/kiosk', exact: false },
 ] as const
 

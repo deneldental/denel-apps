@@ -21,7 +21,12 @@
  * need the integration suite. Everything here is pure and runs without a DB.
  */
 
-import { ROLE_SCOPES } from '@denel/rbac'
+import {
+  DOCTOR_PORTAL_ACCESS,
+  describeDoctorPortalAccess,
+  ROLE_NAMES,
+  ROLE_SCOPES,
+} from '@denel/rbac'
 import { describe, expect, it } from 'vitest'
 import { SYSTEM_BUNDLES } from '../../src/config/bundles.config'
 import { PERMISSION_DEFINITIONS } from '../../src/config/permissions.config'
@@ -170,6 +175,60 @@ describe('role → interface scopes', () => {
   })
 })
 
+// ── The words the frontends use ──────────────────────────────────────────────
+//
+// The HR app, the portal and the Add specialist form each used to word a role their own way
+// ("Hr Admin" in the Staff list, "HR Administrator" in the picker; a form promising payments the
+// doctor does not hold). They now read one list from @denel/rbac; these tests keep that list
+// equal to the config the server really runs on.
+
+describe('role names', () => {
+  it('the frontends show the same role names (ROLE_NAMES in @denel/rbac)', () => {
+    const fromConfig = Object.fromEntries(SYSTEM_ROLES.map((r) => [r.id, r.name]))
+    expect(ROLE_NAMES).toEqual(fromConfig)
+  })
+})
+
+describe("the doctor's portal access, as the Add specialist form words it", () => {
+  const sorted = (actions: readonly string[]) => [...actions].sort()
+
+  it("each line of the doctor's portal access holds exactly its actions", () => {
+    for (const line of DOCTOR_PORTAL_ACCESS) {
+      for (const module of line.modules) {
+        expect(actionsOn('doctor', 'portal', module), `${module} in "${line.text}"`).toEqual(
+          sorted(line.actions)
+        )
+      }
+    }
+  })
+
+  it('no module the doctor holds is missing from the list', () => {
+    const listed = new Set(DOCTOR_PORTAL_ACCESS.flatMap((line) => line.modules))
+    const held = [...new Set(resolve('doctor', 'portal').map((p) => p.module))]
+    expect(held.filter((module) => !listed.has(module)).sort()).toEqual([])
+  })
+
+  it('lists a module on one line only, and only modules the doctor holds', () => {
+    const listed = DOCTOR_PORTAL_ACCESS.flatMap((line) => line.modules)
+    expect(listed.filter((module, i) => listed.indexOf(module) !== i)).toEqual([])
+    const held = new Set(resolve('doctor', 'portal').map((p) => p.module))
+    expect(listed.filter((module) => !held.has(module))).toEqual([])
+  })
+
+  it('payments, payroll and staff hold nothing for the doctor', () => {
+    for (const module of ['payments', 'payroll', 'staff']) {
+      expect(actionsOn('doctor', 'portal', module), module).toEqual([])
+    }
+  })
+
+  it('the sentence is built from the lines, and says what is not given', () => {
+    const sentence = describeDoctorPortalAccess()
+    for (const line of DOCTOR_PORTAL_ACCESS) expect(sentence).toContain(line.text)
+    expect(sentence).toMatch(/\bNo payments\b/)
+    expect(sentence).toMatch(/\bno Team app\b/)
+  })
+})
+
 // ── Clinical record deletion ─────────────────────────────────────────────────
 
 describe('clinical records cannot be deleted from the portal', () => {
@@ -248,6 +307,18 @@ describe('Team app grants', () => {
         .filter((p) => ADMIN_STAFF.test(p))
       expect(leaked, `${role.id} resolves admin staff/payroll access on the Team app`).toEqual([])
     }
+  })
+
+  it('a doctor on the Team app resolves only dashboard:read', () => {
+    // What the Team-app matrix shows for a Doctor (P1-24): the Team app never inherits the
+    // portal, so only the 'all'-scoped dashboard bundle applies — and the doctor cannot sign in
+    // there anyway (no 'pwa' scope), which is why the screen keys on the role's apps, not on an
+    // empty list. The HR administrator is in the same position.
+    const pairs = (roleId: string) => resolve(roleId, 'pwa').map((p) => `${p.module}:${p.action}`)
+    expect(pairs('doctor')).toEqual(['dashboard:read'])
+    expect(pairs('hr_admin')).toEqual(['dashboard:read'])
+    expect(roleById.get('doctor')?.scopes).not.toContain('pwa')
+    expect(roleById.get('hr_admin')?.scopes).not.toContain('pwa')
   })
 
   it('receptionist cannot reach patients or payments from a phone', () => {

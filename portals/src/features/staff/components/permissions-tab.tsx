@@ -1,7 +1,17 @@
+import {
+  ADMINISTRATOR_NOT_CHECKED,
+  describeActions,
+  humaniseModuleName,
+  LOGIN_SUSPENSION_SENTENCES,
+  offboardRule,
+} from '@denel/rbac'
 import { Loader2, ShieldAlert, ShieldOff, UserCircle } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { getUserPermissions, offboardStaff } from '@/lib/actions/access-management'
+import { authClient } from '@/lib/auth-client'
+import { ACTIONS, MODULES } from '@/lib/modules'
+import { useCan, usePermissions } from '@/lib/permissions-context'
 import { useApiQuery } from '@/lib/query'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -25,17 +35,18 @@ import { Separator } from '@/shared/components/ui/separator'
 import { Textarea } from '@/shared/components/ui/textarea'
 
 /**
- * Read-only permission matrix + offboard danger zone for the staff detail
- * page's Access step.
+ * What a person can do, and Offboard, on the Access tab of a specialist's page.
  *
- * Editing (role, scope, bundles, clinic tag) lives in `EditAccessSheet` —
- * opened from the Edit button on the Access summary card. Everything in
- * this component is either a snapshot of the effective permission state or
- * the destructive offboard flow.
+ * Read-only: the list is a snapshot of the effective permissions (their role's bundles plus any
+ * extra bundles given to them), in the clinic's words — module names and "View · Add · Edit ·
+ * Delete", never ids. Changing someone's role or bundles is not done here. The one action is
+ * Offboard, for someone who has left, which follows the HR app's: it is offered only to an
+ * Administrator and never on your own account (`offboardRule`, one decision in `@denel/rbac`), with
+ * the reason written beside a disabled button, a dialog that says what will happen, and a failure
+ * kept inside the dialog (UX-15).
  *
- * PR-12 — dropped the inline role select + scope toggles that used to live
- * here. Both fields are sheet-only now to avoid two places mutating the
- * same state.
+ * Words: a login that cannot sign in is "deactivated", and "offboarded" means the person has left
+ * (UX-21). The sentences come from the server in `LOGIN_SUSPENSION_SENTENCES`.
  */
 export function PermissionsTab({
   userId,
@@ -49,27 +60,69 @@ export function PermissionsTab({
   const [offboardOpen, setOffboardOpen] = useState(false)
   const [offboardReason, setOffboardReason] = useState('')
   const [offboardSubmitting, setOffboardSubmitting] = useState(false)
+  const [offboardError, setOffboardError] = useState<string | null>(null)
+
+  // The viewer: may they offboard, and is this their own account? The tab learns who is looking
+  // from the session; if that cannot be read it stops waiting and the server decides (it refuses
+  // your own account with the same sentence, which the dialog then shows).
+  const canOffboard = useCan(MODULES.ACCESS_MANAGEMENT, ACTIONS.UPDATE)
+  const viewerPermissions = usePermissions()
+  const [viewerId, setViewerId] = useState<string | null>(null)
+  const [sessionRead, setSessionRead] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    authClient
+      .getSession()
+      .then(({ data }) => {
+        if (!cancelled) setViewerId(data?.user?.id ?? null)
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setSessionRead(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+  const viewerKnown = viewerPermissions !== null && sessionRead
+  const refusal = viewerKnown
+    ? offboardRule({ canOffboard, viewingSelf: viewerId !== null && viewerId === userId })
+    : null
 
   const permissionsQuery = useApiQuery(['staff', userId, 'permissions'] as const, () =>
     getUserPermissions(userId)
   )
   const permissions = permissionsQuery.data ?? null
   const permissionsLoading = permissionsQuery.isLoading
-  const banned = permissions?.user.banned ?? false
+  // Why the login cannot sign in, as the server says it (Task 4.8, fix round 1). A closed login
+  // used to read as "Already offboarded" whatever closed it — but deactivating a staff record or
+  // a specialist closes it too, and such a person may still be offboarded when they leave. Only an
+  // offboarded login has nothing left to offboard.
+  const suspension =
+    permissions?.user.suspension ??
+    (permissions?.user.banned ? LOGIN_SUSPENSION_SENTENCES.other : null)
+  const offboarded = suspension === LOGIN_SUSPENSION_SENTENCES.offboarded
+
+  function closeOffboard() {
+    setOffboardOpen(false)
+    setOffboardReason('')
+    setOffboardError(null)
+  }
 
   async function handleOffboard() {
     setOffboardSubmitting(true)
+    setOffboardError(null)
     try {
       const res = await offboardStaff(userId, offboardReason.trim())
       if (!res.success) {
-        toast.error(res.error || 'Failed to offboard')
+        // Said inside the dialog, which stays open.
+        setOffboardError(res.error || 'Could not offboard this person. Try again.')
         return
       }
       toast.success(`${staffName} offboarded.`)
-      setOffboardOpen(false)
-      setOffboardReason('')
-      // Refresh the permission snapshot (banned flag) so the Offboard button
-      // disables immediately, matching the pre-migration reload-on-change.
+      closeOffboard()
+      // Refresh the permission snapshot (what closed the login) so the Offboard button
+      // turns into "Already offboarded" immediately, matching the pre-migration reload-on-change.
       await permissionsQuery.refetch()
       onChanged?.()
     } finally {
@@ -77,16 +130,22 @@ export function PermissionsTab({
     }
   }
 
-  // Group permissions by module for the matrix view.
+  // Group permissions by module for the list, with the actions in a fixed order.
   const groupedPerms = (() => {
-    if (!permissions) return new Map<string, string[]>()
+    if (!permissions) return [] as Array<{ module: string; label: string; actions: string[] }>
     const map = new Map<string, string[]>()
     for (const p of permissions.permissions) {
       const list = map.get(p.module) ?? []
       list.push(p.action)
       map.set(p.module, list)
     }
-    return map
+    return [...map.entries()]
+      .map(([module, actions]) => ({
+        module,
+        label: humaniseModuleName(module),
+        actions,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label))
   })()
 
   return (
@@ -99,8 +158,8 @@ export function PermissionsTab({
             What this person can do
           </CardTitle>
           <CardDescription>
-            Effective permission matrix from the role's bundles + per-user grants. Updated when any
-            of them change.
+            Taken from their role's bundles and any extra bundles given to them. It updates when
+            either changes.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -111,10 +170,7 @@ export function PermissionsTab({
           ) : permissions.adminBypass ? (
             <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-50 p-3 text-sm dark:bg-amber-950/30">
               <ShieldAlert className="h-4 w-4 text-amber-600" />
-              <span>
-                <strong>Admin bypass</strong> — this account has admin role and can perform any
-                action regardless of bundle membership.
-              </span>
+              <span>{ADMINISTRATOR_NOT_CHECKED}</span>
             </div>
           ) : permissions.permissions.length === 0 ? (
             <p className="text-sm text-muted-foreground">No permissions assigned.</p>
@@ -138,14 +194,12 @@ export function PermissionsTab({
                   Permissions ({permissions.permissions.length})
                 </p>
                 <div className="grid gap-1.5 sm:grid-cols-2">
-                  {Array.from(groupedPerms.entries())
-                    .sort(([a], [b]) => a.localeCompare(b))
-                    .map(([module, actions]) => (
-                      <div key={module} className="rounded-md border p-2">
-                        <p className="text-xs font-medium">{module}</p>
-                        <p className="text-xs text-muted-foreground">{actions.join(' · ')}</p>
-                      </div>
-                    ))}
+                  {groupedPerms.map(({ module, label, actions }) => (
+                    <div key={module} className="rounded-md border p-2">
+                      <p className="text-xs font-medium">{label}</p>
+                      <p className="text-xs text-muted-foreground">{describeActions(actions)}</p>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -156,57 +210,76 @@ export function PermissionsTab({
       {/* Danger zone */}
       <Card className="border-destructive/30">
         <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base text-destructive">
-            <ShieldOff className="h-4 w-4" />
+          <CardTitle className="flex items-center gap-2 text-base text-destructive-text">
+            <ShieldOff className="h-4 w-4" aria-hidden="true" />
             Offboard
           </CardTitle>
           <CardDescription>
-            Unsets the role, revokes portal and PWA access, bans the account, and soft-deletes the
-            staff record in one transaction. The audit log captures your reason.
+            For someone who has left the clinic. Their role and app access are removed, they are
+            signed out everywhere and cannot sign in again, and they are taken off the booking list.
+            You will be asked why; the reason is kept in the audit log.
           </CardDescription>
         </CardHeader>
-        <CardContent>
-          <Button variant="destructive" onClick={() => setOffboardOpen(true)} disabled={banned}>
-            <ShieldOff className="mr-2 h-4 w-4" />
-            {banned ? 'Already offboarded' : 'Offboard staff member'}
+        <CardContent className="space-y-2">
+          {suspension && !offboarded ? (
+            <p className="text-sm text-muted-foreground">{suspension}</p>
+          ) : null}
+          <Button
+            variant="destructive"
+            onClick={() => {
+              setOffboardError(null)
+              setOffboardOpen(true)
+            }}
+            disabled={offboarded || !viewerKnown || refusal !== null}
+          >
+            <ShieldOff className="mr-2 h-4 w-4" aria-hidden="true" />
+            {offboarded ? suspension : 'Offboard staff member'}
           </Button>
+          {refusal ? <p className="text-xs font-medium text-muted-foreground">{refusal}</p> : null}
         </CardContent>
       </Card>
 
       <Dialog
         open={offboardOpen}
         onOpenChange={(open) => {
-          setOffboardOpen(open)
-          if (!open) setOffboardReason('')
+          if (offboardSubmitting) return
+          if (open) setOffboardOpen(true)
+          else closeOffboard()
         }}
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <ShieldOff className="h-4 w-4 text-destructive" />
-              Offboard {staffName}
+            <DialogTitle className="flex items-start gap-2 break-words">
+              <ShieldOff className="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
+              Offboard {staffName}?
             </DialogTitle>
             <DialogDescription>
-              Captured on the audit log for compliance. Required (≥3 characters).
+              Their role and app access are removed, they are signed out everywhere and cannot sign
+              in again, and they are taken off the booking list. This cannot be undone from the app.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
             <Label htmlFor="perm-offboard-reason">Reason</Label>
             <Textarea
               id="perm-offboard-reason"
+              aria-describedby="perm-offboard-reason-hint"
               value={offboardReason}
               onChange={(e) => setOffboardReason(e.target.value)}
               placeholder="e.g. Resignation effective today; equipment returned."
               rows={3}
               disabled={offboardSubmitting}
             />
+            <p id="perm-offboard-reason-hint" className="text-xs text-muted-foreground">
+              Required, at least 3 characters. It is kept in the audit log.
+            </p>
+            {offboardError ? (
+              <p role="alert" className="text-sm font-medium text-destructive-text">
+                {offboardError}
+              </p>
+            ) : null}
           </div>
           <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setOffboardOpen(false)}
-              disabled={offboardSubmitting}
-            >
+            <Button variant="outline" onClick={closeOffboard} disabled={offboardSubmitting}>
               Cancel
             </Button>
             <Button

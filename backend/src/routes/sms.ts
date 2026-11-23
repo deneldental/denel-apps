@@ -1,11 +1,20 @@
-import { and, eq, gte } from 'drizzle-orm'
+import { and, eq, gte, inArray, like, or, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
+import { env } from '../config/env'
 import { getDb } from '../db'
-import { appointments, smsMessages } from '../db/schema'
+import { appointments, appointmentTypes, smsMessages } from '../db/schema'
+import { appointmentTypeLabel } from '../lib/appointment-type-label'
 import { createAuditLog } from '../lib/audit'
+import {
+  contactablePatientsWhere,
+  EVERYONE_LEFT_OUT_MESSAGE,
+  filterContactable,
+} from '../lib/comms-consent'
 import { recordCommsCost } from '../lib/comms-cost'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { isRealBirthDate } from '../lib/patient-birthday'
+import { contactPhoneOf } from '../lib/patient-contact'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { getHubtelCredentials, sendSMS as sendSMSUtil } from '../lib/sms'
 import { isRedactedSmsContent } from '../lib/sms-redaction'
@@ -14,6 +23,9 @@ import type { HonoEnv } from '../lib/types'
 const smsApp = new Hono<HonoEnv>()
 
 const MODULE = MODULES.MESSAGING
+
+/** Hubtel refuses a sender name longer than this (the same limit Integrations → Hubtel enforces). */
+const SENDER_NAME_MAX_CHARS = 11
 
 /** SMS log page size. The screens show the newest messages; the rest is bounded, not dumped. */
 const MESSAGES_DEFAULT_LIMIT = 200
@@ -42,8 +54,11 @@ smsApp.get('/upcoming-birthdays', async (c) => {
 
   try {
     const db = getDb(process.env.DATABASE_URL!)
+    // A patient who opted out of messages (doNotContact), or is archived, is not offered for a
+    // birthday text (3-6, Task 8.12).
     const allPatients = await db.query.patients.findMany({
       columns: { id: true, name: true, phone: true, dob: true, isChild: true, guardianPhone: true },
+      where: contactablePatientsWhere(),
     })
 
     const today = new Date()
@@ -59,18 +74,18 @@ smsApp.get('/upcoming-birthdays', async (c) => {
 
       const patientsWithBirthday = allPatients
         .filter((patient) => {
-          if (!patient.dob) return false
+          // No date, or the placeholder (the year 1900 or earlier), is no birthday: the JavaScript form of
+          // the rule `birthdayOnWhere` states in SQL (final-fix V-11).
+          if (!isRealBirthDate(patient.dob)) return false
           const dob = new Date(patient.dob)
           return dob.getMonth() + 1 === checkMonth && dob.getDate() === checkDay
         })
         .map((patient) => {
           const dob = new Date(patient.dob!)
-          const contactPhone =
-            patient.isChild && patient.guardianPhone ? patient.guardianPhone : patient.phone
           return {
             patientId: patient.id,
             patientName: patient.name || 'Unknown',
-            phone: contactPhone,
+            phone: contactPhoneOf(patient),
             dateOfBirth: patient.dob,
             birthdayDate: `${checkYear}-${String(checkMonth).padStart(2, '0')}-${String(checkDay).padStart(2, '0')}`,
             daysUntil: i,
@@ -106,17 +121,33 @@ smsApp.get('/followup-appointments', async (c) => {
       orderBy: (appointments, { desc }) => [desc(appointments.date)],
     })
 
-    const followups = completed.map((a) => ({
-      appointmentId: a.id,
-      patientId: a.patientId,
-      patientName: a.patient?.name || 'Unknown',
-      phone:
-        (a.patient?.isChild && a.patient?.guardianPhone
-          ? a.patient.guardianPhone
-          : a.patient?.phone) || null,
-      appointmentDate: a.date,
-      appointmentType: a.type || 'consultation',
-    }))
+    // `appointments.type` is the type's name (its slug); the text and the table say its display
+    // name, read once for the whole list (3-7).
+    const typeNames = [...new Set(completed.map((a) => a.type?.trim()).filter(Boolean))].map((t) =>
+      (t as string).toLowerCase()
+    )
+    const displayNames = new Map<string, string | null>()
+    if (typeNames.length > 0) {
+      const types = await db
+        .select({ name: appointmentTypes.name, displayName: appointmentTypes.displayName })
+        .from(appointmentTypes)
+        .where(inArray(sql`lower(${appointmentTypes.name})`, typeNames))
+      for (const t of types) displayNames.set(t.name.toLowerCase(), t.displayName)
+    }
+
+    // A patient who opted out of messages (doNotContact), or is archived, is not offered for a
+    // follow-up text (3-6, Task 8.12). The rows carry the whole patient, so it is judged in code.
+    const followups = completed
+      .filter((a) => !a.patient?.doNotContact && !a.patient?.archived)
+      .map((a) => ({
+        appointmentId: a.id,
+        patientId: a.patientId,
+        patientName: a.patient?.name || 'Unknown',
+        phone: (a.patient ? contactPhoneOf(a.patient) : null) || null,
+        appointmentDate: a.date,
+        appointmentType: a.type || 'consultation',
+        typeLabel: appointmentTypeLabel(a.type, displayNames),
+      }))
 
     return c.json({ success: true, data: followups })
   } catch (_error: unknown) {
@@ -145,20 +176,58 @@ smsApp.post('/send', async (c) => {
       return c.json({ error: 'recipients must be a non-empty array' }, 400)
     }
 
+    // A sender name Hubtel would refuse is refused here, before anything is queued: the batch below
+    // is accepted with a 202 and sent later, where nobody sees Hubtel's rejection (3-15). Blank
+    // means "the sender configured in Integrations".
+    const sender = typeof from === 'string' ? from.trim() : ''
+    if (sender.length > SENDER_NAME_MAX_CHARS) {
+      return c.json(
+        { error: `The sender name can be at most ${SENDER_NAME_MAX_CHARS} characters.` },
+        400
+      )
+    }
+
+    // This endpoint IS the outreach send — the texts people write in a Bulk-style screen — so a
+    // patient who opted out (`doNotContact`, the DPA flag) or who is archived (Task 8.12) is never
+    // sent one, whatever `type` says: `type` only labels the row in the SMS log (final review R2-7;
+    // it used to switch the flag off for five names anyone could send). Both flags are the one
+    // condition `contactablePatientsWhere()`; `skippedDoNotContact` counts both. A recipient with no
+    // patientId is matched by its number against the patients who opted out, their own or a
+    // guardian's. This is read before the batch is accepted, so the answer can say how many were
+    // left out — and when the read fails the batch is refused, never sent unfiltered. The texts the
+    // system sends itself do not come through here.
+    const toSend = await filterContactable(getDb(env.DATABASE_URL), recipients, {
+      matchByPhone: true,
+    })
+    const skippedDoNotContact = recipients.length - toSend.length
+    if (toSend.length === 0) {
+      return c.json({
+        success: true,
+        message: EVERYONE_LEFT_OUT_MESSAGE,
+        status: 'skipped',
+        accepted: 0,
+        skippedDoNotContact,
+      })
+    }
+
     // §13.5 — Background SMS processing
     setTimeout(async () => {
       try {
         const db = getDb(process.env.DATABASE_URL!)
         const CHUNK_SIZE = 500
         const chunks = []
-        for (let i = 0; i < recipients.length; i += CHUNK_SIZE) {
-          chunks.push(recipients.slice(i, i + CHUNK_SIZE))
+        for (let i = 0; i < toSend.length; i += CHUNK_SIZE) {
+          chunks.push(toSend.slice(i, i + CHUNK_SIZE))
         }
 
         let lastBatchId = 'N/A'
 
         for (const chunk of chunks) {
-          const result = await sendSMSUtil(chunk, from, type, user.id)
+          // The three details of Bulk SMS are filled for every text sent here: people write them in
+          // a Bulk-style screen, whatever `type` labels the row (batch B2, 3-16; final review R2-7).
+          const result = await sendSMSUtil(chunk, sender || undefined, type, user.id, {
+            fillBulk: true,
+          })
           if (result.success && Array.isArray(chunk) && chunk.length > 0) {
             lastBatchId = (result as any).batchId || lastBatchId
             try {
@@ -179,15 +248,29 @@ smsApp.post('/send', async (c) => {
           action: 'send_sms',
           module: 'messaging',
           entityId: lastBatchId,
-          entityName: `SMS to ${recipients.length} recipients`,
-          changes: { recipientsCount: recipients.length, type, from },
+          entityName: `SMS to ${toSend.length} recipients`,
+          changes: {
+            recipientsCount: toSend.length,
+            skippedDoNotContact,
+            type,
+            from: sender || undefined,
+          },
         })
       } catch (err) {
         logError(err as Error, { context: 'Background SMS chunking failed' })
       }
     }, 0)
 
-    return c.json({ success: true, message: 'SMS batch accepted', status: 'accepted' }, 202)
+    return c.json(
+      {
+        success: true,
+        message: 'SMS batch accepted',
+        status: 'accepted',
+        accepted: toSend.length,
+        skippedDoNotContact,
+      },
+      202
+    )
   } catch (_error: unknown) {
     return c.json({ error: 'Failed to queue SMS' }, 500)
   }
@@ -205,7 +288,13 @@ smsApp.get('/messages', async (c) => {
     const status = c.req.query('status')
     const { limit, offset } = pageParams(c.req.query('limit'), c.req.query('offset'))
 
-    const whereClause = status ? eq(smsMessages.status, status) : undefined
+    // "failed" is any text that was not sent, whatever the reason the row gives after the colon
+    // ("failed: [400] …" from Hubtel, "failed: The text still contains {url}; it was not sent").
+    const whereClause = status
+      ? status === 'failed'
+        ? or(eq(smsMessages.status, 'failed'), like(smsMessages.status, 'failed:%'))
+        : eq(smsMessages.status, status)
+      : undefined
 
     // One extra row tells us whether another page exists without a count query.
     // Only the patient columns the screens show are joined: this log used to

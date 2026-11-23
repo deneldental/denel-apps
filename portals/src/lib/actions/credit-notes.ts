@@ -89,6 +89,7 @@ export async function voidCreditNote(id: string, reason: string) {
 
 export type RefundInput = {
   patientId: string
+  /** Integer pesewas, not cedis: the backend reads a number as a cent count. */
   amount: number
   method: 'cash' | 'card' | 'insurance' | 'transfer' | 'momo' | 'bank_transfer' | 'cheque'
   paymentDate?: string

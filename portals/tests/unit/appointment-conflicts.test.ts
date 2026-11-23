@@ -1,11 +1,15 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   type AppointmentLike,
   appointmentRange,
+  blocksDoctorTime,
   findAppointmentsInBlockTime,
   findBlockTimeForAppointment,
   rangesOverlap,
 } from '@/features/appointments/conflicts'
+import { withoutComments } from './_source-scan'
 
 // `GET /api/appointments` returns `date` + `durationMinutes`, NOT start/end.
 // The conflict helpers used to read `startTime`/`endTime` off these rows, which
@@ -26,13 +30,17 @@ describe('appointmentRange', () => {
   it('derives the end from date + durationMinutes', () => {
     const range = appointmentRange(apiRow())
     expect(range).not.toBeNull()
-    expect(new Date(range?.end).toISOString()).toBe('2026-09-01T10:30:00.000Z')
+    expect(new Date((range as NonNullable<typeof range>).end).toISOString()).toBe(
+      '2026-09-01T10:30:00.000Z'
+    )
   })
 
   it('falls back to 30 minutes when duration is missing or zero', () => {
     for (const durationMinutes of [null, undefined, 0]) {
       const range = appointmentRange(apiRow({ durationMinutes }))
-      expect(range?.end - range?.start).toBe(30 * 60_000)
+      expect(range).not.toBeNull()
+      const { start, end } = range as NonNullable<typeof range>
+      expect(end - start).toBe(30 * 60_000)
     }
   })
 
@@ -44,7 +52,9 @@ describe('appointmentRange', () => {
       startTime: '2026-09-01T08:00:00.000Z',
       endTime: '2026-09-01T09:00:00.000Z',
     })
-    expect(range?.end - range?.start).toBe(60 * 60_000)
+    expect(range).not.toBeNull()
+    const { start, end } = range as NonNullable<typeof range>
+    expect(end - start).toBe(60 * 60_000)
   })
 
   it('returns null for a row with no usable start', () => {
@@ -90,6 +100,100 @@ describe('findAppointmentsInBlockTime', () => {
 
   it('returns nothing for an unparseable block range', () => {
     expect(findAppointmentsInBlockTime('doc-1', 'nope', block.end, [apiRow()])).toHaveLength(0)
+  })
+})
+
+// Final-fix V-5 (final review R2 #1, portal half): the client's list of statuses that block time was
+// `scheduled`, `rescheduled` and `checked_in` — it lacked `confirmed` (what a visit becomes once the
+// patient answers Yes on the reminder link), `in_chair` and the two legacy statuses, so blocking a
+// doctor's day did not warn about the visits that were already confirmed. The server decides it the
+// other way round: a visit is ACTIVE, and blocks, unless it is terminal
+// (`findActiveAppointmentConflict` in backend/src/lib/doctor-availability.ts asks
+// `notInArray(status, TERMINAL_APPOINTMENT_STATUSES)`), and the client now says the same.
+describe('findAppointmentsInBlockTime: which visits block time (V-5)', () => {
+  const block = { start: '2026-09-01T09:00:00.000Z', end: '2026-09-01T17:00:00.000Z' }
+  const conflictFor = (status: string) =>
+    findAppointmentsInBlockTime('doc-1', block.start, block.end, [apiRow({ status })])
+
+  it('a confirmed visit overlapping the window is a conflict', () => {
+    expect(conflictFor('confirmed')).toHaveLength(1)
+  })
+
+  it('every status of a visit that has not ended is a conflict, a moved visit and the legacy ones too', () => {
+    for (const status of [
+      'scheduled',
+      'confirmed',
+      'rescheduled',
+      'checked_in',
+      'in_chair',
+      'booked',
+      'unconfirmed',
+    ]) {
+      expect(conflictFor(status), status).toHaveLength(1)
+    }
+  })
+
+  it('a completed, cancelled or no-show visit is not', () => {
+    for (const status of ['completed', 'cancelled', 'no_show']) {
+      expect(conflictFor(status), status).toHaveLength(0)
+    }
+  })
+
+  // Final-fix V-13: the visit details dialog asks the same rule, so the two screens cannot differ.
+  it('blocksDoctorTime is that rule for one status, and the list above is built from it', () => {
+    for (const status of [
+      'scheduled',
+      'confirmed',
+      'rescheduled',
+      'checked_in',
+      'in_chair',
+      'booked',
+      'unconfirmed',
+    ]) {
+      expect(blocksDoctorTime(status), status).toBe(true)
+      expect(conflictFor(status), status).toHaveLength(1)
+    }
+    for (const status of ['completed', 'cancelled', 'no_show']) {
+      expect(blocksDoctorTime(status), status).toBe(false)
+      expect(conflictFor(status), status).toHaveLength(0)
+    }
+  })
+
+  // The server's own lists, read from its source: a status added there, or a change to what counts as
+  // terminal, fails here instead of leaving the two screens saying different things.
+  describe("agrees with the server's rule", () => {
+    const serverFile = (name: string) =>
+      withoutComments(
+        readFileSync(resolve(__dirname, `../../../backend/src/lib/${name}.ts`), 'utf8')
+      )
+    const quoted = (list: string) => [...list.matchAll(/'([a-z_-]+)'/g)].map((m) => m[1])
+
+    it("every status the server knows blocks here unless the server's conflict check lets it through", () => {
+      const status = serverFile('appointment-status')
+      const known = /export const APPOINTMENT_STATUSES = \[([\s\S]*?)\] as const/.exec(status)
+      const terminal =
+        /export const TERMINAL_APPOINTMENT_STATUSES[^=]*= new Set\(\[([\s\S]*?)\]\)/.exec(status)
+      // The scan must see both lists, or this test would pass over nothing.
+      expect(known, 'APPOINTMENT_STATUSES was not found').not.toBeNull()
+      expect(terminal, 'TERMINAL_APPOINTMENT_STATUSES was not found').not.toBeNull()
+      const knownStatuses = quoted((known as RegExpExecArray)[1])
+      const terminalStatuses = quoted((terminal as RegExpExecArray)[1])
+      expect(knownStatuses).toContain('confirmed')
+      expect(terminalStatuses).toEqual(
+        expect.arrayContaining(['completed', 'cancelled', 'no_show'])
+      )
+
+      // The two legacy statuses are read but never written; the server treats them as active too.
+      for (const name of [...knownStatuses, 'booked', 'unconfirmed']) {
+        expect(conflictFor(name), name).toHaveLength(terminalStatuses.includes(name) ? 0 : 1)
+      }
+    })
+
+    it('and the server still decides it as "not terminal"', () => {
+      expect(serverFile('doctor-availability')).toMatch(
+        /notInArray\(appointments\.status, \[\.\.\.TERMINAL_APPOINTMENT_STATUSES\]\)/
+      )
+    })
   })
 })
 

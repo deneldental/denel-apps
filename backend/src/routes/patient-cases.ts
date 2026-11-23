@@ -2,7 +2,7 @@ import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm
 import { alias } from 'drizzle-orm/pg-core'
 import { Hono } from 'hono'
 import { env } from '../config/env'
-import { getDb } from '../db'
+import { type DB, getDb } from '../db'
 import {
   caseStages,
   items,
@@ -14,11 +14,18 @@ import {
 } from '../db/schema'
 import { account, user } from '../db/schema/auth'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
+import { resolveDoctorIdForUser } from '../lib/doctor-identity'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES, ROLES } from '../lib/modules'
 import { verifyPassword } from '../lib/password'
 import { applyOrthoTag } from '../lib/patient-auto-tag'
-import { ensureCaseForPlan, insertCase, linkPlanToCase } from '../lib/patient-case-service'
+import {
+  ensureCaseForPlan,
+  linkPlanToCase,
+  openCaseOrReuseToday,
+} from '../lib/patient-case-service'
+import { completePendingMedicalRecords } from '../lib/pending-medical-record-service'
+import { prescriberFields, prescriptionStageOf } from '../lib/prescriber'
 import { gateByPlan } from '../lib/treatment-gate'
 import type { HonoEnv } from '../lib/types'
 import { checkPermission } from '../rbac/middleware/checkPermission'
@@ -90,10 +97,13 @@ patientCasesApp.get(
           closedById: patientCases.closedById,
           createdByName: createdByUser.name,
           closedByName: closedByUser.name,
+          planId: patientCases.planId,
+          planTitle: treatmentPlans.title,
         })
         .from(patientCases)
         .leftJoin(createdByUser, eq(patientCases.createdById, createdByUser.id))
         .leftJoin(closedByUser, eq(patientCases.closedById, closedByUser.id))
+        .leftJoin(treatmentPlans, eq(patientCases.planId, treatmentPlans.id))
         .where(
           and(
             eq(patientCases.patientId, patientId),
@@ -114,6 +124,10 @@ patientCasesApp.get(
         patientId: r.patientId,
         createdBy: r.createdById ? { id: r.createdById, name: r.createdByName ?? '' } : null,
         closedBy: r.closedById ? { id: r.closedById, name: r.closedByName ?? '' } : null,
+        // The plan the case holds, as the clinic-wide list already says it (Task 8.15, P2-17): without
+        // it the patient's Cases tab could never show "Linked Plan".
+        planId: r.planId,
+        plan: r.planId ? { id: r.planId, title: r.planTitle ?? 'Plan' } : null,
       }))
 
       return c.json({ success: true, data: cases })
@@ -225,6 +239,11 @@ patientCasesApp.get(
 )
 
 // ── GET /api/patient-cases/patient/:patientId/prescription-stages ─────────────
+// Task 8.16 (P2-18): both prescription-stage lists answer a patient (name, printed ID, date of birth: the
+// printed prescription shows the age) and a prescriber (the doctor who WROTE the stage, with their
+// registration number) from the stage's own row. The prescriber's name and number are two scalar
+// subselects (lib/prescriber.ts), never a join of `specialists`: one stage stays one row, and the
+// specialist's TIN and commission stay out of reach.
 
 patientCasesApp.get(
   '/patient/:patientId/prescription-stages',
@@ -242,10 +261,17 @@ patientCasesApp.get(
           createdAt: caseStages.createdAt,
           caseId: patientCases.id,
           caseNumber: patientCases.caseNumber,
+          patientId: patients.id,
+          patientName: patients.name,
+          patientPublicId: patients.patientId,
+          patientDob: patients.dob,
           createdByName: createdByUser.name,
+          createdByRoleId: createdByUser.roleId,
+          ...prescriberFields,
         })
         .from(caseStages)
         .innerJoin(patientCases, eq(caseStages.caseId, patientCases.id))
+        .innerJoin(patients, eq(patientCases.patientId, patients.id))
         .leftJoin(createdByUser, eq(caseStages.createdById, createdByUser.id))
         .where(
           and(
@@ -257,7 +283,7 @@ patientCasesApp.get(
         )
         .orderBy(desc(caseStages.createdAt))
 
-      return c.json({ success: true, data: rows })
+      return c.json({ success: true, data: rows.map(prescriptionStageOf) })
     } catch (err: unknown) {
       logError(err, { context: '[patient-cases] GET /patient/:id/prescription-stages error' })
       const pgErr = err as { message?: string }
@@ -408,7 +434,10 @@ patientCasesApp.get(
           patientId: patientAlias.id,
           patientName: patientAlias.name,
           patientPublicId: patientAlias.patientId,
+          patientDob: patientAlias.dob,
           createdByName: createdByUser.name,
+          createdByRoleId: createdByUser.roleId,
+          ...prescriberFields,
         })
         .from(caseStages)
         .innerJoin(patientCases, eq(caseStages.caseId, patientCases.id))
@@ -426,15 +455,7 @@ patientCasesApp.get(
         .limit(limit)
         .offset(offset)
 
-      const data = rows.map((r) => ({
-        id: r.id,
-        data: r.data,
-        createdAt: r.createdAt,
-        caseId: r.caseId,
-        caseNumber: r.caseNumber,
-        patient: { id: r.patientId, name: r.patientName, patientId: r.patientPublicId },
-        createdByName: r.createdByName,
-      }))
+      const data = rows.map(prescriptionStageOf)
 
       return c.json({ success: true, data, page, limit })
     } catch (err: unknown) {
@@ -580,24 +601,29 @@ patientCasesApp.post(
 
       const db = getDb(env.DATABASE_URL)
       c.set('skipAudit', true)
-      // Takes the next free number, and tries again when someone else opens a case at the same
-      // moment and gets there first (it used to fail the second request with a 500).
-      const created = await insertCase(db, {
-        patientId: body.patientId,
-        status: 'open',
-        createdById: user.id,
-      })
+      // The patient's empty case of today, when there is one (the shell a plan made when reception
+      // confirmed first, or the one a first press made): handed back, not doubled (Task 8.15, P2-17).
+      // Otherwise the next free number, tried again when someone else opens a case at the same moment
+      // and gets there first (it used to fail the second request with a 500). One transaction: the
+      // turn it takes on the patient's cases holds until the case is written.
+      const { case: opened, reused } = await db.transaction((tx) =>
+        openCaseOrReuseToday(tx as unknown as DB, {
+          patientId: body.patientId,
+          createdById: user.id,
+        })
+      )
+      if (reused) return c.json({ success: true, data: opened, reused: true })
 
       await createAuditLog(db, {
         userId: user.id,
         action: 'create',
         module: MODULES.PATIENTS as string,
-        entityId: created.id,
-        entityName: `Case ${created.caseNumber}`,
-        afterJson: created,
+        entityId: opened.id,
+        entityName: `Case ${opened.caseNumber}`,
+        afterJson: opened,
       })
 
-      return c.json({ success: true, data: created }, 201)
+      return c.json({ success: true, data: opened }, 201)
     } catch (err) {
       logError(err, { route: 'patient-cases.create' })
       return c.json({ error: 'Failed to create case', code: 'CASE_CREATE_FAILED' }, 500)
@@ -828,6 +854,19 @@ patientCasesApp.post(
           createdById: user.id,
         })
         .returning()
+
+      // The visit's note is written (Task 8.15, P2-28): a doctor who saves a stage for the patient has
+      // done the note the check-in queued for them. Only the saver's own pending rows close — a
+      // receptionist's or another doctor's stage leaves the note pending — and the stage is already
+      // saved, so a failure here is logged and never turns it into an error.
+      try {
+        const doctorId = await resolveDoctorIdForUser(db, user.id)
+        if (doctorId) {
+          await completePendingMedicalRecords(db, { patientId: patientCase.patientId, doctorId })
+        }
+      } catch (err) {
+        logError(err, { route: 'patient-cases.stage.create', step: 'complete-pending-note' })
+      }
 
       // §2.7 — auto-tag: an ortho review stage (legacy `ortho_review`, or the
       // merged `review` stage with subType=ortho) applies the 'Ortho' tag to

@@ -24,7 +24,8 @@ interface SpecialistAccessStepProps {
  *
  * Three states, by what the specialist can currently do:
  *   • external, or internal with no login → cannot sign in; offer to grant one;
- *   • internal with a login → manage role, scopes and bundle grants.
+ *   • internal with a login → what they can do in the portal, and Offboard for when they leave. The
+ *     tab changes nobody's role or bundles, so it does not say it does (UX-15).
  *
  * Granting needs both `specialists:update` and `specialists:create` — it edits
  * a record and mints credentials, the create-side privilege. The backend
@@ -37,18 +38,18 @@ export function SpecialistAccessStep({ specialist, onChanged }: SpecialistAccess
   const [grantOpen, setGrantOpen] = useState(false)
 
   if (specialist.userId) {
-    // Internal specialist with a linked user — full permissions surface.
+    // Internal specialist with a linked user — what they can do, and Offboard.
     return (
       <div className="space-y-5">
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
               <ShieldCheck className="h-4 w-4" />
-              Access summary
+              Access
             </CardTitle>
             <CardDescription>
-              Manages this specialist's role + scope + per-user bundle grants. The same controls HR
-              uses on the staff detail page.
+              What this specialist can do in the portal. Offboard removes their access when they
+              leave the clinic.
             </CardDescription>
           </CardHeader>
         </Card>
@@ -74,7 +75,7 @@ export function SpecialistAccessStep({ specialist, onChanged }: SpecialistAccess
           </CardTitle>
           <CardDescription>
             {isExternal
-              ? "External specialists don't sign in — they're visiting providers billed by commission. You can give this specialist a portal login, which makes them an internal specialist."
+              ? "External specialists don't sign in — they're visiting providers. You can give this specialist a portal login, which makes them an internal specialist."
               : "This internal specialist has no login, so they can't sign in."}
           </CardDescription>
         </CardHeader>

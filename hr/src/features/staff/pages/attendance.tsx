@@ -65,6 +65,7 @@ import {
   uploadAttendanceCsv,
 } from '@/lib/actions/staff'
 import { authClient } from '@/lib/auth'
+import { roleLabel } from '@/lib/modules'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { TagBadge } from '@/shared/components/tag-badge'
@@ -237,7 +238,7 @@ export default function AttendancePage() {
       {
         accessorKey: 'role',
         header: ({ column }) => <DataTableColumnHeader column={column} title="Role" />,
-        cell: ({ row }) => <span className="capitalize text-sm">{row.original.role}</span>,
+        cell: ({ row }) => <span className="text-sm">{roleLabel(row.original.role)}</span>,
       },
       {
         accessorKey: 'daysPresent',

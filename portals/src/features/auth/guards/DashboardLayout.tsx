@@ -2,14 +2,17 @@ import { AlertTriangle, ShieldX } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
-import { isPortalPathAllowed, PORTAL_HOME } from '@/app/route-access'
+import { getModuleForPath, isPortalPathAllowed, PORTAL_HOME } from '@/app/route-access'
 import { AppointmentAlertMonitor } from '@/features/appointments/components/appointment-alert-monitor'
 import { NO_PORTAL_ACCESS_MESSAGE } from '@/features/auth/portal-access'
 import { DashboardShell } from '@/features/dashboard/components/dashboard-shell'
 import { authClient } from '@/lib/auth-client'
+import { SignedInBrandingProvider } from '@/lib/branding-context'
 import { useLoading } from '@/lib/loading-context'
 import { type PermissionsPayload, PermissionsProvider } from '@/lib/permissions-context'
 import { Button } from '@/shared/components/ui/button'
+import { INSURANCE_MODULE_ID } from '@/shared/hooks/use-insurance-enabled'
+import { useModuleVisibility } from '@/shared/hooks/use-module-visibility'
 
 const API_URL = import.meta.env.VITE_API_URL
 
@@ -32,6 +35,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [userWithRole, setUserWithRole] = useState<any>(null)
   const [permissions, setPermissions] = useState<PermissionsPayload | null>(null)
   const [access, setAccess] = useState<AccessState>('checking')
+  // Module Visibility: asked as soon as the session is known (the sidebar shares the one request).
+  const {
+    hiddenIds,
+    isLoading: visibilityLoading,
+    loaded: visibilityLoaded,
+  } = useModuleVisibility(userWithRole !== null)
 
   // ── Load session + permissions ─────────────────────────────────────────────
   const loadSession = useCallback(async () => {
@@ -97,13 +106,34 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   // ── May the user stay on this page? ────────────────────────────────────────
   // Same rule the sidebar uses to decide which links to offer (route-access).
+  //
+  // Insurance can be switched off at the clinic (Settings → Module Visibility; it is off until the
+  // clinic uses it). Then its page is closed to everyone but an administrator, who keeps every claim
+  // and can switch it back on. The module's permission is not touched: this only removes the claim
+  // while the switch says off. It refuses only once the setting has LOADED: it is a second request,
+  // and read as "off" while it is still on its way it would bounce a receptionist who reloads on
+  // /insurance after the clinic switched Insurance on. A setting that cannot be read refuses nobody
+  // (a failed request is not a lockout; the card and the payment method, which only ever fail closed,
+  // stay off).
+  const insuranceSwitchedOff = visibilityLoaded && hiddenIds.has(INSURANCE_MODULE_ID)
+  const modulesForRoute =
+    permissions === null || permissions.isAdmin
+      ? null
+      : insuranceSwitchedOff
+        ? permissions.accessibleModules.filter((module) => module !== INSURANCE_MODULE_ID)
+        : permissions.accessibleModules
   const allowedHere =
     access === 'ready' && permissions !== null
-      ? isPortalPathAllowed(
-          location.pathname,
-          permissions.isAdmin ? null : permissions.accessibleModules
-        )
+      ? isPortalPathAllowed(location.pathname, modulesForRoute)
       : true
+  // Nothing is decided about the Insurance page while the setting loads: it is not drawn yet, so it
+  // is neither shown and taken away nor refused and then allowed. Every other page is unaffected.
+  const waitingForInsuranceSwitch =
+    access === 'ready' &&
+    permissions !== null &&
+    !permissions.isAdmin &&
+    visibilityLoading &&
+    getModuleForPath(location.pathname) === INSURANCE_MODULE_ID
 
   useEffect(() => {
     if (access !== 'ready' || allowedHere) return
@@ -146,12 +176,16 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   return (
     <PermissionsProvider value={permissions}>
-      <DashboardShell user={userWithRole} isLoading={isLoading} permissions={permissions}>
-        <AppointmentAlertMonitor />
-        {/* Never mount a page the user can't open — not even for the moment
-            before the redirect above runs (its data calls would all 403). */}
-        {allowedHere ? children : null}
-      </DashboardShell>
+      {/* The full branding config is session-guarded: only a signed-in shell asks for it
+          (the root provider holds the public subset a signed-out page may read). */}
+      <SignedInBrandingProvider>
+        <DashboardShell user={userWithRole} isLoading={isLoading} permissions={permissions}>
+          <AppointmentAlertMonitor />
+          {/* Never mount a page the user can't open — not even for the moment
+              before the redirect above runs (its data calls would all 403). */}
+          {allowedHere && !waitingForInsuranceSwitch ? children : null}
+        </DashboardShell>
+      </SignedInBrandingProvider>
     </PermissionsProvider>
   )
 }

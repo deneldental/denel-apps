@@ -1,14 +1,24 @@
+import {
+  clinicDayAndTime,
+  formatDateTime,
+  isReminderStageSafe,
+  textUsesAppointment,
+} from '@denel/utils'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
-import { format, parseISO } from 'date-fns'
 import { ListFilter, Loader2, Plus, Send, Trash2, X } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
-import { SmsComposerSheet } from '@/features/crm/components/sms-composer-sheet'
+import { nextPreArrivalAppointment } from '@/features/appointments/next-appointment'
+import {
+  SmsComposerSheet,
+  type SmsComposerTarget,
+} from '@/features/crm/components/sms-composer-sheet'
 import { ActionItemsCard } from '@/features/dashboard/components/action-items-card'
 import { fetchActionItems } from '@/features/dashboard/hooks/use-action-items'
 import type { ActionItemsData, AlertsPayload, OverduePaymentPlan } from '@/features/dashboard/types'
+import { getAppointments } from '@/lib/actions/appointments'
 import {
   type CampaignEntry,
   getCrmBirthdays,
@@ -18,7 +28,7 @@ import {
 import { getBirthdaysAndFollowups } from '@/lib/actions/dashboard'
 import { getOverduePaymentPlans } from '@/lib/actions/payment-plans'
 import { api } from '@/lib/api-client'
-import { useBranding } from '@/lib/branding-context'
+import { useApiQuery } from '@/lib/query'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { PatientPicker, type PickerPatient } from '@/shared/components/patient-picker'
@@ -57,6 +67,18 @@ import {
   SheetTitle,
 } from '@/shared/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/shared/components/ui/tabs'
+import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
+import { previewReminder } from '@/shared/utils/reminder-preview'
+import {
+  appointmentLookupFrom,
+  isInThePast,
+  NEXT_APPOINTMENT_UNREAD_NOTE,
+  NO_REMINDER_TEXTS_MESSAGE,
+  noUpcomingAppointmentMessage,
+  PAST_TIME_MESSAGE,
+  SEND_AT_HINT,
+  scheduleFailureMessage,
+} from '@/shared/utils/schedule-reminder'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -64,7 +86,10 @@ type MessageType = 'reminder' | 'recare' | 'follow-up' | 'birthday'
 
 type MessageRow = {
   id: string
+  /** The patient the text is for, when the row knows (a queued reminder's or a campaign entry's). */
+  patientId?: string
   patientName: string
+  /** The number a text is sent to (a child's guardian's, from the server); empty when there is none. */
   phone: string
   type: MessageType
   context: string
@@ -127,6 +152,7 @@ function remindersToRows(reminders: ScheduledReminder[], _clinicName: string): M
     const patientName = r.patient?.name ?? r.name
     return {
       id: r.id,
+      patientId: r.patient?.id,
       patientName,
       phone: '',
       type: 'reminder',
@@ -145,6 +171,7 @@ function campaignToRows(
 ): MessageRow[] {
   return entries.map((e) => ({
     id: `${type}-${e.id}`,
+    patientId: e.patientId,
     patientName: e.patientName,
     phone: e.phone,
     type,
@@ -171,7 +198,7 @@ function FacetedFilter<TData, TValue>({ column, options }: FacetedFilterProps<TD
         <Button
           variant="ghost"
           size="sm"
-          className={`h-6 w-6 p-0 ${selected.length ? 'text-primary' : 'text-muted-foreground'}`}
+          className={`h-8 w-8 p-0 ${selected.length ? 'text-primary' : 'text-muted-foreground'}`}
         >
           <ListFilter className="h-3 w-3" />
         </Button>
@@ -253,11 +280,7 @@ function buildColumns(
       cell: ({ row }) => {
         const val = row.getValue('dueAt') as string | null
         if (!val) return <span className="text-muted-foreground">—</span>
-        return (
-          <span className="text-sm tabular-nums">
-            {format(parseISO(val), 'MMM d, yyyy · h:mm a')}
-          </span>
-        )
+        return <span className="text-sm tabular-nums">{formatDateTime(val)}</span>
       },
       sortingFn: 'datetime',
     },
@@ -298,7 +321,7 @@ function buildColumns(
             <Button
               size="sm"
               variant="outline"
-              className="h-7 px-2 text-xs"
+              className="h-8 px-2 text-xs"
               onClick={() => onSend(r)}
               disabled={r.status === 'sent' || r.status === 'dismissed' || r.status === 'cancelled'}
             >
@@ -309,7 +332,7 @@ function buildColumns(
               <Button
                 size="icon"
                 variant="ghost"
-                className="h-7 w-7"
+                className="h-8 w-8"
                 title="Dismiss"
                 disabled={r.status === 'dismissed'}
                 onClick={() => onDismiss(r)}
@@ -321,7 +344,7 @@ function buildColumns(
               <Button
                 size="icon"
                 variant="ghost"
-                className="h-7 w-7 text-destructive hover:text-destructive"
+                className="h-8 w-8 text-destructive hover:text-destructive"
                 title="Delete reminder"
                 onClick={() => onDelete(r)}
                 aria-label="Delete"
@@ -345,21 +368,26 @@ interface ScheduleSheetProps {
   onCreated: () => void
 }
 
-function ScheduleSheet({ open, onOpenChange, templates, onCreated }: ScheduleSheetProps) {
+/** Exported for its test. */
+export function ScheduleSheet({ open, onOpenChange, templates, onCreated }: ScheduleSheetProps) {
+  const clinicName = useClinicSmsName()
   const [patient, setPatient] = useState<PickerPatient | null>(null)
   const [templateId, setTemplateId] = useState('')
   const [scheduledAt, setScheduledAt] = useState('')
+  // The time chosen has already gone: said under the box, which is marked invalid (UX-27).
+  const [timeInPast, setTimeInPast] = useState(false)
+  const timeBox = useRef<HTMLInputElement>(null)
   const [saving, setSaving] = useState(false)
 
-  function reset() {
+  // A fresh form each time the sheet opens. (It depended on a function made anew on every
+  // render, so it ran after every render and wiped each choice as soon as it was made.)
+  useEffect(() => {
+    if (!open) return
     setPatient(null)
     setTemplateId('')
     setScheduledAt('')
-  }
-
-  useEffect(() => {
-    if (open) reset()
-  }, [open, reset])
+    setTimeInPast(false)
+  }, [open])
 
   async function handleSave() {
     if (!patient) {
@@ -374,8 +402,13 @@ function ScheduleSheet({ open, onOpenChange, templates, onCreated }: ScheduleShe
       toast.error('Set a scheduled date & time')
       return
     }
+    if (isInThePast(scheduledAt)) {
+      setTimeInPast(true)
+      timeBox.current?.focus()
+      return
+    }
 
-    const template = templates.find((t) => t.id === templateId)
+    const template = fillable.find((t) => t.id === templateId)
     const name = `${patient.name} — ${template?.name ?? 'Reminder'}`
 
     setSaving(true)
@@ -397,13 +430,59 @@ function ScheduleSheet({ open, onOpenChange, templates, onCreated }: ScheduleShe
       onOpenChange(false)
       onCreated()
     } else {
-      toast.error('Failed to schedule reminder')
+      toast.error(scheduleFailureMessage(res.error))
     }
   }
 
-  const selectedTemplate = templates.find((t) => t.id === templateId)
+  // Only the texts a reminder can fill are listed (E3): a text that needs {doctor} or {url} is not a
+  // choice, and naming it greyed out, by its internal name, told nobody anything they could act on.
+  const fillable = useMemo(
+    () => templates.filter((t) => isReminderStageSafe(t.messageTemplate)),
+    [templates]
+  )
+  const selectedTemplate = fillable.find((t) => t.id === templateId)
+
+  // A text that names a date or a time is filled with the patient's NEXT appointment when it is sent
+  // (Task 8.9), so the form looks it up, only for such a text, shows it, and previews with it. A
+  // patient with none cannot be given such a reminder: the server refuses it too, with the same
+  // sentence, and the scheduler would fail it at its time.
+  const needsAppointment =
+    !!selectedTemplate && textUsesAppointment(selectedTemplate.messageTemplate)
+  // The scheduler names the first visit AFTER THE MOMENT IT SENDS, so the lookup starts from the Send At
+  // chosen once it is a whole time in the future, and from now while it is not (fix round 1). The key
+  // carries that time to the minute, so a changed Send At looks again and a half-typed box (which the
+  // browser reports as empty) does not.
+  const lookupFrom = appointmentLookupFrom(scheduledAt)
+  const visits = useApiQuery(
+    [
+      'reminders',
+      'next-appointment',
+      patient?.id ?? '',
+      lookupFrom ? lookupFrom.toISOString().slice(0, 16) : 'now',
+    ] as const,
+    () => getAppointments({ patientId: patient?.id, from: lookupFrom ?? new Date(), limit: 10 }),
+    { enabled: open && !!patient && needsAppointment, staleTime: 0 }
+  )
+  const lookingUp = needsAppointment && !!patient && visits.isLoading
+  const lookupFailed = needsAppointment && !!patient && visits.isError
+  const nextVisit =
+    needsAppointment && patient && visits.isSuccess
+      ? nextPreArrivalAppointment(visits.data, lookupFrom ?? new Date())
+      : null
+  const noVisit = needsAppointment && !!patient && visits.isSuccess && !nextVisit
+  const nextVisitAt = nextVisit ? clinicDayAndTime(nextVisit) : null
+
+  // What the scheduler will send: the details a reminder fills, with this patient and their next
+  // appointment where known; the rest as typed.
   const preview = selectedTemplate
-    ? interpolate(selectedTemplate.messageTemplate, patient?.name ?? '[patient name]')
+    ? previewReminder(selectedTemplate.messageTemplate, {
+        clinicName,
+        patientName: patient?.name,
+        isChild: patient?.isChild,
+        guardianName: patient?.guardianName,
+        guardianPhone: patient?.guardianPhone,
+        appointmentAt: nextVisit,
+      })
     : null
 
   return (
@@ -425,24 +504,47 @@ function ScheduleSheet({ open, onOpenChange, templates, onCreated }: ScheduleShe
           </div>
 
           <div className="space-y-1.5">
-            <Label>Message Template</Label>
-            <Select value={templateId} onValueChange={setTemplateId}>
-              <SelectTrigger>
+            <Label htmlFor="sr-template">Message Template</Label>
+            <Select
+              value={templateId}
+              onValueChange={setTemplateId}
+              disabled={fillable.length === 0}
+            >
+              <SelectTrigger
+                id="sr-template"
+                aria-describedby={fillable.length === 0 ? 'sr-template-empty' : undefined}
+              >
                 <SelectValue placeholder="Choose a template…" />
               </SelectTrigger>
               <SelectContent>
-                {templates.length === 0 && (
-                  <SelectItem value="__none__" disabled>
-                    No templates available
-                  </SelectItem>
-                )}
-                {templates.map((t) => (
+                {fillable.map((t) => (
                   <SelectItem key={t.id} value={t.id}>
                     {t.name}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            {fillable.length === 0 && (
+              <p id="sr-template-empty" className="text-xs text-muted-foreground">
+                {NO_REMINDER_TEXTS_MESSAGE}
+              </p>
+            )}
+            {nextVisitAt && (
+              <p className="text-xs text-muted-foreground">
+                Next appointment: {nextVisitAt.date} at {nextVisitAt.time}
+              </p>
+            )}
+            {lookingUp && (
+              <p className="text-xs text-muted-foreground">Looking up the next appointment…</p>
+            )}
+            {lookupFailed && (
+              <p className="text-xs text-muted-foreground">{NEXT_APPOINTMENT_UNREAD_NOTE}</p>
+            )}
+            {noVisit && patient && (
+              <p id="sr-visit-problem" aria-live="polite" className="text-xs text-destructive-text">
+                {noUpcomingAppointmentMessage(patient.name)}
+              </p>
+            )}
             {preview && (
               <div className="space-y-1">
                 <div className="rounded-2xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 px-3 py-2.5 text-xs leading-relaxed text-blue-900 dark:text-blue-100 whitespace-pre-wrap">
@@ -453,7 +555,7 @@ function ScheduleSheet({ open, onOpenChange, templates, onCreated }: ScheduleShe
                   segment{Math.ceil(preview.length / 160) > 1 ? 's' : ''}
                   {!patient && (
                     <span className="ml-1 text-amber-700">
-                      (select a patient to fill placeholders)
+                      (choose a patient to see their name in it)
                     </span>
                   )}
                 </p>
@@ -465,15 +567,34 @@ function ScheduleSheet({ open, onOpenChange, templates, onCreated }: ScheduleShe
             <Label htmlFor="sr-at">Send At</Label>
             <Input
               id="sr-at"
+              ref={timeBox}
               type="datetime-local"
               value={scheduledAt}
-              onChange={(e) => setScheduledAt(e.target.value)}
+              aria-invalid={timeInPast || undefined}
+              aria-describedby={timeInPast ? 'sr-at-problem' : 'sr-at-hint'}
+              onChange={(e) => {
+                setScheduledAt(e.target.value)
+                setTimeInPast(false)
+              }}
             />
+            {timeInPast && (
+              <p id="sr-at-problem" role="alert" className="text-xs text-destructive-text">
+                {PAST_TIME_MESSAGE}
+              </p>
+            )}
+            <p id="sr-at-hint" className="text-[11px] text-muted-foreground">
+              {SEND_AT_HINT}
+            </p>
           </div>
         </div>
 
         <SheetFooter>
-          <Button onClick={handleSave} disabled={saving} className="w-full">
+          <Button
+            onClick={handleSave}
+            disabled={saving || lookingUp || noVisit}
+            aria-describedby={noVisit ? 'sr-visit-problem' : undefined}
+            className="w-full"
+          >
             {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Schedule Reminder
           </Button>
@@ -496,20 +617,27 @@ const EMPTY_ALERTS: AlertsPayload = { birthdays: [], followups: [] }
 // `lib/actions`/`api` calls into one derived shape, so these are local,
 // module-scoped literals rather than an addition to queryKeys. The messages
 // key is a function because the row copy (recall/follow-up/birthday message
-// bodies) is templated with `branding.name`, and the old effect refetched
+// bodies) is templated with the clinic's Short name, and the old effect refetched
 // whenever that changed — folding it into the key preserves that.
 const remindersActivitiesKey = ['reminders', 'activities'] as const
-const remindersMessagesKey = (brandName: string) => ['reminders', 'messages', brandName] as const
+const remindersMessagesKey = (clinicName: string) => ['reminders', 'messages', clinicName] as const
 
 import { Navigate } from 'react-router-dom'
 import { usePermissions } from '@/shared/hooks/use-permissions'
 
 export default function ScheduledRemindersPage() {
   const { hasPermission, isLoading: permsLoading } = usePermissions()
-  const branding = useBranding()
+  // The clinic's name as every patient text says it: Clinic Info's Short name.
+  const clinicName = useClinicSmsName()
   const queryClient = useQueryClient()
   const [sheetOpen, setSheetOpen] = useState(false)
-  const [composer, setComposer] = useState<{ recipientLabel: string; message: string } | null>(null)
+  const [composer, setComposer] = useState<{
+    /** The row the text is for: the one marked sent, found by this id and never by the name. */
+    rowId: string
+    recipientLabel: string
+    message: string
+    to: SmsComposerTarget[]
+  } | null>(null)
 
   // Activities feed (mirrors the dashboard ActionItemsCard).
   const activitiesQuery = useQuery({
@@ -532,16 +660,18 @@ export default function ScheduledRemindersPage() {
   const overduePayments = activitiesQuery.data?.overduePayments ?? []
   const activitiesLoading = activitiesQuery.isLoading
 
-  const messagesKey = remindersMessagesKey(branding.name)
+  const messagesKey = remindersMessagesKey(clinicName)
   const messagesQuery = useQuery({
     queryKey: messagesKey,
     queryFn: async () => {
+      // Plain hyphens, not dashes: one character outside the GSM alphabet turns a one-part text
+      // into a three-part one (3-22).
       const buildRecallMsg = (e: CampaignEntry) =>
-        `Hi ${e.patientName}, this is a reminder from ${branding.name}. Your routine checkup is due — please call us or reply BOOK to schedule an appointment.`
+        `Hi ${e.patientName}, this is a reminder from ${clinicName}. Your routine checkup is due - please call us or reply BOOK to schedule an appointment.`
       const buildFollowUpMsg = (e: CampaignEntry) =>
-        `Hello ${e.patientName}, this is ${branding.name}. We hope you're recovering well after your recent visit. Please reply if you have any concerns.`
+        `Hello ${e.patientName}, this is ${clinicName}. We hope you're recovering well after your recent visit. Please reply if you have any concerns.`
       const buildBirthdayMsg = (e: CampaignEntry) =>
-        `Happy birthday, ${e.patientName}! Wishing you a year of smiles from all of us at ${branding.name}.`
+        `Happy birthday, ${e.patientName}! Wishing you a year of smiles from all of us at ${clinicName}.`
 
       const [remRes, tplRes, recallRes, followUpRes, bdRes] = await Promise.all([
         api.get<ScheduledReminder[]>('/api/scheduled-reminders'),
@@ -554,7 +684,7 @@ export default function ScheduledRemindersPage() {
       const templates = tplRes.success && tplRes.data ? tplRes.data : []
 
       const rows: MessageRow[] = [
-        ...(remRes.success && remRes.data ? remindersToRows(remRes.data, branding.name) : []),
+        ...(remRes.success && remRes.data ? remindersToRows(remRes.data, clinicName) : []),
         ...(recallRes.success && recallRes.data
           ? campaignToRows(recallRes.data, 'recare', buildRecallMsg)
           : []),
@@ -574,13 +704,32 @@ export default function ScheduledRemindersPage() {
   const loading = messagesQuery.isLoading
 
   function handleSend(row: MessageRow) {
-    setComposer({ recipientLabel: row.patientName, message: row.defaultMessage })
+    // A queued reminder is sent by the scheduler at its time and the worker owns its status: a text
+    // by hand would reach the patient twice.
+    if (row.type === 'reminder') {
+      toast.info('This reminder is sent automatically at its scheduled time.')
+      return
+    }
+    // The number comes with the row (a child's is the guardian's). No number, no text — said here,
+    // before a sheet opens for nothing.
+    const phone = row.phone.trim()
+    if (!phone) {
+      toast.error('This patient has no phone number.')
+      return
+    }
+    setComposer({
+      rowId: row.id,
+      recipientLabel: row.patientName,
+      message: row.defaultMessage,
+      to: [{ phone, patientId: row.patientId, patientName: row.patientName }],
+    })
   }
 
+  // The composer calls this only once the server accepted the text. Only THAT row is marked, found
+  // by its id — two patients with the same name must not both turn green (final review R3a-01).
   function handleComposerSend() {
-    // Mark the row as sent locally (optimistic); will be accurate after next reload.
-    // For campaign rows the status update is local-only; for reminders the backend worker owns status.
     if (!composer) return
+    const { rowId } = composer
     queryClient.setQueryData(
       messagesKey,
       (old: { rows: MessageRow[]; templates: ReminderTemplate[] } | undefined) =>
@@ -588,9 +737,7 @@ export default function ScheduledRemindersPage() {
           ? {
               ...old,
               rows: old.rows.map((r) =>
-                r.patientName === composer.recipientLabel && r.status === 'pending'
-                  ? { ...r, status: 'sent' }
-                  : r
+                r.id === rowId && r.status === 'pending' ? { ...r, status: 'sent' } : r
               ),
             }
           : old
@@ -709,6 +856,7 @@ export default function ScheduledRemindersPage() {
         }}
         recipientLabel={composer?.recipientLabel ?? ''}
         defaultMessage={composer?.message ?? ''}
+        to={composer?.to}
         onSend={handleComposerSend}
       />
     </div>

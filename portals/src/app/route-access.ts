@@ -10,6 +10,18 @@ import type { NavItem } from '@/app/modules/types'
 /** Where every signed-in portal user lands. The guard never bounces it. */
 export const PORTAL_HOME = '/dashboard'
 
+/**
+ * Pages about the signed-in person's own account (My profile, P1-04), open to every role. They
+ * belong to no permission module, so without this the guard denied them to everyone but an
+ * administrator. A path matches when it is one of these or lies below it — never a longer
+ * name that merely starts the same way ('/profiles').
+ */
+export const SELF_SERVICE_PREFIXES: readonly string[] = ['/profile']
+
+function isSelfServicePath(path: string): boolean {
+  return SELF_SERVICE_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))
+}
+
 // Maps URL prefixes to their permission module name.
 //
 // This map must cover EVERY route registered through the module registry,
@@ -108,8 +120,9 @@ export function getModuleForPath(pathname: string): string | null {
 
 /**
  * May a user with `accessibleModules` stay on `pathname`? `null` means admin
- * (everything). The home page is always allowed; any other path must map to a
- * module the user can read — an unmapped path is denied, not published.
+ * (everything). The home page and the self-service pages are always allowed; any
+ * other path must map to a module the user can read — an unmapped path is denied,
+ * not published.
  */
 export function isPortalPathAllowed(
   pathname: string,
@@ -117,7 +130,7 @@ export function isPortalPathAllowed(
 ): boolean {
   if (accessibleModules === null) return true
   const path = pathname.split(/[?#]/)[0]
-  if (path === PORTAL_HOME) return true
+  if (path === PORTAL_HOME || isSelfServicePath(path)) return true
   const module = getModuleForPath(path)
   return module !== null && accessibleModules.includes(module)
 }

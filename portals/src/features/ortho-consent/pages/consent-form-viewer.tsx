@@ -3,6 +3,7 @@ import { ArrowLeft, Calendar, Download, FileText, Upload, User } from 'lucide-re
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { UploadConsentDialog } from '@/features/ortho-consent/components/upload-consent-dialog'
+import { useCan } from '@/lib/permissions-context'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -48,6 +49,9 @@ export function ConsentFormViewer({
 }) {
   const navigate = useNavigate()
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false)
+  // Uploading or replacing a signed form needs ortho_consent:create (`POST /api/ortho-consent` and
+  // `/process`). The Doctor holds read (and update), not create, and was offered both buttons.
+  const canUpload = useCan('ortho_consent', 'create')
   // The preview keeps its first link while the same PDF is re-signed, so it does
   // not reload (back to page 1) on a refetch; "View" opens the freshest link.
   const previewUrl = useStableFileUrl(consentForm.consentFormUrl)
@@ -159,20 +163,23 @@ export function ConsentFormViewer({
               <div className="rounded-lg border border-dashed p-8 text-center w-full">
                 <FileText className="h-12 w-12 mx-auto mb-4 text-muted-foreground" />
                 <h3 className="text-lg font-semibold mb-2">No Consent Form Uploaded</h3>
+                {/* No download is named: the app no longer ships a template to fetch, and the page
+                    numbers were the old form's. The instruction is given only where the button is. */}
                 <p className="text-sm text-muted-foreground mb-4">
-                  This patient has not submitted their ortho consent form yet. Download the
-                  template, have pages 1 and 5 filled and signed, then scan and upload both pages as
-                  a 2-page PDF.
+                  This patient has not submitted their ortho consent form yet.
+                  {canUpload ? ' Have the signed form scanned and upload it here.' : ''}
                 </p>
-                <div className="flex gap-2 justify-center">
-                  <Button onClick={handleUpload} className="gap-2">
-                    <Upload className="h-4 w-4" />
-                    Upload Consent Form
-                  </Button>
-                </div>
+                {canUpload && (
+                  <div className="flex gap-2 justify-center">
+                    <Button onClick={handleUpload} className="gap-2">
+                      <Upload className="h-4 w-4" />
+                      Upload Consent Form
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
-            {consentForm.status === 'signed' && (
+            {consentForm.status === 'signed' && canUpload && (
               <Button variant="outline" onClick={handleUpload} className="gap-2">
                 <Upload className="h-4 w-4" />
                 Replace Form

@@ -21,7 +21,10 @@ export const BRANDING_KEY = 'integration_branding'
 export type BrandingConfig = {
   /** Long-form name, e.g. "Denel Dental Clinic". */
   name: string
-  /** Short name for compact UI / SMS sender contexts, e.g. "Denel". */
+  /**
+   * Short name for compact UI, and the clinic's name in patient texts
+   * (clinicNameForSms in lib/sms-templates.ts), e.g. "Denel Dental".
+   */
   shortName: string
   /** Public URL of uploaded logo, or null. */
   logoUrl: string | null
@@ -29,8 +32,10 @@ export type BrandingConfig = {
   faviconUrl: string | null
   /** Square/icon logo — sidebar collapsed, badge contexts (SVG/PNG/WebP). */
   logoIconUrl: string | null
-  /** Wide horizontal logo — sidebar expanded, login pages (SVG/PNG/WebP). */
+  /** Wide horizontal logo for LIGHT backgrounds — sidebar expanded (SVG/PNG/WebP). */
   logoHorizontalUrl: string | null
+  /** Wide mark for DARK backgrounds (sign-in panel, kiosk). Empty = the built-in gold logo. */
+  logoHorizontalDarkUrl: string | null
   /**
    * Background image URL for the portal login page. Kept as the FIRST entry of
    * `portalLoginImageUrls` so older readers (the kiosk, the public endpoint's
@@ -50,7 +55,7 @@ export type BrandingConfig = {
   pwaLoginImagePosition: string
   /** Accent/secondary color hex, e.g. "#8b5cf6". */
   accentColor: string
-  /** SMS sender ID. Hubtel limit: 11 chars. */
+  /** Legacy: the sender name is set on the Hubtel page now; this stays as the last fallback in lib/sms.ts. */
   smsSenderId: string
   /** Email From — display name + address, combined as `Name <addr>` when sent. */
   emailFromName: string
@@ -80,11 +85,12 @@ export type BrandingConfig = {
 function literalDefaults(): BrandingConfig {
   return {
     name: env.CLINIC_NAME ?? 'Denel Dental Clinic',
-    shortName: 'Denel',
+    shortName: 'Denel Dental',
     logoUrl: null,
     faviconUrl: null,
     logoIconUrl: null,
     logoHorizontalUrl: null,
+    logoHorizontalDarkUrl: null,
     portalLoginImageUrl: null,
     portalLoginImageUrls: [],
     portalLoginImagePosition: 'center center',

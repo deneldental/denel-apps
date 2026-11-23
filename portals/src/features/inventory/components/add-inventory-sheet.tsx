@@ -114,6 +114,7 @@ export function AddInventorySheet({
   }
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => {
       setOpen(false)

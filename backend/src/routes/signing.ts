@@ -10,6 +10,9 @@ export const signingApp = new Hono<HonoEnv>()
 
 // GET /api/sign/:token
 signingApp.get('/:token', async (c) => {
+  // The answer is the document a token holder is shown (the signer, the document, its fields): no browser
+  // or proxy keeps a copy, on any answer below (final-fix V-17; the confirmation page does the same).
+  c.header('Cache-Control', 'no-store')
   const token = c.req.param('token')
   const db = getDb(process.env.DATABASE_URL!)
   try {

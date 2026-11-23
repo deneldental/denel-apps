@@ -68,14 +68,23 @@ export type PaymentAllocation = {
 }
 
 export type PatientCredit = {
+  /** The whole wallet (the ledger's Wallet card figure): what Receive Payment and Apply credit may spend. */
   depositBalance: Cents
   arBalance: Cents
+  /**
+   * What a refund may pay out: the wallet less credit an insurance claim put there before the insurer
+   * paid. An answer from a server that does not send it yet is read as `depositBalance`.
+   */
+  refundableBalance?: Cents
+  /** The part of the wallet held back for such a claim; none when it is 0 or missing. */
+  heldBack?: Cents
 }
 
 /**
- * A patient carrying unallocated credit (deposit_balance > 0), as returned by
+ * A patient whose wallet holds REFUNDABLE credit, as returned by
  * `GET /api/payments/patients-with-credit` — one query instead of the old
- * per-patient N+1 fan-out (remediation H19).
+ * per-patient N+1 fan-out (remediation H19). `depositBalance` is the refundable
+ * part of the wallet in pesewas (the wallet less `heldBack`), kept under its old name.
  */
 export type PatientWithCredit = {
   patientId: string
@@ -83,6 +92,11 @@ export type PatientWithCredit = {
   /** Clinic-facing patient code, if any. */
   patientCode?: string | null
   depositBalance: number
+  /**
+   * The part of the wallet held back because an insurance claim put it there and the insurer has not
+   * paid yet, in pesewas. Missing (a server that does not send it yet) or 0 means nothing is held back.
+   */
+  heldBack?: number
 }
 
 // A longer-than-default timeout: each call wraps a multi-table DB transaction
@@ -131,7 +145,7 @@ export async function getPatientCredit(patientId: string) {
 }
 
 /**
- * Fetches every patient with a positive deposit balance in a single request.
+ * Fetches every patient whose wallet holds refundable credit in a single request.
  * Replaces the `getPatients()` + per-patient `getPatientCredit()` loop on the
  * /refunds page (remediation H19 — the loop scaled with the whole patient table).
  */

@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { uploadFile } from '@/lib/actions/upload'
 import { api } from '@/lib/api-client'
+import { useCan } from '@/lib/permissions-context'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { Badge } from '@/shared/components/ui/badge'
@@ -26,6 +27,7 @@ import {
 } from '@/shared/components/ui/select'
 import { Skeleton } from '@/shared/components/ui/skeleton'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { surfaceApiWarning } from '@/shared/lib/api-error'
 import { formatAmount } from '@/shared/utils/currency'
 import type { LabCase, LabCaseStatus } from '../types'
 import { STATUS_LABELS, STATUS_VARIANT } from '../types'
@@ -43,6 +45,13 @@ export function LabCaseDetailDialog({ caseId, onClose, onChanged }: Props) {
   const [uploading, setUploading] = useState(false)
   const [deletePhotoId, setDeletePhotoId] = useState<string | null>(null)
   const [deleteCaseOpen, setDeleteCaseOpen] = useState(false)
+  // `DELETE /api/labs/cases/:id` needs labs:delete: reception raises and updates lab work but may not
+  // delete it, so the button is not offered to someone the server would refuse.
+  const canDeleteCase = useCan('labs', 'delete')
+  // The status buttons, the progress note and the photos' upload and trash all call routes that ask
+  // labs:update (`PATCH /api/labs/cases/:id`, `POST /cases/:id/photos`, `DELETE /photos/:id`). The Doctor
+  // holds labs:read only, and the case page already says so (`isReadOnly`): the dialog follows it.
+  const canUpdateCase = useCan('labs', 'update')
 
   // Shares its cache entry with labs/pages/case-detail.tsx (the same case's
   // full-page view) — a change from either surface refreshes the other.
@@ -54,7 +63,12 @@ export function LabCaseDetailDialog({ caseId, onClose, onChanged }: Props) {
   const loading = caseQuery.isLoading
 
   const transitionMutation = useApiMutation(
-    (newStatus: LabCaseStatus) => api.patch(`/api/labs/cases/${caseId}`, { status: newStatus }),
+    async (newStatus: LabCaseStatus) => {
+      const res = await api.patch(`/api/labs/cases/${caseId}`, { status: newStatus })
+      // Saved, but a closed accounting month may have stopped the cost reaching the books.
+      surfaceApiWarning(res)
+      return res
+    },
     { invalidates: [CASE_KEY, queryKeys.labs.all] }
   )
   const saveNoteMutation = useApiMutation(
@@ -141,6 +155,8 @@ export function LabCaseDetailDialog({ caseId, onClose, onChanged }: Props) {
     return (
       <Dialog open={true} onOpenChange={() => onClose()}>
         <DialogContent className="max-w-2xl">
+          {/* A dialog needs a title for a screen reader, also while the case is still on its way. */}
+          <DialogTitle className="sr-only">Loading lab case</DialogTitle>
           <Skeleton className="h-40 w-full" />
         </DialogContent>
       </Dialog>
@@ -224,7 +240,7 @@ export function LabCaseDetailDialog({ caseId, onClose, onChanged }: Props) {
           </div>
 
           {/* Status transitions */}
-          {nextStatuses.length > 0 && (
+          {canUpdateCase && nextStatuses.length > 0 && (
             <div className="rounded-lg border border-border p-3 space-y-2">
               <p className="text-xs uppercase tracking-wide font-medium text-muted-foreground">
                 Next Action
@@ -244,40 +260,42 @@ export function LabCaseDetailDialog({ caseId, onClose, onChanged }: Props) {
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium">Photos</p>
-              <div className="flex items-center gap-2">
-                <Select value={photoType} onValueChange={setPhotoType}>
-                  <SelectTrigger className="w-32 h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="prep">Prep</SelectItem>
-                    <SelectItem value="shade">Shade</SelectItem>
-                    <SelectItem value="impression">Impression</SelectItem>
-                    <SelectItem value="final">Final</SelectItem>
-                    <SelectItem value="other">Other</SelectItem>
-                  </SelectContent>
-                </Select>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={onFilePicked}
-                />
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => fileRef.current?.click()}
-                  disabled={uploading}
-                >
-                  {uploading ? (
-                    <Camera className="mr-1.5 h-3.5 w-3.5 animate-pulse" />
-                  ) : (
-                    <Upload className="mr-1.5 h-3.5 w-3.5" />
-                  )}
-                  Upload
-                </Button>
-              </div>
+              {canUpdateCase && (
+                <div className="flex items-center gap-2">
+                  <Select value={photoType} onValueChange={setPhotoType}>
+                    <SelectTrigger className="w-32 h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="prep">Prep</SelectItem>
+                      <SelectItem value="shade">Shade</SelectItem>
+                      <SelectItem value="impression">Impression</SelectItem>
+                      <SelectItem value="final">Final</SelectItem>
+                      <SelectItem value="other">Other</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={onFilePicked}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => fileRef.current?.click()}
+                    disabled={uploading}
+                  >
+                    {uploading ? (
+                      <Camera className="mr-1.5 h-3.5 w-3.5 animate-pulse" />
+                    ) : (
+                      <Upload className="mr-1.5 h-3.5 w-3.5" />
+                    )}
+                    Upload
+                  </Button>
+                </div>
+              )}
             </div>
             {labCase.photos && labCase.photos.length > 0 ? (
               <div className="grid grid-cols-3 md:grid-cols-4 gap-2">
@@ -297,13 +315,16 @@ export function LabCaseDetailDialog({ caseId, onClose, onChanged }: Props) {
                     >
                       {p.photoType}
                     </Badge>
-                    <button
-                      type="button"
-                      onClick={() => setDeletePhotoId(p.id)}
-                      className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity bg-destructive text-destructive-foreground p-1 rounded text-xs"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
+                    {canUpdateCase && (
+                      <button
+                        type="button"
+                        aria-label="Delete photo"
+                        onClick={() => setDeletePhotoId(p.id)}
+                        className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity bg-destructive text-destructive-foreground p-1 rounded text-xs"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -322,30 +343,34 @@ export function LabCaseDetailDialog({ caseId, onClose, onChanged }: Props) {
                 <pre className="whitespace-pre-wrap text-xs font-sans">{labCase.notes}</pre>
               </div>
             )}
-            <div className="flex gap-2">
-              <Textarea
-                value={progressNote}
-                onChange={(e) => setProgressNote(e.target.value)}
-                rows={2}
-                placeholder="Add a progress note..."
-                className="flex-1"
-              />
-              <Button size="sm" onClick={saveNote} disabled={!progressNote.trim()}>
-                Add
-              </Button>
-            </div>
+            {canUpdateCase && (
+              <div className="flex gap-2">
+                <Textarea
+                  value={progressNote}
+                  onChange={(e) => setProgressNote(e.target.value)}
+                  rows={2}
+                  placeholder="Add a progress note..."
+                  className="flex-1"
+                />
+                <Button size="sm" onClick={saveNote} disabled={!progressNote.trim()}>
+                  Add
+                </Button>
+              </div>
+            )}
           </div>
         </div>
 
         <DialogFooter>
-          <Button
-            variant="ghost"
-            onClick={() => setDeleteCaseOpen(true)}
-            className="text-destructive mr-auto"
-          >
-            <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-            Delete Case
-          </Button>
+          {canDeleteCase && (
+            <Button
+              variant="ghost"
+              onClick={() => setDeleteCaseOpen(true)}
+              className="text-destructive mr-auto"
+            >
+              <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+              Delete Case
+            </Button>
+          )}
           <Button variant="outline" onClick={onClose}>
             Close
           </Button>

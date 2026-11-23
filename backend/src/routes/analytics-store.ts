@@ -7,6 +7,7 @@ import { parsePeriod } from '../lib/analytics-period'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { paymentDay, receivedBetween } from '../lib/received-payments'
 import type { HonoEnv } from '../lib/types'
 
 const analyticsStoreApp = new Hono<HonoEnv>()
@@ -221,22 +222,17 @@ analyticsStoreApp.get('/store/expenses', async (c) => {
         .groupBy(sql`DATE_TRUNC('month', ${expenses.date})`, expenses.category)
         .orderBy(sql`DATE_TRUNC('month', ${expenses.date})`),
 
-      // Monthly revenue for the same window — to compute expense/revenue ratio
+      // Monthly revenue for the same window — to compute expense/revenue ratio: money received (the
+      // one definition, lib/received-payments.ts), each payment on the month of its payment day
       db
         .select({
-          month: sql<string>`TO_CHAR(DATE_TRUNC('month', ${payments.createdAt}), 'YYYY-MM')`,
+          month: sql<string>`TO_CHAR(DATE_TRUNC('month', ${paymentDay}::timestamp), 'YYYY-MM')`,
           amount: sql<number>`COALESCE(SUM(${payments.amount}), 0)::float`,
         })
         .from(payments)
-        .where(
-          and(
-            eq(payments.status, 'posted'),
-            gte(payments.createdAt, expWindowStart),
-            sql`${payments.createdAt} < ${expWindowEnd}`
-          )
-        )
-        .groupBy(sql`DATE_TRUNC('month', ${payments.createdAt})`)
-        .orderBy(sql`DATE_TRUNC('month', ${payments.createdAt})`),
+        .where(receivedBetween(expWindowStart, expWindowEnd))
+        .groupBy(sql`DATE_TRUNC('month', ${paymentDay}::timestamp)`)
+        .orderBy(sql`DATE_TRUNC('month', ${paymentDay}::timestamp)`),
 
       db
         .select({ total: sql<number>`COALESCE(SUM(${expenses.amount}), 0)::float` })

@@ -145,3 +145,14 @@ describe('portal and digest email (lib/email.ts)', () => {
     expect(sent.map((b) => b.from)).toEqual(['Accounts <accounts@deneldental.com>'])
   })
 })
+
+describe('the test suite never sends a real e-mail', () => {
+  // What the suite itself runs with (vitest.config.ts `env`), whatever Doppler holds. Every send
+  // reads RESEND_API_KEY from the environment: the password-reset sender skips without it and
+  // lib/email.ts refuses, so a test that reaches a real sender unmocked sends nothing. A test that
+  // needs a key passes a fake one itself, as the cases above do. Only whether it is set is
+  // compared, so a failure never prints the key.
+  it('the test suite itself runs with no Resend key', () => {
+    expect(Boolean((process.env.RESEND_API_KEY ?? '').trim()), 'RESEND_API_KEY is set').toBe(false)
+  })
+})

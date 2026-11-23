@@ -1,6 +1,6 @@
 import { parse } from 'csv-parse/browser/esm/sync'
 import { format } from 'date-fns'
-import { and, eq, gte, lt } from 'drizzle-orm'
+import { and, gte, lt } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
 import { expenseCategories, expenses, payments } from '../db/schema'
@@ -9,12 +9,15 @@ import {
   type PaymentMethod,
   resolveChannelAccountId,
 } from '../lib/channel-accounts'
-import { ensureExpensePosted } from '../lib/expense-service'
+import { csvAmountToPesewas } from '../lib/csv-amount'
+import { ensureExpensePosted, labBillRefusal, payOutMethodRefusal } from '../lib/expense-service'
 import { FINANCE_ACCOUNTS } from '../lib/finance-accounts'
 import { postJournalEntry } from '../lib/gl-service'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { MAX_PAYMENT_AMOUNT } from '../lib/payment-sources'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { paymentMoment, receivedOn } from '../lib/received-payments'
 import type { HonoEnv } from '../lib/types'
 import { DateParamError, parseQueryDate } from '../lib/validate-date'
 
@@ -70,16 +73,12 @@ financialsApp.get('/daily', async (c) => {
     throw err
   }
   const [startDate, endDate] = utcDayRange(date)
+  const day = startDate.toISOString().slice(0, 10)
 
   const db = getDb(process.env.DATABASE_URL!)
   try {
-    const dailyPayments = await db.query.payments.findMany({
-      where: and(
-        gte(payments.createdAt, startDate),
-        lt(payments.createdAt, endDate),
-        eq(payments.status, 'posted')
-      ),
-    })
+    // Income is money received: the one definition (lib/received-payments.ts), on its payment day.
+    const dailyPayments = await db.query.payments.findMany({ where: receivedOn(day, day) })
 
     const dailyExpenses = await db.query.expenses.findMany({
       where: and(gte(expenses.date, startDate), lt(expenses.date, endDate)),
@@ -92,7 +91,7 @@ financialsApp.get('/daily', async (c) => {
         category: 'Payment',
         amount: p.amount,
         description: p.description,
-        date: p.createdAt.toISOString(),
+        date: paymentMoment(p).toISOString(),
         paymentMethod: p.method,
       })),
       ...dailyExpenses.map((e) => ({
@@ -182,11 +181,12 @@ financialsApp.get('/records', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
   try {
+    // Income is money received: the one definition (lib/received-payments.ts), filed on its payment
+    // day. `endDate` is exclusive, so the window's last day is the day before it.
     const periodPayments = await db.query.payments.findMany({
-      where: and(
-        gte(payments.createdAt, startDate),
-        lt(payments.createdAt, endDate),
-        eq(payments.status, 'posted')
+      where: receivedOn(
+        startDate.toISOString().slice(0, 10),
+        new Date(endDate.getTime() - 1).toISOString().slice(0, 10)
       ),
     })
 
@@ -201,7 +201,7 @@ financialsApp.get('/records', async (c) => {
         category: 'Payment',
         amount: p.amount,
         description: p.description,
-        date: p.createdAt.toISOString(),
+        date: paymentMoment(p).toISOString(),
         paymentMethod: p.method,
       })),
       ...periodExpenses.map((e) => ({
@@ -267,11 +267,21 @@ financialsApp.get('/records', async (c) => {
   }
 })
 
+// POST /import — the Financial Records page's CSV door: it posts income and expense rows to the books, so
+// it asks the page's own permission (`financial_records:create`, the parent of `payments` in the hierarchy:
+// a finance role or an administrator passes, the receptionist's `payments:create` alone does not; P2-84).
 financialsApp.post('/import', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
 
-  if (!(await checkPermission(c, user.id, MODULES.PAYMENTS as string, ACTIONS.CREATE as string)))
+  if (
+    !(await checkPermission(
+      c,
+      user.id,
+      MODULES.FINANCIAL_RECORDS as string,
+      ACTIONS.CREATE as string
+    ))
+  )
     return c.json({ error: 'Unauthorized' }, 403)
 
   try {
@@ -293,14 +303,23 @@ financialsApp.post('/import', async (c) => {
       const rowNum = index + 2
       const type = String(row.Type || '').toLowerCase()
       // The CSV is human-facing cedis; DB amounts (expenses/payments/GL) are integer pesewas (cents).
-      const rawAmount = parseFloat(String(row.Amount || ''))
+      // The cell is read whole or not at all (`csvAmountToPesewas`, shared with Ledger Adjustments'
+      // two CSV imports): "1,234.50" is 123450, while "12 GHS", "1.234,50" and "12.345" are no amount,
+      // where `parseFloat` read them as 12, 1.234 and 12.345 and "1,234.50" as 1. A zero is taken, as it
+      // always was.
+      const amount = csvAmountToPesewas(row.Amount)
       const date = new Date(row.Date)
 
-      if (Number.isNaN(rawAmount) || rawAmount < 0) {
-        errors.push(`Row ${rowNum}: Invalid Amount`)
+      if (amount === null) {
+        errors.push(`Row ${rowNum}: Invalid Amount "${row.Amount ?? ''}"`)
         continue
       }
-      const amount = Math.round(rawAmount * 100)
+      // `expenses.amount` and `payments.amount` are 32-bit: a larger cell is listed here, not left to
+      // fail in the database part-way through the file.
+      if (amount > MAX_PAYMENT_AMOUNT) {
+        errors.push(`Row ${rowNum}: Amount "${row.Amount}" is larger than GHS 21,474,836.47`)
+        continue
+      }
       if (type !== 'income' && type !== 'expense') {
         errors.push(`Row ${rowNum}: Invalid Type`)
         continue
@@ -309,6 +328,17 @@ financialsApp.post('/import', async (c) => {
       if (type === 'expense' && !validNames.includes(String(row.Category || '').toLowerCase())) {
         errors.push(`Row ${rowNum}: Invalid Category '${row.Category}'`)
         continue
+      }
+
+      // An expense row is judged by the same two rules as POST /api/expenses (Task 8.11): it is not
+      // paid by Wallet credit or Insurance (it would post as cash that never left the till), and a
+      // lab bill is paid from the daily report, not typed in (it would be expensed a second time).
+      if (type === 'expense') {
+        const refusal = payOutMethodRefusal(row.Method) ?? labBillRefusal(row.Category)
+        if (refusal) {
+          errors.push(`Row ${rowNum}: ${refusal}`)
+          continue
+        }
       }
 
       records.push({

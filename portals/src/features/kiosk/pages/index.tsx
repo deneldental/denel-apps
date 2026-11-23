@@ -1,7 +1,7 @@
-import logoGold from '@denel/assets/logo-gold.png'
 import { Camera, ClipboardList, Delete, Lock, PenLine, Search, ShieldCheck, X } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { specialtyLabel } from '@/features/specialists/specialty-label'
 import {
   captureKioskXray,
   getKioskConsentTemplates,
@@ -24,6 +24,7 @@ import { useBranding } from '@/lib/branding-context'
 import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { cn } from '@/lib/utils'
+import { BrandLogoOnDark } from '@/shared/components/brand-logo-on-dark'
 import { Button } from '@/shared/components/ui/button'
 import { Card as BaseCard } from '@/shared/components/ui/card'
 import { Input } from '@/shared/components/ui/input'
@@ -234,7 +235,6 @@ export default function KioskApp() {
 }
 
 function PairScreen({ onPaired }: { onPaired: () => void }) {
-  const branding = useBranding()
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -256,25 +256,7 @@ function PairScreen({ onPaired }: { onPaired: () => void }) {
   return (
     <Card>
       <div className="mb-6 flex flex-col items-center text-center">
-        {branding.logoHorizontalUrl ? (
-          <img
-            src={branding.logoHorizontalUrl}
-            alt={branding.name}
-            className="max-h-10 mx-auto object-contain mb-2"
-          />
-        ) : branding.logoIconUrl ? (
-          <img
-            src={branding.logoIconUrl}
-            alt={branding.name}
-            className="h-10 w-10 mx-auto object-contain mb-2"
-          />
-        ) : (
-          <img
-            src={logoGold}
-            alt={branding.name}
-            className="mx-auto mb-2 max-h-12 object-contain"
-          />
-        )}
+        <BrandLogoOnDark className="mx-auto mb-2 max-h-12 object-contain" />
         <h1 className="font-heading text-2xl text-white">Pair this station</h1>
         <p className="text-sm text-white/70">Set up the kiosk for the first time</p>
       </div>
@@ -303,7 +285,6 @@ function LockScreen({
   me: KioskMe
   onUnlock: (caps: string[], session?: KioskSession) => void
 }) {
-  const branding = useBranding()
   const [operatorId, setOperatorId] = useState('')
   const [pin, setPin] = useState('')
   const [busy, setBusy] = useState(false)
@@ -355,25 +336,7 @@ function LockScreen({
   return (
     <Card>
       <div className="mb-6 flex flex-col items-center text-center">
-        {branding.logoHorizontalUrl ? (
-          <img
-            src={branding.logoHorizontalUrl}
-            alt={branding.name}
-            className="max-h-10 mx-auto object-contain mb-2"
-          />
-        ) : branding.logoIconUrl ? (
-          <img
-            src={branding.logoIconUrl}
-            alt={branding.name}
-            className="h-10 w-10 mx-auto object-contain mb-2"
-          />
-        ) : (
-          <img
-            src={logoGold}
-            alt={branding.name}
-            className="mx-auto mb-2 max-h-12 object-contain"
-          />
-        )}
+        <BrandLogoOnDark className="mx-auto mb-2 max-h-12 object-contain" />
         <h1 className="font-heading text-2xl text-white">{me.device.label}</h1>
         <p className="text-sm capitalize text-white/70">
           {me.device.surface.replace(/_/g, ' ')} Kiosk Station
@@ -413,7 +376,7 @@ function LockScreen({
                   </span>
                 </div>
                 <p className="text-xs text-white/60">
-                  {op.specialty ||
+                  {specialtyLabel(op.specialty, []) ||
                     (op.operatorType === 'doctor' ? 'Assigned Doctor' : 'Clinical Staff')}
                 </p>
               </button>

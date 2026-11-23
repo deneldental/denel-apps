@@ -43,7 +43,7 @@ export const LIFECYCLE_TEMPLATES: Record<LifecycleKind, LifecycleTaskTemplate[]>
     },
     {
       key: 'pwa_account_setup',
-      label: 'PWA account set up',
+      label: 'Team app account set up',
       description: 'Initial password issued and shared securely.',
       defaultDueDays: 1,
     },
@@ -71,7 +71,7 @@ export const LIFECYCLE_TEMPLATES: Record<LifecycleKind, LifecycleTaskTemplate[]>
       key: 'access_revoked',
       label: 'Access revoked',
       description:
-        'Portal, PWA, and Access Management entries cleared (offboard endpoint handles most of this).',
+        'Portal, Team app, and Access Management entries cleared (offboard endpoint handles most of this).',
     },
     {
       key: 'equipment_returned',

@@ -3,15 +3,16 @@
  * PATCH guard that makes it the only way to become internal.
  *
  * Runs against a REAL Postgres with COMMITTED rows (the concurrency case needs
- * a second connection to see them), cleaned up by name/email prefix. Gated on
- * DATABASE_URL like every other integration test.
+ * a second connection to see them), cleaned up by name/email prefix.
+ * Gated on a database on this machine whose name is `denel` or `denel_*`
+ * (`isLocalDb`: these tests COMMIT rows).
  */
 import { randomUUID } from 'node:crypto'
 import { eq, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
-import { noDb } from './_setup'
+import { isLocalDb, TEST_PASSWORD } from './_session'
 
 vi.mock('../../src/lib/rbac')
 vi.mock('../../src/lib/audit', () => ({ recordDiffAudit: vi.fn(), createAuditLog: vi.fn() }))
@@ -43,7 +44,6 @@ type RouteJson = {
 const mockCheckPermission = vi.mocked(checkPermission)
 
 const PREFIX = '__it_gl_'
-const PASSWORD = 'a-long-enough-password'
 let adminUserId: string
 
 const app = new Hono<HonoEnv>().route('/api/specialists', specialistsApp)
@@ -67,7 +67,7 @@ async function makeSpecialist(over: Partial<typeof schema.specialists.$inferInse
   return row
 }
 
-describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
+describe.skipIf(!isLocalDb)('POST /api/specialists/:id/grant-login', () => {
   beforeAll(async () => {
     const db = getDb(DB_URL)
     const admin = await db.query.user.findFirst({
@@ -106,7 +106,7 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
 
     const { res, json } = await call('POST', `/api/specialists/${spec.id}/grant-login`, {
       email: addr,
-      password: PASSWORD,
+      password: TEST_PASSWORD,
     })
 
     expect(res.status).toBe(200)
@@ -114,7 +114,7 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
     expect(json.data.specialist.specialistType).toBe('internal')
     expect(json.data.specialist.userId).toBe(json.data.userId)
     // The credential is never echoed back.
-    expect(JSON.stringify(json)).not.toContain(PASSWORD)
+    expect(JSON.stringify(json)).not.toContain(TEST_PASSWORD)
   })
 
   it('requires authentication', async () => {
@@ -122,7 +122,7 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
     const spec = await makeSpecialist()
     const { res } = await call('POST', `/api/specialists/${spec.id}/grant-login`, {
       email: email(),
-      password: PASSWORD,
+      password: TEST_PASSWORD,
     })
     expect(res.status).toBe(401)
   })
@@ -135,7 +135,7 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
     const spec = await makeSpecialist()
     const { res } = await call('POST', `/api/specialists/${spec.id}/grant-login`, {
       email: email(),
-      password: PASSWORD,
+      password: TEST_PASSWORD,
     })
     expect(res.status).toBe(403)
 
@@ -149,7 +149,9 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
 
   it.each([
     ['a short password', { email: 'ok@it.local', password: 'short' }],
-    ['a malformed email', { email: 'not-an-email', password: PASSWORD }],
+    // Long enough, and still refused: the whole password rule, not only its length (P1-16).
+    ['a password with the clinic in it', { email: 'ok@it.local', password: 'Denel-Dental-2026' }],
+    ['a malformed email', { email: 'not-an-email', password: TEST_PASSWORD }],
     ['no body fields', {}],
   ])('rejects %s with a 400 and writes nothing', async (_label, body) => {
     asAdmin()
@@ -166,7 +168,7 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
 
   it('answers 404 for an unknown or malformed id', async () => {
     asAdmin()
-    const body = { email: email(), password: PASSWORD }
+    const body = { email: email(), password: TEST_PASSWORD }
     expect(
       (await call('POST', `/api/specialists/${randomUUID()}/grant-login`, body)).res.status
     ).toBe(404)
@@ -180,11 +182,11 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
     const spec = await makeSpecialist()
     await call('POST', `/api/specialists/${spec.id}/grant-login`, {
       email: email(),
-      password: PASSWORD,
+      password: TEST_PASSWORD,
     })
     const { res, json } = await call('POST', `/api/specialists/${spec.id}/grant-login`, {
       email: email(),
-      password: PASSWORD,
+      password: TEST_PASSWORD,
     })
     expect(res.status).toBe(409)
     expect(json.code).toBe('ALREADY_HAS_LOGIN')
@@ -230,7 +232,7 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
     const grant = grantDoctorLogin(db, {
       specialistId: spec.id,
       email: addr,
-      password: PASSWORD,
+      password: TEST_PASSWORD,
       grantedById: adminUserId,
     }).then(
       () => {
@@ -299,7 +301,7 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
     const queued = grantDoctorLogin(db, {
       specialistId: spec.id,
       email: email(),
-      password: PASSWORD,
+      password: TEST_PASSWORD,
       grantedById: adminUserId,
     }).then(
       () => {
@@ -327,7 +329,7 @@ describe.skipIf(noDb)('POST /api/specialists/:id/grant-login', () => {
   })
 })
 
-describe.skipIf(noDb)('PATCH /api/specialists/:id — specialist type is locked', () => {
+describe.skipIf(!isLocalDb)('PATCH /api/specialists/:id — specialist type is locked', () => {
   beforeAll(async () => {
     const db = getDb(DB_URL)
     const admin = await db.query.user.findFirst({

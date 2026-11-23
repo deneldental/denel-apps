@@ -18,6 +18,7 @@
  *  • The outstanding-balance slip is separate from the receipt, printed only when asked, from the
  *    server's balances, and never as a slip of zeros.
  */
+import type { Cents } from '@denel/utils'
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -64,6 +65,7 @@ import { createDraftPayment, postDraftPayment } from '@/lib/actions/payments-v2'
 import { api } from '@/lib/api-client'
 import { formatCurrency } from '@/shared/utils/currency'
 import { openReceiptWindow, printOutstandingBalanceSlip } from '@/shared/utils/receipt'
+import { browserAsks } from './_browser-asks'
 import { renderWithRouter } from './_test-utils'
 
 const { toast } = await import('sonner')
@@ -88,10 +90,12 @@ const inv = (over: Partial<Inv> & Pick<Inv, 'id' | 'invoiceNumber' | 'balance'>)
 const A = inv({ id: 'inv-a', invoiceNumber: 'INV-A', balance: 50000, dueDate: '2026-10-01' })
 const B = inv({ id: 'inv-b', invoiceNumber: 'INV-B', balance: 50000, dueDate: '2026-11-01' })
 
+// `lineTotal` is a branded `Cents` in the real type; the mock hands over the plain number the server
+// would send, so this one helper holds the single cast.
 const line = (description: string, lineTotal: number) => ({
   id: `l-${description}`,
   description,
-  lineTotal,
+  lineTotal: lineTotal as Cents,
 })
 
 interface Ledger {
@@ -164,9 +168,17 @@ beforeEach(() => {
     if (url.includes('/receipt')) return answers.receipt
     return answers.patient
   }) as never)
-  vi.mocked(listPatientInvoices).mockResolvedValue({ success: true, data: [A, B] as never })
-  vi.mocked(listPlanInvoices).mockResolvedValue({ success: true, data: [A, B] as never })
-  vi.mocked(listInvoiceLines).mockResolvedValue({ success: true, data: [] })
+  vi.mocked(listPatientInvoices).mockResolvedValue({
+    success: true,
+    data: [A, B] as never,
+    error: undefined,
+  })
+  vi.mocked(listPlanInvoices).mockResolvedValue({
+    success: true,
+    data: [A, B] as never,
+    error: undefined,
+  })
+  vi.mocked(listInvoiceLines).mockResolvedValue({ success: true, data: [], error: undefined })
   vi.mocked(createDraftPayment).mockResolvedValue({ success: true, data: { id: 'pay-1' } } as never)
   vi.mocked(postDraftPayment).mockResolvedValue({ success: true, data: {} } as never)
   vi.mocked(openReceiptWindow).mockReturnValue({ close: vi.fn() } as unknown as Window)
@@ -218,6 +230,7 @@ describe('what each invoice is for', () => {
     vi.mocked(listInvoiceLines).mockResolvedValue({
       success: true,
       data: [line('Scaling and Polishing', 15000), line('Fluoride Treatment', 5000)] as never,
+      error: undefined,
     })
     mount({ invoiceId: 'inv-a' })
 
@@ -238,7 +251,11 @@ describe('what each invoice is for', () => {
         { treatmentId: 't2', name: 'Crown Fitting', amount: 180000 },
       ],
     })
-    vi.mocked(listPatientInvoices).mockResolvedValue({ success: true, data: [legacy] as never })
+    vi.mocked(listPatientInvoices).mockResolvedValue({
+      success: true,
+      data: [legacy] as never,
+      error: undefined,
+    })
     mount({ invoiceId: 'inv-a' })
 
     expect(await screen.findByText('Root Canal')).toBeInTheDocument()
@@ -266,7 +283,11 @@ describe('what each invoice is for', () => {
       balance: 50000,
       treatments: [{ treatmentId: 't1', name: 'Root Canal', amount: 120000 }],
     })
-    vi.mocked(listPatientInvoices).mockResolvedValue({ success: true, data: [legacy] as never })
+    vi.mocked(listPatientInvoices).mockResolvedValue({
+      success: true,
+      data: [legacy] as never,
+      error: undefined,
+    })
     vi.mocked(listInvoiceLines).mockResolvedValue({ success: false, data: [], error: 'nope' })
     mount({ invoiceId: 'inv-a' })
 
@@ -361,7 +382,11 @@ describe('what the patient owes', () => {
 
   it('does not work the total out from a list that might be a page of the whole', async () => {
     // The list the dialog pays from holds one invoice; the server says the patient owes far more.
-    vi.mocked(listPatientInvoices).mockResolvedValue({ success: true, data: [A] as never })
+    vi.mocked(listPatientInvoices).mockResolvedValue({
+      success: true,
+      data: [A] as never,
+      error: undefined,
+    })
     answers.ledger = {
       success: true,
       data: {
@@ -509,6 +534,7 @@ describe('an archived invoice', () => {
         { ...B, archived: false },
         { ...archived, archived: true },
       ] as never,
+      error: undefined,
     })
     mount()
     await loaded()
@@ -560,7 +586,7 @@ describe('when the invoices could not be loaded', () => {
   })
 
   it('still says there are no open invoices when there really are none', async () => {
-    vi.mocked(listPatientInvoices).mockResolvedValue({ success: true, data: [] })
+    vi.mocked(listPatientInvoices).mockResolvedValue({ success: true, data: [], error: undefined })
     answers.ledger = ok(ledgerOf([]))
     mount()
 
@@ -1047,5 +1073,280 @@ describe('the payment-confirmation text', () => {
     )
     expect(toast.error).not.toHaveBeenCalled()
     expect(await screen.findByText('Ama Mensah')).toBeInTheDocument()
+  })
+})
+
+// Task 8.1 — an estimate that has not been confirmed is a DRAFT invoice: it has no receivable entry, so
+// there is nothing to settle, and the server refuses to post a payment against it. It used to be offered
+// here (and, as the oldest open invoice, pre-selected), so a payment recorded against it never reached the
+// ledger. It is confirmed first (Confirm & pay), which issues it.
+describe('Receive Payment and a draft invoice', () => {
+  const DRAFT = inv({
+    id: 'inv-d',
+    invoiceNumber: 'INV-DRAFT',
+    status: 'draft',
+    balance: 30000,
+    dueDate: '2026-09-01',
+  })
+
+  it('a draft invoice is not offered for payment, nor pre-selected as the oldest open invoice', async () => {
+    vi.mocked(listPatientInvoices).mockResolvedValue({
+      success: true,
+      data: [DRAFT, A, B] as never,
+      error: undefined,
+    })
+    mount()
+    await loaded()
+
+    // The oldest open invoice is the one pre-selected: A, not the older draft.
+    expect(screen.getByText('INV-A')).toBeInTheDocument()
+    expect(screen.queryByText('INV-DRAFT')).not.toBeInTheDocument()
+    // Nor can it be added.
+    await userEvent.setup().click(screen.getByRole('button', { name: /add invoice/i }))
+    expect(await screen.findByText('INV-B')).toBeInTheDocument()
+    expect(screen.queryByText('INV-DRAFT')).not.toBeInTheDocument()
+  })
+
+  it('is not paid even when the dialog is told to pay it: there is nothing to settle', async () => {
+    vi.mocked(listPatientInvoices).mockResolvedValue({
+      success: true,
+      data: [DRAFT] as never,
+      error: undefined,
+    })
+    answers.ledger = ok(ledgerOf([]))
+    mount({ invoiceId: 'inv-d' })
+    await loaded()
+
+    expect(await screen.findByText('No open invoices for this patient.')).toBeInTheDocument()
+    expect(screen.queryByText('INV-DRAFT')).not.toBeInTheDocument()
+    expect(postButton()).toBeDisabled()
+  })
+
+  it('is left out of a plan’s invoices too', async () => {
+    vi.mocked(listPlanInvoices).mockResolvedValue({
+      success: true,
+      data: [DRAFT, A] as never,
+      error: undefined,
+    })
+    mount({ planId: 'plan-1' })
+    await loaded()
+
+    expect(screen.getByText('INV-A')).toBeInTheDocument()
+    expect(screen.queryByText('INV-DRAFT')).not.toBeInTheDocument()
+  })
+})
+
+// Task 8.1 — the visit a payment is for, when it is not a check-in. `appointmentId` makes the dialog treat
+// the payment as part of a check-in (the check-in must not wait for a receipt to be closed), so Collect
+// Payment on a visit's invoice and a walk-in's payment of its own invoice name the visit with
+// `linkAppointmentId` instead: every draft payment carries it (what was paid for the visit adds up), and the receipt shows.
+describe('the visit a payment names without being a check-in', () => {
+  it('names it on the draft payment', async () => {
+    mount({ invoiceId: 'inv-a', linkAppointmentId: 'visit-1' })
+    await loaded()
+    await typeAmount('100.00')
+    await post()
+
+    await waitFor(() => expect(createDraftPayment).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(createDraftPayment).mock.calls[0][0]).toMatchObject({
+      patientId: 'pat-1',
+      appointmentId: 'visit-1',
+      amount: 10000,
+    })
+  })
+
+  it('still shows the receipt, and finishes only when it is closed (unlike a check-in)', async () => {
+    const { onPosted } = mount({ invoiceId: 'inv-a', linkAppointmentId: 'visit-1' })
+    await loaded()
+    await typeAmount('100.00')
+    await post()
+
+    expect(await screen.findByText('Ama Mensah')).toBeInTheDocument()
+    expect(api.get).toHaveBeenCalledWith('/api/payments/pay-1/receipt')
+    expect(onPosted).not.toHaveBeenCalled()
+  })
+
+  it('names no visit unless it is told one', async () => {
+    mount({ invoiceId: 'inv-a' })
+    await loaded()
+    await typeAmount('100.00')
+    await post()
+
+    await waitFor(() => expect(createDraftPayment).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(createDraftPayment).mock.calls[0][0].appointmentId ?? null).toBeNull()
+  })
+
+  it('names the check-in’s visit, not this one, when it is told both', async () => {
+    mount({ invoiceId: 'inv-a', appointmentId: 'appt-1', linkAppointmentId: 'visit-1' })
+    await loaded()
+    await typeAmount('100.00')
+    await post()
+
+    await waitFor(() => expect(createDraftPayment).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(createDraftPayment).mock.calls[0][0]).toMatchObject({
+      appointmentId: 'appt-1',
+    })
+  })
+})
+
+// Task 8.1 — the walk-in's "Pay invoice" card opens this dialog on the visit's own invoice and starts the
+// first source at what is owed, so paying it in full is one click. The amount is only a starting point:
+// it is not something the cashier has typed, so closing the dialog untouched is not "unsaved changes".
+describe('starting from an amount', () => {
+  const cancel = () => screen.getByRole('button', { name: 'Cancel' })
+
+  it('seeds the first source with the amount it is given, and that posts as it stands', async () => {
+    mount({ invoiceId: 'inv-a', initialAmount: 50000 })
+    await loaded()
+
+    await waitFor(() => expect(amountBoxes()[0]).toHaveValue(500))
+    await post()
+    await waitFor(() => expect(createDraftPayment).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(createDraftPayment).mock.calls[0][0]).toMatchObject({ amount: 50000 })
+  })
+
+  it('starts empty when no amount is given, as it always did', async () => {
+    mount({ invoiceId: 'inv-a' })
+    await loaded()
+
+    expect(amountBoxes()[0]).toHaveValue(null)
+  })
+
+  it('does not call the seeded amount unsaved changes: closing it untouched asks nothing', async () => {
+    const { onOpenChange } = mount({ invoiceId: 'inv-a', initialAmount: 50000 })
+    await loaded()
+    await waitFor(() => expect(amountBoxes()[0]).toHaveValue(500))
+
+    fireEvent.click(cancel())
+
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+    expect(screen.queryByText('Discard unsaved changes?')).not.toBeInTheDocument()
+  })
+
+  it('asks once the cashier has changed the seeded amount', async () => {
+    const { onOpenChange } = mount({ invoiceId: 'inv-a', initialAmount: 50000 })
+    await loaded()
+    await waitFor(() => expect(amountBoxes()[0]).toHaveValue(500))
+    await typeAmount('200.00')
+
+    fireEvent.click(cancel())
+
+    expect(await screen.findByText('Discard unsaved changes?')).toBeInTheDocument()
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+  })
+
+  it('asks when a reference or a second source is added, seeded amount or not', async () => {
+    const { onOpenChange } = mount({ invoiceId: 'inv-a', initialAmount: 50000 })
+    await loaded()
+    await waitFor(() => expect(amountBoxes()[0]).toHaveValue(500))
+    fireEvent.click(screen.getByRole('button', { name: /add source/i }))
+    await typeAmount('10.00', 1)
+
+    fireEvent.click(cancel())
+
+    expect(await screen.findByText('Discard unsaved changes?')).toBeInTheDocument()
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+  })
+
+  it('seeds again when the dialog is opened afresh', async () => {
+    const { setOpen } = mount({ invoiceId: 'inv-a', initialAmount: 50000 })
+    await loaded()
+    await typeAmount('200.00')
+
+    setOpen(false)
+    setOpen(true)
+
+    await waitFor(() => expect(amountBoxes()[0]).toHaveValue(500))
+  })
+
+  it('ignores an amount that is nothing: the box starts empty', async () => {
+    mount({ invoiceId: 'inv-a', initialAmount: 0 })
+    await loaded()
+
+    expect(amountBoxes()[0]).toHaveValue(null)
+  })
+})
+
+// Task 8.13 (P2-23, flow 2.17) — the browser asks "Leave site?" only about work that is not saved. The
+// dialog stays open behind the receipt it shows after a posting, with its fields still filled, so a reload
+// right after the payment was taken asked as if the payment had not been. (The mount here keeps `open`
+// true throughout, as the dialog is while the receipt is on screen.)
+describe('the leave-page prompt (Task 8.13)', () => {
+  it('asks while an amount is typed that has not been posted', async () => {
+    mount({ invoiceId: 'inv-a' })
+    await loaded()
+    expect(browserAsks()).toBe(false)
+
+    await typeAmount('100.00')
+
+    expect(browserAsks()).toBe(true)
+  })
+
+  it('after a posted payment (the receipt showing) the browser does not ask', async () => {
+    mount({ invoiceId: 'inv-a' })
+    await loaded()
+    await typeAmount('100.00')
+    expect(browserAsks()).toBe(true)
+    await post()
+
+    // The receipt of the payment just posted is on screen, the dialog behind it still open.
+    expect(await screen.findByText('Ama Mensah')).toBeInTheDocument()
+    expect(browserAsks()).toBe(false)
+  })
+
+  it('does not ask after a split in which a later source failed either: what posted is on its receipt', async () => {
+    vi.mocked(createDraftPayment)
+      .mockResolvedValueOnce({ success: true, data: { id: 'pay-1' } } as never)
+      .mockResolvedValueOnce({ success: false, error: 'Declined' } as never)
+    mount({ planId: 'plan-1' })
+    await loaded()
+    fireEvent.click(await screen.findByRole('button', { name: /add source/i }))
+    await typeAmount('300.00', 0)
+    await typeAmount('200.00', 1)
+    await post()
+
+    expect(await screen.findByText('Ama Mensah')).toBeInTheDocument()
+    expect(browserAsks()).toBe(false)
+  })
+
+  it('does not stop asking when nothing was posted: the typed amount is still unsaved', async () => {
+    vi.mocked(createDraftPayment).mockResolvedValue({ success: false, error: 'Declined' } as never)
+    mount({ invoiceId: 'inv-a' })
+    await loaded()
+    await typeAmount('100.00')
+    await post()
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Declined'))
+    expect(browserAsks()).toBe(true)
+  })
+
+  it('asks again when the dialog is opened afresh and something is typed', async () => {
+    const { setOpen } = mount({ invoiceId: 'inv-a' })
+    await loaded()
+    await typeAmount('100.00')
+    await post()
+    expect(await screen.findByText('Ama Mensah')).toBeInTheDocument()
+    expect(browserAsks()).toBe(false)
+    // The receipt is dismissed, which finishes the dialog (the caller closes it), and it is opened again.
+    fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0])
+    await waitFor(() => expect(screen.queryByText('Ama Mensah')).not.toBeInTheDocument())
+    setOpen(false)
+    setOpen(true)
+    await waitFor(() => expect(amountBoxes()[0]).toHaveValue(null))
+
+    await typeAmount('50.00')
+
+    expect(browserAsks()).toBe(true)
+  })
+
+  it('does not ask once the parent has closed it', async () => {
+    const { setOpen } = mount({ invoiceId: 'inv-a' })
+    await loaded()
+    await typeAmount('100.00')
+    expect(browserAsks()).toBe(true)
+
+    setOpen(false)
+
+    expect(browserAsks()).toBe(false)
   })
 })

@@ -5,12 +5,15 @@
  *   - `Upstash-Signature` header → verified against the configured QStash
  *     signing keys. Path for prod schedules.
  *   - `X-Cron-Secret` header → matched against `CronEngineConfig.internalSecret`.
- *     Path for manual triggers from the Integrations UI and for local
- *     node-cron when running in QStash-only prod mode.
+ *     Path for local node-cron when running in QStash-only prod mode. (The
+ *     Integrations page's per-job Run button does not come through here: it runs
+ *     the job in-process under the signed-in administrator's own session,
+ *     routes/integrations.ts.)
  *
  * Mounted at `/api/internal/cron` in `app.ts`.
  */
 
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { runJob } from '../lib/cron'
 import { CRON_JOBS } from '../lib/cron/registry'
@@ -20,6 +23,19 @@ import { logger } from '../lib/logger'
 import type { HonoEnv } from '../lib/types'
 
 const internalCron = new Hono<HonoEnv>()
+
+/**
+ * Is `provided` the shared secret? Compared in constant time (audit sec-16): `!==` stops at the
+ * first differing character, so on a route that needs no session the time a guess took said how
+ * much of it was right. Both sides are hashed first, so the two buffers handed to
+ * `timingSafeEqual` always have the same length — it throws on unequal lengths, and answering
+ * early on a length mismatch would tell a caller how long the secret is.
+ */
+function secretMatches(provided: string, expected: string): boolean {
+  const a = createHash('sha256').update(provided, 'utf8').digest()
+  const b = createHash('sha256').update(expected, 'utf8').digest()
+  return timingSafeEqual(a, b)
+}
 
 internalCron.get('/jobs', async (c) => {
   // List the registry so the UI can render the table. No secrets needed —
@@ -57,7 +73,7 @@ internalCron.post('/:jobId', async (c) => {
     if (!cfg?.internalSecret) {
       return c.json({ error: 'cron engine not configured' }, 409)
     }
-    if (provided !== cfg.internalSecret) {
+    if (!secretMatches(provided, cfg.internalSecret)) {
       return c.json({ error: 'unauthorized' }, 401)
     }
     source = 'manual'
@@ -67,7 +83,15 @@ internalCron.post('/:jobId', async (c) => {
   if (result.status === 'unknown_job') {
     return c.json({ error: 'unknown job', jobId }, 404)
   }
-  return c.json({ success: result.status === 'success', ...result })
+  // The status and the job's own summary only. A failed job's `error` can carry a whole query with
+  // its parameters (phone numbers, message texts) and the caller here is QStash, a third party that
+  // keeps response bodies: runJob has already logged it and recorded it in `cron_job_runs` (final
+  // review R1-2).
+  return c.json({
+    success: result.status === 'success',
+    status: result.status,
+    summary: result.summary,
+  })
 })
 
 export { internalCron }

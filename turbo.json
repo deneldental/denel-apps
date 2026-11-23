@@ -36,6 +36,12 @@
       "dependsOn": ["^build"],
       "cache": true
     },
+    // The test folders are outside every package's `typecheck` (their tsconfigs include only src):
+    // each package that has tests has a tsconfig.tests.json and this script (T1 / 6-15).
+    "typecheck:tests": {
+      "dependsOn": ["^build"],
+      "cache": true
+    },
     "lint": {
       "cache": true
     },

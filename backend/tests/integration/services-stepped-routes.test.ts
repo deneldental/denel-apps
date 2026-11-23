@@ -9,17 +9,18 @@
  *
  * Real routes, real database.
  *
- * ── Safety ── commits fixtures; local Postgres only. Every fixture is named `IT G01 route …` (services)
- * or `it_g01_route_…` (types) and is deleted afterwards.
+ * ── Safety ── commits fixtures; local Postgres only. Every fixture is named `IT G01 route …` (services),
+ * `it_g01_route_…` (application types) or `it_84_route_…` (X-ray types) and is deleted afterwards.
  *
  *   cd backend && node scripts/dev-local.mjs vitest run tests/integration/services-stepped-routes.test.ts
  */
 import { Hono } from 'hono'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
+import { isLocalDatabaseUrl } from '../_local-db'
 
 const RAW_DB_URL = process.env.DATABASE_URL ?? ''
-const IS_LOCAL = /@(localhost|127\.0\.0\.1|host\.docker\.internal)([:/]|$)/.test(RAW_DB_URL)
+const IS_LOCAL = isLocalDatabaseUrl(RAW_DB_URL)
 const skip = !IS_LOCAL
 
 vi.mock('../../src/config/env', () => ({
@@ -49,13 +50,14 @@ vi.mock('../../src/lib/logger', () => ({
 
 import { eq, like, sql } from 'drizzle-orm'
 import { type DB, getDb } from '../../src/db'
-import { applicationScopes, services } from '../../src/db/schema'
+import { applicationScopes, services, xrayTypes } from '../../src/db/schema'
 import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
 import { servicesApp } from '../../src/routes/services'
 
 const TAG = `${Date.now()}`
 const SERVICE_PREFIX = 'IT G01 route'
 const SCOPE_PREFIX = 'it_g01_route_'
+const XRAY_TYPE_PREFIX = 'it_84_route_'
 
 let db: DB
 let app: Hono<HonoEnv>
@@ -109,9 +111,23 @@ async function storedScope(id: string) {
   return row
 }
 
+/** An X-ray type (Task 8.4): one row, named so the clean-up finds it. */
+async function xrayType() {
+  seq += 1
+  const [row] = await db
+    .insert(xrayTypes)
+    .values({
+      name: `${XRAY_TYPE_PREFIX}${TAG}_${seq}`,
+      displayName: `IT 8.4 route type ${seq}`,
+    })
+    .returning()
+  return row
+}
+
 async function cleanUp() {
   await db.delete(services).where(like(services.name, `${SERVICE_PREFIX}%`))
   await db.delete(applicationScopes).where(like(applicationScopes.name, `${SCOPE_PREFIX}%`))
+  await db.delete(xrayTypes).where(like(xrayTypes.name, `${XRAY_TYPE_PREFIX}%`))
 }
 
 const asAdmin = () =>
@@ -380,6 +396,325 @@ describe.skipIf(skip)(
         expect(ra.data.quantity).toBe(3)
         expect(ra.data.additionalUnitPrice).toBe(6000)
         expect(rb.data.additionalUnitPrice).toBeNull()
+      })
+    })
+
+    // Task 8.3 (P2-16): "Pays doctor commission". A service that does not pay (the Consultation, X-ray and
+    // lab services) keeps the doctor on its invoice lines at rate 0. Set on the routes the Services screen
+    // already uses; from a non-admin it is reviewed like every other edit of a service.
+    describe('the service’s commission switch', () => {
+      it('is on unless asked for, and off for an X-ray or lab service unless asked for', async () => {
+        const clinic = await service()
+        const xray = await service({ category: 'xray' })
+        const lab = await service({ category: 'lab' })
+        const asked = await service({ category: 'lab', earnsCommission: true })
+
+        expect(clinic.earnsCommission).toBe(true)
+        expect(xray.earnsCommission).toBe(false)
+        expect(lab.earnsCommission).toBe(false)
+        // What was asked for is what is stored (the rule in the code treats X-ray and lab as paying nothing
+        // whichever way the switch is set).
+        expect(asked.earnsCommission).toBe(true)
+        expect((await storedService(xray.id as string)).earnsCommission).toBe(false)
+      })
+
+      it('admin POST / PATCH stores earnsCommission; a non-admin edit becomes a change request and approval applies it', async () => {
+        const created = await service({ earnsCommission: false })
+        expect(created.earnsCommission).toBe(false)
+        expect((await storedService(created.id as string)).earnsCommission).toBe(false)
+
+        const on = await call('PATCH', `/${created.id}`, { earnsCommission: true })
+        expect(on.status).toBe(200)
+        expect(on.data.earnsCommission).toBe(true)
+        expect((await storedService(created.id as string)).earnsCommission).toBe(true)
+
+        // An edit that does not mention it leaves it as it was.
+        await call('PATCH', `/${created.id}`, { amount: 12000 })
+        expect((await storedService(created.id as string)).earnsCommission).toBe(true)
+
+        // A non-admin's edit waits for review and applies only when an admin approves it.
+        asReceptionist()
+        const proposed = await call('PATCH', `/${created.id}`, { earnsCommission: false })
+        expect(proposed.status).toBe(202)
+        expect((proposed.data.requestedValue as Json).earnsCommission).toBe(false)
+        expect((proposed.data.currentValue as Json).earnsCommission).toBe(true)
+        expect((await storedService(created.id as string)).earnsCommission).toBe(true)
+
+        asAdmin()
+        const approved = await call('PATCH', `/requests/${proposed.data.id}/approve`)
+        expect(approved.status).toBe(200)
+        expect((await storedService(created.id as string)).earnsCommission).toBe(false)
+      })
+
+      it('is part of the list of services', async () => {
+        const row = await service({ earnsCommission: false })
+
+        const list = await call('GET', `?category=clinic&q=${encodeURIComponent(String(row.name))}`)
+
+        const listed = (list.body.data as unknown as Json[]).find((s) => s.id === row.id)
+        expect(listed?.earnsCommission).toBe(false)
+      })
+
+      it.each([
+        ['text', 'yes'],
+        ['a number', 1],
+        ['nothing but null', null],
+      ])('is refused as %s, on creation and on edit, with a sentence', async (_label, bad) => {
+        seq += 1
+        const name = `${SERVICE_PREFIX} ${TAG} ${seq}`
+        const created = await call('POST', '', {
+          category: 'clinic',
+          name,
+          amount: 10000,
+          earnsCommission: bad,
+        })
+        expect(created.status).toBe(400)
+        expect(String(created.body.error)).toMatch(/commission/i)
+        const rows = await db.select().from(services).where(eq(services.name, name))
+        expect(rows).toHaveLength(0)
+
+        const row = await service()
+        const edited = await call('PATCH', `/${row.id}`, { earnsCommission: bad })
+        expect(edited.status).toBe(400)
+        expect((await storedService(row.id as string)).earnsCommission).toBe(true)
+      })
+    })
+
+    // Task 8.4 (P2-13): an X-ray is charged from the active X-ray service linked to its type, so a type has
+    // ONE price. The Services form now sets the link; the routes refuse a second active service for a type
+    // with a sentence (the database has no constraint to do it), on create, edit, approve and restore. A
+    // pending change request does not count; "active" means switched on and approved.
+    describe('the service’s X-ray type', () => {
+      const xray = (typeId: unknown, over: Json = {}) =>
+        service({ category: 'xray', xrayTypeId: typeId, ...over })
+
+      it('POST / PATCH store xrayTypeId', async () => {
+        const a = await xrayType()
+        const b = await xrayType()
+
+        const created = await xray(a.id)
+        expect(created.xrayTypeId).toBe(a.id)
+        expect((await storedService(created.id as string)).xrayTypeId).toBe(a.id)
+
+        const moved = await call('PATCH', `/${created.id}`, { xrayTypeId: b.id })
+        expect(moved.status).toBe(200)
+        expect(moved.data.xrayTypeId).toBe(b.id)
+
+        // An edit that does not mention it leaves it as it was.
+        await call('PATCH', `/${created.id}`, { amount: 12000 })
+        expect((await storedService(created.id as string)).xrayTypeId).toBe(b.id)
+
+        const cleared = await call('PATCH', `/${created.id}`, { xrayTypeId: null })
+        expect(cleared.status).toBe(200)
+        expect((await storedService(created.id as string)).xrayTypeId).toBeNull()
+      })
+
+      it('linking a type already used by another active xray service answers 409', async () => {
+        const a = await xrayType()
+        const b = await xrayType()
+        const first = await xray(a.id)
+
+        // Create: refused with a sentence that names the type and the service, and nothing is stored.
+        seq += 1
+        const name = `${SERVICE_PREFIX} ${TAG} ${seq}`
+        const second = await call('POST', '', {
+          category: 'xray',
+          name,
+          amount: 10000,
+          xrayTypeId: a.id,
+        })
+        expect(second.status).toBe(409)
+        expect(String(second.body.error)).toContain(a.displayName)
+        expect(String(second.body.error)).toContain(first.name as string)
+        expect(String(second.body.error)).toMatch(/already priced/i)
+        expect(await db.select().from(services).where(eq(services.name, name))).toHaveLength(0)
+
+        // Edit: moving another xray service onto the type, or turning a clinic service into an X-ray
+        // service of that type, is refused too, and the row keeps what it had.
+        const other = await xray(b.id)
+        const moved = await call('PATCH', `/${other.id}`, { xrayTypeId: a.id })
+        expect(moved.status).toBe(409)
+        expect(String(moved.body.error)).toContain(first.name as string)
+        expect((await storedService(other.id as string)).xrayTypeId).toBe(b.id)
+
+        const clinic = await service()
+        const recategorised = await call('PATCH', `/${clinic.id}`, {
+          category: 'xray',
+          xrayTypeId: a.id,
+        })
+        expect(recategorised.status).toBe(409)
+        expect((await storedService(clinic.id as string)).category).toBe('clinic')
+
+        // A second service for the type may exist while it is switched off, but cannot be switched on.
+        const spare = await xray(a.id, { isActive: false })
+        expect((await storedService(spare.id as string)).isActive).toBe(false)
+        const switchedOn = await call('PATCH', `/${spare.id}`, { isActive: true })
+        expect(switchedOn.status).toBe(409)
+        expect((await storedService(spare.id as string)).isActive).toBe(false)
+
+        // The service that holds the type may be saved again with it (the form sends every field).
+        const resaved = await call('PATCH', `/${first.id}`, {
+          category: 'xray',
+          xrayTypeId: a.id,
+          isActive: true,
+          amount: 11000,
+        })
+        expect(resaved.status).toBe(200)
+        expect((await storedService(first.id as string)).amount).toBe(11000)
+      })
+
+      it('lets a type go to another service once the first is switched off, retired, or not yet approved', async () => {
+        const a = await xrayType()
+        const first = await xray(a.id)
+        await call('PATCH', `/${first.id}`, { isActive: false })
+        const second = await xray(a.id)
+        expect((await storedService(second.id as string)).xrayTypeId).toBe(a.id)
+
+        // Retired: the delete switches the service off.
+        const b = await xrayType()
+        const old = await xray(b.id)
+        expect((await call('DELETE', `/${old.id}`)).status).toBe(200)
+        const replacement = await xray(b.id)
+        expect((await storedService(replacement.id as string)).xrayTypeId).toBe(b.id)
+
+        // Not approved: a service waiting for review does not price the type.
+        const c = await xrayType()
+        const waiting = await xray(c.id)
+        await call('PATCH', `/${waiting.id}`, { status: 'pending' })
+        const live = await xray(c.id)
+        expect((await storedService(live.id as string)).xrayTypeId).toBe(c.id)
+      })
+
+      it('a new service waiting for review does not count, and is checked when an administrator approves it', async () => {
+        const a = await xrayType()
+        const first = await xray(a.id)
+        asReceptionist()
+        seq += 1
+        const proposed = await call('POST', '', {
+          category: 'xray',
+          name: `${SERVICE_PREFIX} ${TAG} ${seq}`,
+          amount: 10000,
+          xrayTypeId: a.id,
+        })
+        // Waiting for review it prices nothing, so it is not refused.
+        expect(proposed.status).toBe(201)
+        expect(proposed.data.status).toBe('pending')
+
+        asAdmin()
+        const approved = await call('PATCH', `/${proposed.data.id}`, { status: 'active' })
+        expect(approved.status).toBe(409)
+        expect(String(approved.body.error)).toContain(first.name as string)
+        expect((await storedService(proposed.data.id as string)).status).toBe('pending')
+
+        // With the first one switched off, the same approval goes through.
+        await call('PATCH', `/${first.id}`, { isActive: false })
+        const live = await call('PATCH', `/${proposed.data.id}`, { status: 'active' })
+        expect(live.status).toBe(200)
+        expect((await storedService(proposed.data.id as string)).status).toBe('active')
+      })
+
+      it('does not stop a save of a service that already shares its type with another (older data)', async () => {
+        const a = await xrayType()
+        const first = await xray(a.id)
+        // Two active services for one type, as the database could hold before the rule.
+        seq += 1
+        const [dup] = await db
+          .insert(services)
+          .values({
+            category: 'xray',
+            name: `${SERVICE_PREFIX} ${TAG} ${seq}`,
+            amount: 10000,
+            xrayTypeId: a.id,
+            status: 'active',
+            createdById: adminUserId,
+          })
+          .returning()
+
+        const saved = await call('PATCH', `/${dup.id}`, {
+          category: 'xray',
+          xrayTypeId: a.id,
+          isActive: true,
+          amount: 13000,
+        })
+
+        expect(saved.status).toBe(200)
+        expect((await storedService(dup.id)).amount).toBe(13000)
+        expect((await storedService(first.id as string)).xrayTypeId).toBe(a.id)
+      })
+
+      it('approve applies xrayTypeId', async () => {
+        const a = await xrayType()
+        const row = await xray(null)
+        asReceptionist()
+
+        const proposed = await call('PATCH', `/${row.id}`, { xrayTypeId: a.id })
+
+        expect(proposed.status).toBe(202)
+        expect((proposed.data.requestedValue as Json).xrayTypeId).toBe(a.id)
+        expect((await storedService(row.id as string)).xrayTypeId).toBeNull()
+
+        asAdmin()
+        const approved = await call('PATCH', `/requests/${proposed.data.id}/approve`)
+        expect(approved.status).toBe(200)
+        expect((await storedService(row.id as string)).xrayTypeId).toBe(a.id)
+      })
+
+      it('approve answers 409 when another service has taken the type meanwhile, and the request stays pending', async () => {
+        const a = await xrayType()
+        const row = await xray(null)
+        asReceptionist()
+        const proposed = await call('PATCH', `/${row.id}`, { xrayTypeId: a.id })
+        expect(proposed.status).toBe(202)
+
+        // The pending request does not count: an administrator can still give the type to another service.
+        asAdmin()
+        const taker = await xray(a.id)
+        expect((await storedService(taker.id as string)).xrayTypeId).toBe(a.id)
+
+        const approved = await call('PATCH', `/requests/${proposed.data.id}/approve`)
+
+        expect(approved.status).toBe(409)
+        expect(String(approved.body.error)).toContain(taker.name as string)
+        expect((await storedService(row.id as string)).xrayTypeId).toBeNull()
+        const queue = await call('GET', '/pending')
+        const still = (queue.body.data as unknown as Json[]).find((r) => r.id === proposed.data.id)
+        expect(still?.status).toBe('pending')
+      })
+
+      it('never refuses a restore on account of the very service being restored', async () => {
+        const a = await xrayType()
+        const row = await xray(a.id)
+        expect((await call('DELETE', `/${row.id}`)).status).toBe(200)
+        // A retired service switched on again through the API prices the type while it is retired
+        // (the price lookup does not look at the retired flag) ...
+        expect((await call('PATCH', `/${row.id}`, { isActive: true })).status).toBe(200)
+
+        // ... and bringing it back is not refused because of itself.
+        const restored = await call('POST', `/${row.id}/restore`)
+
+        expect(restored.status).toBe(200)
+        expect((await storedService(row.id as string)).deletedAt).toBeNull()
+      })
+
+      it('restoring a second service for a used type answers 409', async () => {
+        const a = await xrayType()
+        const first = await xray(a.id)
+        expect((await call('DELETE', `/${first.id}`)).status).toBe(200)
+        // The type is free while the first service is retired, so another service takes it.
+        const second = await xray(a.id)
+
+        const refused = await call('POST', `/${first.id}/restore`)
+
+        expect(refused.status).toBe(409)
+        expect(String(refused.body.error)).toContain(second.name as string)
+        expect(String(refused.body.error)).toContain(a.displayName)
+        expect((await storedService(first.id as string)).deletedAt).not.toBeNull()
+
+        // Once the other one is retired the first comes back (switched off, as every restore does).
+        expect((await call('DELETE', `/${second.id}`)).status).toBe(200)
+        const restored = await call('POST', `/${first.id}/restore`)
+        expect(restored.status).toBe(200)
+        expect((await storedService(first.id as string)).deletedAt).toBeNull()
       })
     })
   }

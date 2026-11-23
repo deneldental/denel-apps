@@ -49,6 +49,51 @@ export function fdiToUniversal(tooth: number): number | null {
   }
 }
 
+/** The inverse of `fdiToUniversal`: Universal 1–32 → the FDI number; null for anything else. */
+export function universalToFdi(tooth: number): number | null {
+  if (!Number.isInteger(tooth) || tooth < 1 || tooth > 32) return null
+  if (tooth <= 8) return 19 - tooth // 1 → 18 … 8 → 11
+  if (tooth <= 16) return 12 + tooth // 9 → 21 … 16 → 28
+  if (tooth <= 24) return 55 - tooth // 17 → 38 … 24 → 31
+  return 16 + tooth // 25 → 41 … 32 → 48
+}
+
+/** A tooth as a stored row can hold it — a number or the text of one — else null. */
+function toothNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isInteger(value) ? value : null
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim())
+  return null
+}
+
+/**
+ * The teeth of a case-stage dental chart as FDI numbers (the chart stores FDI since Task 8.14).
+ *
+ * A chart saved from then on carries `notation: 'fdi'` and its numbers are FDI as they are. A chart
+ * with no marker was saved before, in Universal 1–32 (`['30']` is FDI 46). Universal overlaps FDI
+ * (11–18, 21–28 and 31–32 are numbers in both), so no stored row can be rewritten by looking at its
+ * numbers: the marker alone decides, and anything but `'fdi'` leaves the row Universal. A value that
+ * is not a tooth of that spelling is dropped, never thrown on; the chart holds permanent teeth only.
+ */
+export function chartTeethAsFdi(
+  chart: { notation?: unknown },
+  teeth: ReadonlyArray<string | number>
+): number[] {
+  if (!Array.isArray(teeth)) return []
+  const asStored = chart?.notation === 'fdi'
+  const fdi: number[] = []
+  for (const value of teeth) {
+    const tooth = toothNumber(value)
+    if (tooth === null) continue
+    if (asStored) {
+      if (isPermanentFdi(tooth)) fdi.push(tooth)
+    } else {
+      const converted = universalToFdi(tooth)
+      if (converted !== null) fdi.push(converted)
+    }
+  }
+  return fdi
+}
+
 const PALMER_QUADRANTS: Record<number, string> = { 1: 'UR', 2: 'UL', 3: 'LL', 4: 'LR' }
 
 export function fdiToPalmer(tooth: number): string | null {

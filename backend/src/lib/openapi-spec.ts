@@ -11,6 +11,8 @@
  *  3. Run typecheck to confirm the spec is valid TS
  */
 
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from '@denel/utils'
+
 export const openapiSpec = {
   openapi: '3.1.0',
   info: {
@@ -26,7 +28,7 @@ export const openapiSpec = {
   ],
   tags: [
     { name: 'Auth', description: 'Authentication and session management' },
-    { name: 'Patients', description: 'Patient records and PWA access' },
+    { name: 'Patients', description: 'Patient records and patient-app access' },
     { name: 'Appointments', description: 'Appointment scheduling and workflow' },
     { name: 'Invoices', description: 'Financial invoices' },
     { name: 'Payments', description: 'Payment recording and search' },
@@ -62,6 +64,46 @@ export const openapiSpec = {
         properties: {
           error: { type: 'string', example: 'Not authenticated' },
           code: { type: 'string', example: 'VALIDATION_ERROR' },
+        },
+      },
+      LineAdjustment: {
+        type: 'object',
+        required: ['type', 'value'],
+        description:
+          'A surcharge or a discount on one service line. Never negative (a negative surcharge would act as a discount with none of its checks).',
+        properties: {
+          type: { type: 'string', enum: ['percent', 'amount'] },
+          value: {
+            type: 'integer',
+            minimum: 0,
+            description: 'A whole percent for `percent`; pesewas for `amount`.',
+          },
+          reason: { type: 'string', nullable: true },
+        },
+      },
+      ServiceLineInput: {
+        type: 'object',
+        required: ['serviceId'],
+        description:
+          'One service the patient is billed for. The server prices it exactly as an estimate does (variant, tooth class, quantity, surcharge, discount, tax and the first-unit / additional-unit tariff); no price is taken from the caller, and the tax is part of the total.',
+        properties: {
+          serviceId: { type: 'string', format: 'uuid' },
+          quantity: { type: 'number', exclusiveMinimum: 0 },
+          variantName: { type: 'string', nullable: true },
+          toothClassId: { type: 'string', format: 'uuid', nullable: true },
+          specialistId: {
+            type: 'string',
+            format: 'uuid',
+            nullable: true,
+            description:
+              'The doctor credited for the line (specialists.id). Leave it out for the visit’s doctor (the ' +
+              'author’s own, for an estimate with no visit; nobody, for a payment for services with no ' +
+              'visit); send null for no doctor; an id that does not exist is a 400. The server works the ' +
+              'commission rate out (the doctor↔service link, 0 for a service that earns nothing, else the ' +
+              'doctor’s own default at issue): send none.',
+          },
+          surcharge: { $ref: '#/components/schemas/LineAdjustment' },
+          discount: { $ref: '#/components/schemas/LineAdjustment' },
         },
       },
       PaginationMeta: {
@@ -214,7 +256,9 @@ export const openapiSpec = {
                 required: ['email', 'password'],
                 properties: {
                   email: { type: 'string', format: 'email' },
-                  password: { type: 'string', minLength: 8 },
+                  // The account's current password, whatever rule it was set under; the
+                  // password rule applies when a password is set, not here.
+                  password: { type: 'string' },
                 },
               },
             },
@@ -266,6 +310,40 @@ export const openapiSpec = {
                 },
               },
             },
+          },
+        },
+      },
+    },
+    // ── My profile: where you're signed in (Task 4.7) ───────────────────────────
+    '/api/profile/sessions': {
+      get: {
+        tags: ['Auth'],
+        summary: 'Where you are signed in (My profile)',
+        description:
+          "Portal and HR app only; any signed-in person, no module permission. The caller's OWN live sessions (Better Auth), the 200 most recently active, never the token. There is no id anywhere: it only ever reads the caller's own login. `isCurrent` marks the session this request is using; `currentKnown` is false when that could not be told (then none is marked).",
+        responses: {
+          '200': {
+            description:
+              '{ sessions: [{ id, app: portal | hr | reports | patient | pwa | null, userAgent, ipAddress, createdAt, lastActiveAt, expiresAt, isCurrent }], currentKnown }',
+          },
+          '401': { description: 'Not signed in' },
+          '403': { description: '`NOT_ALLOWED`: another app (the Team app)' },
+        },
+      },
+    },
+    '/api/profile/sessions/others': {
+      delete: {
+        tags: ['Auth'],
+        summary: 'Sign out my other devices (My profile)',
+        description:
+          "Portal and HR app only; any signed-in person. Ends every session of the caller's OWN login except the one this request is using: in one transaction, first the trust of the phones of every staff record of the login, then the sessions (Better Auth, legacy staff sessions, kiosk operator tokens). Nothing is read from the path, the query or the body, so no other person or session can be named. One audit entry (module `auth`, action `signed_out_other_devices`, the person as actor and entity, never a token). `sessionsEnded` counts live sessions only: an expired row is cleared but not counted.",
+        responses: {
+          '200': { description: '{ sessionsEnded }' },
+          '401': { description: 'Not signed in' },
+          '403': { description: '`NOT_ALLOWED`: another app (the Team app)' },
+          '409': {
+            description:
+              '`CURRENT_SESSION_UNKNOWN`: the session this request is using could not be told, so nothing was signed out',
           },
         },
       },
@@ -444,7 +522,10 @@ export const openapiSpec = {
         },
         responses: {
           '201': { description: 'Appointment created' },
-          '400': { description: 'Validation error' },
+          '400': {
+            description:
+              'Validation error, or APPOINTMENT_TIME_PAST: a scheduled or confirmed booking may be at most five minutes in the past (a checked_in visit is never time-checked)',
+          },
         },
       },
     },
@@ -509,7 +590,13 @@ export const openapiSpec = {
           'Send either `amount` and `method` (one method), or `sources` (one payment split ' +
           'across several methods, e.g. part cash and part card), not both. Money is in whole ' +
           'pesewas. A split becomes one payment per method, all sharing one `paymentGroupId`, ' +
-          'recorded together or not at all. The total is worked out from the payments recorded.',
+          'recorded together or not at all. The total is worked out from the payments recorded. ' +
+          'With `lines` (the services the payment is for) the payment is an INVOICE, PAID: the ' +
+          'server prices the lines, issues an invoice and pays it in one transaction, so the fee ' +
+          'is income at once and nothing lands on Patient Deposits; the methods must add up to ' +
+          'what the services come to, tax included (400 naming both figures otherwise). `lines` ' +
+          'cannot be sent with `invoiceId` or `paymentPlanId`. With no `lines` (a deposit, an ' +
+          'old browser tab) the payment is recorded as it always was: unapplied patient credit.',
         requestBody: {
           required: true,
           content: {
@@ -520,6 +607,15 @@ export const openapiSpec = {
                 properties: {
                   patientId: { type: 'string', format: 'uuid' },
                   invoiceId: { type: 'string', format: 'uuid' },
+                  lines: {
+                    type: 'array',
+                    minItems: 1,
+                    maxItems: 50,
+                    items: { $ref: '#/components/schemas/ServiceLineInput' },
+                    description:
+                      'The services the payment is for. `treatments`, if also sent, is ignored: ' +
+                      'what the payment was for is built from the invoice lines.',
+                  },
                   amount: { type: 'integer', description: 'One-method shape: pesewas.' },
                   method: {
                     type: 'string',
@@ -553,9 +649,15 @@ export const openapiSpec = {
           '200': {
             description:
               'Payment recorded. `data` is the first payment; `payments` lists every payment ' +
-              'recorded (one per method); `paymentGroupId` is shared by a split and null otherwise.',
+              'recorded (one per method); `paymentGroupId` is shared by a split and null otherwise. ' +
+              'With `lines`, `invoice` ({ id, invoiceNumber, status, total, balance }) names the ' +
+              'paid invoice.',
           },
           '400': { description: 'Validation error (a sentence)' },
+          '409': {
+            description:
+              'VISIT_ALREADY_INVOICED: `lines` with an `appointmentId` whose visit already has an invoice',
+          },
         },
       },
     },
@@ -627,6 +729,18 @@ export const openapiSpec = {
                     },
                   },
                   acceptedLineItemIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
+                  lineDoctors: {
+                    type: 'object',
+                    additionalProperties: { type: 'string', format: 'uuid', nullable: true },
+                    description:
+                      'Change the doctor of estimate lines before the invoice is issued: line id → ' +
+                      'specialist id (null = no doctor). Only lines reception changed need be sent. The ' +
+                      'rate follows the same rule as every line (the doctor↔service link, 0 for a service ' +
+                      'that earns nothing, else the doctor’s own default at issue) and no price changes. A ' +
+                      'line that is not on a draft of this visit, or a doctor that does not exist, is a ' +
+                      '400 and nothing is confirmed; a line left out of this confirm (not in ' +
+                      '`acceptedLineItemIds`) is ignored.',
+                  },
                   sendSms: {
                     type: 'boolean',
                     description:
@@ -643,7 +757,96 @@ export const openapiSpec = {
             description:
               'The issued invoice and the payment taken; `smsError` when the text failed',
           },
+          '400': { description: 'A line or a doctor in `lineDoctors` is not valid (a sentence)' },
           '404': { description: 'No draft estimate for this visit' },
+        },
+      },
+    },
+    '/api/worklist/{id}/invoice': {
+      post: {
+        tags: ['Payments'],
+        summary:
+          'Create invoice: invoice the services for a visit that has no estimate, and optionally take payment',
+        description:
+          'For a patient who has arrived (checked in or in the chair) or whose visit is completed (a bill that was forgotten), and has no estimate. The server ' +
+          'prices `lines` exactly as an estimate does, issues an invoice for them, links it to the visit ' +
+          '(`invoices.appointmentId`; the visit then reads `invoiced`) and, when `sources` are given, ' +
+          'pays it: the methods must add up to no more than the invoice total (a part payment is ' +
+          'allowed). One transaction on the visit row, so two simultaneous requests make one invoice ' +
+          'and one payment. Needs payments:create and appointments:update, from the clinic portal.',
+        parameters: [
+          {
+            name: 'id',
+            in: 'path',
+            required: true,
+            description: 'The visit (appointment) id',
+            schema: { type: 'string', format: 'uuid' },
+          },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['lines'],
+                properties: {
+                  lines: {
+                    type: 'array',
+                    minItems: 1,
+                    maxItems: 50,
+                    items: { $ref: '#/components/schemas/ServiceLineInput' },
+                  },
+                  sources: {
+                    type: 'array',
+                    description:
+                      'The methods that pay it now. Omit (or send none) to issue the invoice and ' +
+                      'collect later.',
+                    items: {
+                      type: 'object',
+                      required: ['method', 'amount'],
+                      properties: {
+                        method: { type: 'string' },
+                        amount: { type: 'integer', minimum: 1, description: 'Pesewas' },
+                        externalReference: { type: 'string', nullable: true },
+                      },
+                    },
+                  },
+                  description: {
+                    type: 'string',
+                    nullable: true,
+                    description:
+                      'The payment wording (receipt and text). The invoice carries none.',
+                  },
+                  sendSms: {
+                    type: 'boolean',
+                    description:
+                      'Text the patient a confirmation of the payment taken, once, for its posted ' +
+                      'total. An invoice with no payment texts nobody; a failed text is `smsError`.',
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description:
+              '{ data: { invoiceId, invoiceNumber, total, status (issued | partially_paid | paid), ' +
+              'paymentIds, paymentGroupId }, smsError? }. Money in pesewas.',
+          },
+          '400': {
+            description:
+              'A sentence: the methods do not add up, a method nobody set up, a service that cannot be billed, or a body that is not valid',
+          },
+          '403': {
+            description: 'Lacks payments:create or appointments:update, or not the clinic portal',
+          },
+          '404': { description: 'APPOINTMENT_NOT_FOUND' },
+          '409': {
+            description:
+              'VISIT_NOT_BILLABLE (the patient has not arrived, or the visit was cancelled or a no-show), ESTIMATE_PENDING (an estimate is awaited, ready or still a draft), or VISIT_ALREADY_INVOICED (names the invoice)',
+          },
         },
       },
     },
@@ -668,8 +871,153 @@ export const openapiSpec = {
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
         responses: {
-          '200': { description: 'Staff member record' },
+          '200': {
+            description:
+              'Staff member record, with `role` and `loginRole` (the role its login is judged by when someone acts on it)',
+          },
           '404': { description: 'Not found' },
+        },
+      },
+      patch: {
+        tags: ['Staff'],
+        summary: 'Update a staff member; a change of status takes their login with it',
+        description:
+          'Needs staff:update (and payroll:update to change salary, tax or bank details). A change of `status` goes through lib/staff-status.ts, in one transaction with the rest: `inactive` or `suspended` suspends the login (`banned`, reason "Staff deactivated") unless it is already suspended, then ends the trust of the phones of every staff record of the login and every session; `active` lifts only that suspension, and only when no other staff record of the login is inactive, suspended or deleted and no specialist record of the person is deactivated (the specialist side then holds it). A status change follows `canManageLoginOf`: an HR Administrator only for Staff, Receptionist, Lab Technician or no role. So does a change of the phone number or e-mail on a record that has a login (they are how the person signs in and recovers their password), except on your own record; a value sent back unchanged is no change. A `status` of null is no change.',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': {
+            description:
+              '{ data: the staff record, login?: { state: none | suspended | open, changed, heldBy: staff-record | specialist | other | null } } — `login` only for a change of status',
+          },
+          '400': {
+            description:
+              'A field is not valid, or `OWN_ACCOUNT`: nobody deactivates or suspends their own account (this record, or any record whose login is theirs)',
+          },
+          '401': { description: 'Not signed in' },
+          '403': {
+            description:
+              'No staff:update, `PAYROLL_PERMISSION_REQUIRED`, or `ADMINISTRATOR_ONLY` (a status change, or a change of the phone number or e-mail, for someone only an Administrator may manage)',
+          },
+          '404': { description: 'Staff member not found' },
+          '409': { description: 'The phone number belongs to another staff member' },
+        },
+      },
+      delete: {
+        tags: ['Staff'],
+        summary: 'Delete a staff member (archive the record) and suspend their login',
+        description:
+          'Needs staff:delete and `canManageLoginOf`. A soft delete (`deletedAt`), in one transaction with the login: suspended (reason "Staff deactivated") unless it is already suspended, the trust of the phones of every staff record of the login ended, then every session. The HR app deletes a record that has a login by offboarding it instead (Access Management).',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  reason: {
+                    type: 'string',
+                    maxLength: 500,
+                    description: 'Why; kept in the audit entry',
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: '{ success, login: { state, changed, heldBy } }' },
+          '400': {
+            description:
+              '`OWN_ACCOUNT`: nobody deletes their own account (this record, or any record whose login is theirs)',
+          },
+          '401': { description: 'Not signed in' },
+          '403': {
+            description:
+              'No staff:delete, or `ADMINISTRATOR_ONLY` (someone only an Administrator may manage)',
+          },
+          '404': { description: 'Staff member not found' },
+          '410': { description: 'Already deleted' },
+        },
+      },
+    },
+    '/api/staff/{id}/sessions': {
+      get: {
+        tags: ['Staff'],
+        summary: "The person's signed-in devices (Better Auth sessions)",
+        description:
+          "Portal and HR app only; needs staff:read. The 200 most recently active live sessions, never the token. For someone the caller may not sign out (`canManageSessionsOf`: an HR Administrator only Staff, Receptionist, Lab Technician or no role) the network address is null — except on the caller's own record, whose addresses are always shown.",
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': {
+            description:
+              '[{ id, app: portal | hr | reports | patient | pwa | null, userAgent, ipAddress, createdAt, lastActiveAt, expiresAt, isCurrent }] — `[]` for a record with no login',
+          },
+          '401': { description: 'Not signed in' },
+          '403': { description: '`NOT_ALLOWED`: another app, or no staff:read' },
+          '404': { description: 'Staff member not found' },
+        },
+      },
+      delete: {
+        tags: ['Staff'],
+        summary: 'Sign out everywhere',
+        description:
+          'Portal and HR app only; needs staff:update and `canManageSessionsOf`. Ends the trust of the phones of every staff record of the login, then every session (Better Auth, legacy staff sessions, kiosk operator tokens), in one transaction. On your own record the session you are using is kept.',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': { description: '{ sessionsEnded, keptCurrentSession }' },
+          '401': { description: 'Not signed in' },
+          '403': {
+            description:
+              '`NOT_ALLOWED` (another app, or no staff:update) or `ADMINISTRATOR_ONLY` (someone only an Administrator may sign out)',
+          },
+          '404': { description: 'Staff member not found, or it has no login' },
+          '409': {
+            description:
+              '`CURRENT_SESSION_UNKNOWN`: on your own record, the session you are using could not be told',
+          },
+        },
+      },
+    },
+    '/api/staff/{id}/sessions/{sessionId}': {
+      delete: {
+        tags: ['Staff'],
+        summary: 'Sign one device out',
+        description:
+          "Portal and HR app only; needs staff:update and `canManageSessionsOf`. The session must be one of this person's (looked up by its id and their user id). A Team-app session, or one whose app was never recorded, also ends the trust of the phones of every staff record of the login, first, in the same transaction.",
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          {
+            name: 'sessionId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', pattern: '^[A-Za-z0-9_-]{16,64}$' },
+          },
+        ],
+        responses: {
+          '200': { description: '{ app, trustedDevicesCleared }' },
+          '400': { description: '`CURRENT_SESSION`: the session the caller is using' },
+          '401': { description: 'Not signed in' },
+          '403': {
+            description:
+              '`NOT_ALLOWED` (another app, or no staff:update) or `ADMINISTRATOR_ONLY` (someone only an Administrator may sign out)',
+          },
+          '404': {
+            description:
+              "Staff member not found, it has no login, or no session of this person has that id (another person's included)",
+          },
+          '409': {
+            description:
+              '`CURRENT_SESSION_UNKNOWN`: on your own record, the session you are using could not be told',
+          },
         },
       },
     },
@@ -779,6 +1127,8 @@ export const openapiSpec = {
       put: {
         tags: ['Access Management'],
         summary: 'Set role scopes',
+        description:
+          "A custom role only. The role's permission-matrix rows for every app it no longer uses are deleted in the same transaction.",
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
         requestBody: {
           required: true,
@@ -799,13 +1149,33 @@ export const openapiSpec = {
       get: {
         tags: ['Access Management'],
         summary: 'Get role permissions',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { '200': { description: '{ roleId, mode, permissions }' } },
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          {
+            name: 'scope',
+            in: 'query',
+            schema: { type: 'string', enum: ['portal', 'pwa', 'hr'], default: 'portal' },
+          },
+        ],
+        responses: {
+          '200': {
+            description:
+              '{ roleId, scope, mode: matrix | bundle, appAccess, roleScopes, bundleCount, isSystem, permissions } — what that app really grants the role',
+          },
+          '404': { description: 'Role not found' },
+        },
       },
       put: {
         tags: ['Access Management'],
-        summary: 'Set role permissions',
-        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        summary: 'Set role permissions (an empty list returns the role to its bundles)',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          {
+            name: 'scope',
+            in: 'query',
+            schema: { type: 'string', enum: ['portal', 'pwa', 'hr'], default: 'portal' },
+          },
+        ],
         requestBody: {
           required: true,
           content: {
@@ -813,12 +1183,31 @@ export const openapiSpec = {
               schema: {
                 type: 'object',
                 required: ['permissions'],
-                properties: { permissions: { type: 'array', items: { type: 'string' } } },
+                properties: {
+                  permissions: { type: 'array', items: { type: 'string' } },
+                  expectedMode: {
+                    type: 'string',
+                    enum: ['matrix', 'bundle'],
+                    description:
+                      'The mode the page was loaded in; when the role has moved on or off the matrix since, nothing is saved (409)',
+                  },
+                },
               },
             },
           },
         },
-        responses: { '200': { description: '{ permissionCount }' } },
+        responses: {
+          '200': { description: '{ permissionCount, scope }' },
+          '400': {
+            description:
+              'Unknown app, an app the role does not use, no permissions list, or an expectedMode that is neither matrix nor bundle',
+          },
+          '404': { description: 'Role not found' },
+          '409': {
+            description:
+              '`ROLE_CHANGED`: the role was moved on or off the matrix after the page was loaded',
+          },
+        },
       },
     },
     '/api/roles/bundles/all': {
@@ -902,7 +1291,7 @@ export const openapiSpec = {
         tags: ['Access Management'],
         summary: 'Create user',
         description:
-          'The password is the administrator’s choice, so the new user must change it at first sign-in (`mustChangePassword`).',
+          'The password is the administrator’s choice, so the new user must change it at first sign-in (`mustChangePassword`). Administrator-only (403 `ADMINISTRATOR_ONLY`); `doctor` cannot be given here (400): it needs a specialist record.',
         requestBody: {
           required: true,
           content: {
@@ -921,7 +1310,14 @@ export const openapiSpec = {
             },
           },
         },
-        responses: { '200': { description: 'User created' } },
+        responses: {
+          '200': { description: 'User created' },
+          '400': {
+            description: 'Missing field, a password the policy refuses, or `doctor` as the role',
+          },
+          '403': { description: 'No users:create, or `ADMINISTRATOR_ONLY`' },
+          '409': { description: 'The e-mail already has a login' },
+        },
       },
     },
     '/api/users/{id}': {
@@ -935,7 +1331,7 @@ export const openapiSpec = {
         tags: ['Access Management'],
         summary: 'Update user',
         description:
-          'A `password` replaces the credential and ends every session of that user. Unless the caller is changing their own, the user must then choose a new password at next sign-in (`mustChangePassword`).',
+          'A `password` replaces the credential and ends every session of that user. Unless the caller is changing their own, the user must then choose a new password at next sign-in (`mustChangePassword`). A caller who is not an Administrator changes only the login of someone they may manage (`canManageLoginOf`; their own is always theirs) and gives only the roles `canDelegateRoleChange` allows. Nobody gives `doctor` here or changes their own role. The password rule is checked before any field is saved, and only fields that really change are written.',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
         requestBody: {
           required: true,
@@ -955,16 +1351,28 @@ export const openapiSpec = {
           },
         },
         responses: {
-          '200': { description: 'Updated user' },
-          '400': { description: 'Invalid e-mail, or a password the policy refuses' },
-          '404': { description: 'No such user (when a password is sent)' },
+          '200': { description: 'Updated user; `updatedFields` lists what really changed' },
+          '400': {
+            description:
+              'Invalid e-mail, a password the policy refuses, `doctor` as the role, or `OWN_ACCOUNT` (your own role)',
+          },
+          '403': {
+            description:
+              'No users:update, `ADMINISTRATOR_ONLY` (a login only an Administrator may manage) or `ROLE_REQUIRES_ADMINISTRATOR`',
+          },
+          '404': { description: 'No such user' },
         },
       },
       delete: {
         tags: ['Access Management'],
         summary: 'Delete user',
+        description: 'Administrator-only, and never your own login.',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { '200': { description: 'User deleted' } },
+        responses: {
+          '200': { description: 'User deleted' },
+          '400': { description: '`OWN_ACCOUNT`: nobody deletes their own login' },
+          '403': { description: 'No users:delete, or `ADMINISTRATOR_ONLY`' },
+        },
       },
     },
     '/api/users/{id}/scopes': {
@@ -977,6 +1385,8 @@ export const openapiSpec = {
       put: {
         tags: ['Access Management'],
         summary: 'Set user scopes',
+        description:
+          'Replaces every app-access exception the user has. Administrator-only, and never your own.',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
         requestBody: {
           required: true,
@@ -991,7 +1401,13 @@ export const openapiSpec = {
             },
           },
         },
-        responses: { '200': { description: 'Scopes updated' } },
+        responses: {
+          '200': { description: 'Scopes updated' },
+          '400': {
+            description: 'An app that is not portal or pwa, or `OWN_ACCOUNT`: your own access',
+          },
+          '403': { description: 'No users:update, or `ADMINISTRATOR_ONLY`' },
+        },
       },
     },
     // ── Dashboard ──────────────────────────────────────────────────────────────
@@ -1892,7 +2308,7 @@ export const openapiSpec = {
           '403': { description: 'APPOINTMENT_PAST_LOCKED' },
           '409': {
             description:
-              'APPOINTMENT_TERMINAL, or APPOINTMENT_INVALID_TRANSITION for a move the status machine does not allow',
+              'APPOINTMENT_TERMINAL, APPOINTMENT_INVALID_TRANSITION for a move the status machine does not allow, or APPOINTMENT_NOT_STARTED for a no-show on a visit that has not started yet',
           },
         },
       },
@@ -1902,7 +2318,7 @@ export const openapiSpec = {
         tags: ['Appointments'],
         summary: 'Check a patient in (payment, status and doctor note in one transaction)',
         description:
-          'Give exactly one of payment, noPaymentReason or paymentRecordedElsewhere. A repeat for a visit already checked in is a success that takes no payment (alreadyCheckedIn: true).',
+          'Give exactly one of payment, noPaymentReason or paymentRecordedElsewhere. A repeat for a visit already checked in is a success that takes no payment (alreadyCheckedIn: true). A payment is an INVOICE, PAID: it names the services it is for (`lines`, required), the server prices them, issues an invoice (not linked to the visit through `invoices.appointmentId`, which belongs to the doctor’s estimate) and pays it in the same transaction as the check-in, so the fee is income and nothing lands on Patient Deposits. `amount` is a check value: it must equal what the services come to, tax included.',
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
@@ -1915,12 +2331,26 @@ export const openapiSpec = {
                 properties: {
                   payment: {
                     type: 'object',
-                    required: ['amount', 'method'],
+                    required: ['amount', 'method', 'lines'],
                     properties: {
-                      amount: { type: 'number', description: 'Integer cents' },
+                      amount: {
+                        type: 'number',
+                        description:
+                          'Integer cents: the total the cashier saw. Must equal the priced total (tax included).',
+                      },
                       method: { type: 'string' },
+                      lines: {
+                        type: 'array',
+                        minItems: 1,
+                        maxItems: 50,
+                        items: { $ref: '#/components/schemas/ServiceLineInput' },
+                      },
                       description: { type: 'string' },
-                      treatments: { type: 'array', items: {} },
+                      treatments: {
+                        type: 'array',
+                        items: {},
+                        description: 'Ignored: built from the invoice lines.',
+                      },
                       sendNotification: { type: 'boolean' },
                     },
                   },
@@ -1935,17 +2365,33 @@ export const openapiSpec = {
         responses: {
           '200': {
             description:
-              '{ appointment, payment, alreadyCheckedIn } plus smsError if the receipt SMS failed',
+              '{ appointment, payment, invoice ({ id, invoiceNumber, status, total, balance }, null when no payment was taken), alreadyCheckedIn } plus smsError if the receipt SMS failed',
           },
           '400': {
             description:
-              'CHECKIN_PAYMENT_MODE_REQUIRED, CHECKIN_PAYMENT_REJECTED or OVERRIDE_REASON_REQUIRED',
+              'A malformed body answers `{ error, issues }`: `error` is the FIRST problem in the validator’s own words (it can be "Invalid UUID" or "Too small: expected number to be >0") and `issues` lists them all; CHECKIN_PAYMENT_MODE_REQUIRED appears only when the rule "give exactly one of payment, noPaymentReason or paymentRecordedElsewhere" is the first problem (in practice, the only one). Otherwise CHECKIN_PAYMENT_NEEDS_SERVICES (a payment with no `lines`), CHECKIN_PAYMENT_REJECTED (the ledger refused it, or `amount` does not equal what the services come to: the sentence names both figures) or OVERRIDE_REASON_REQUIRED',
           },
           '403': {
             description:
               'No appointments:update (or payments:create when taking a payment), or APPOINTMENT_PAST_LOCKED',
           },
           '409': { description: 'APPOINTMENT_TERMINAL or APPOINTMENT_INVALID_TRANSITION' },
+        },
+      },
+    },
+    '/api/appointment-workflow/{id}/paid-total': {
+      get: {
+        tags: ['Appointments'],
+        summary: 'What was received for a visit',
+        description:
+          'The visit’s posted, incoming, non-wallet payments, in pesewas: the figure the day’s lists (`GET /api/worklist/doctor` and `/reception`, not documented here) report on each row as `visitPaidTotal`, which is `null` there — never 0 — for a caller who lacks payments:read. Read-only. Needs payments:read, from the clinic portal.',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': { description: '{ data: { paidTotal: number } }' },
+          '403': { description: 'Lacks payments:read, or not the clinic portal' },
+          '404': { description: 'Not a visit id' },
         },
       },
     },
@@ -2027,7 +2473,12 @@ export const openapiSpec = {
           { name: 'activeOnly', in: 'query', schema: { type: 'boolean' } },
           { name: 'q', in: 'query', schema: { type: 'string' } },
         ],
-        responses: { '200': { description: 'Service list' } },
+        responses: {
+          '200': {
+            description:
+              'Service list. Every row carries `taxRatePct`: the percent the service is billed tax at, worked out with the invoice’s own rule (the sum of its stacked taxes, else the blended standard rate for a standard-rated service, else 0), so a screen can preview the tax-inclusive total a payment for services must equal.',
+          },
+        },
       },
       post: {
         tags: ['Services'],
@@ -2044,6 +2495,14 @@ export const openapiSpec = {
                   name: { type: 'string' },
                   amount: { type: 'number' },
                   isActive: { type: 'boolean' },
+                  earnsCommission: {
+                    type: 'boolean',
+                    description:
+                      '"Pays doctor commission". Whether a line for the service pays its doctor commission; ' +
+                      'when off the doctor stays on the line at rate 0. On unless given, and off for an ' +
+                      'X-ray or lab service (which earn nothing whichever way it is set). 400 when not ' +
+                      'true or false. Also accepted by PATCH (a non-admin’s edit is reviewed).',
+                  },
                   additionalUnitPrice: {
                     type: 'integer',
                     minimum: 0,
@@ -2051,12 +2510,22 @@ export const openapiSpec = {
                     description:
                       'Pesewas for each unit after the first, applied while the application type has additionalUnitPriceEnabled. 400 when not a whole number of 0 or more.',
                   },
+                  xrayTypeId: {
+                    type: 'string',
+                    format: 'uuid',
+                    nullable: true,
+                    description:
+                      'The X-ray type an X-ray service prices: an X-ray saved for a patient is charged the price of the one active X-ray service linked to its type. A type has one price, so a service that would be the second active one for the type is refused with 409 and a sentence (also on PATCH, on approving a change request and on restoring a retired service). Active means switched on and approved; a pending change request does not count.',
+                  },
                 },
               },
             },
           },
         },
-        responses: { '201': { description: 'Service created' } },
+        responses: {
+          '201': { description: 'Service created' },
+          '409': { description: 'Another active X-ray service already prices that X-ray type' },
+        },
       },
     },
     '/api/services/{id}': {
@@ -2078,7 +2547,10 @@ export const openapiSpec = {
           required: true,
           content: { 'application/json': { schema: { type: 'object' } } },
         },
-        responses: { '200': { description: 'Updated service or pending review (202)' } },
+        responses: {
+          '200': { description: 'Updated service or pending review (202)' },
+          '409': { description: 'Another active X-ray service already prices that X-ray type' },
+        },
       },
     },
     '/api/services/{id}/doctors': {
@@ -2273,12 +2745,21 @@ export const openapiSpec = {
               schema: {
                 type: 'object',
                 required: ['name', 'messageTemplate'],
-                properties: { name: { type: 'string' }, messageTemplate: { type: 'string' } },
+                properties: {
+                  name: { type: 'string' },
+                  messageTemplate: { type: 'string', maxLength: 1000 },
+                },
               },
             },
           },
         },
-        responses: { '201': { description: 'Template created' } },
+        responses: {
+          '201': { description: 'Template created' },
+          '400': {
+            description:
+              'name or messageTemplate missing, or messageTemplate over 1000 characters (a sentence)',
+          },
+        },
       },
     },
     '/api/reminder-templates/{id}': {
@@ -2296,22 +2777,121 @@ export const openapiSpec = {
                 type: 'object',
                 properties: {
                   name: { type: 'string' },
-                  messageTemplate: { type: 'string' },
+                  messageTemplate: { type: 'string', maxLength: 1000 },
                   isActive: { type: 'boolean' },
+                  adminOnly: { type: 'boolean' },
                 },
               },
             },
           },
         },
-        responses: { '200': { description: 'Updated template' } },
+        responses: {
+          '200': { description: 'Updated template' },
+          '400': {
+            description:
+              "messageTemplate over 1000 characters, or a CHANGED text with a placeholder its senders cannot fill: the key's own sender, or — when a reminder stage (active or not) uses the template — the free-form set only. A sentence that names them, as typed. A rename, an on/off switch or the stored text sent back unchanged is never refused.",
+          },
+          '404': { description: 'No such template (when messageTemplate is sent)' },
+        },
       },
       delete: {
         tags: ['Communications'],
         summary: 'Delete reminder template',
+        description:
+          'Under a lock on the template row. A system template (it has a key) is refused, and so is a template a reminder stage still uses, active or not.',
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
-        responses: { '200': { description: 'Deleted' } },
+        responses: {
+          '200': { description: 'Deleted' },
+          '400': { description: 'A system template: edit it instead of deleting (a sentence)' },
+          '409': {
+            description:
+              '`TEMPLATE_IN_USE`: a reminder stage uses this template. A sentence that says to choose another template for that stage first; nothing is deleted.',
+          },
+        },
+      },
+    },
+    '/api/appointment-type-reminders/{appointmentTypeId}': {
+      get: {
+        tags: ['Communications'],
+        summary: 'Reminder stages of one appointment type, or of every type (default)',
+        parameters: [
+          {
+            name: 'appointmentTypeId',
+            in: 'path',
+            required: true,
+            description: '`default` (the stages every type falls back to) or a type id',
+            schema: { type: 'string' },
+          },
+        ],
+        responses: {
+          '200': { description: 'Stages, each with its template' },
+          '400': { description: 'Not default and not a uuid' },
+        },
+      },
+      put: {
+        tags: ['Communications'],
+        summary: 'Save the reminder stages of one appointment type (or of default)',
+        description:
+          'The list sent is the list the type ends up with, written by difference under one lock per type: a stage with the same trigger, hours and template keeps its id (and its already-reminded record) and only its on/off switch can change; a stage left out is deleted; a new one is added. Two saves of one type take turns.',
+        parameters: [
+          {
+            name: 'appointmentTypeId',
+            in: 'path',
+            required: true,
+            description: '`default` or a type id',
+            schema: { type: 'string' },
+          },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['reminders'],
+                properties: {
+                  reminders: {
+                    type: 'array',
+                    maxItems: 24,
+                    items: {
+                      type: 'object',
+                      required: ['triggerType', 'templateId'],
+                      properties: {
+                        triggerType: { type: 'string', enum: ['on_booking', 'before_appointment'] },
+                        offsetHours: {
+                          type: 'integer',
+                          nullable: true,
+                          minimum: 1,
+                          maximum: 720,
+                          description:
+                            'Whole hours before the appointment (1 to 720) for before_appointment; null for on_booking',
+                        },
+                        templateId: { type: 'string', format: 'uuid' },
+                        isActive: {
+                          type: 'boolean',
+                          description: 'Kept as sent; a stage that says nothing is on',
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Saved' },
+          '400': {
+            description:
+              'A plain sentence, before anything is written: a malformed id or body; hours that are not a whole number from 1 to 720 on a before_appointment stage (or any hours on an on_booking one); more than 24 stages; two stages with the same trigger, hours and template; a template that does not exist; or a NEW or changed stage on a template whose text a reminder cannot fill (it fills only the free-form set) — a sentence naming the template and the placeholders. A stage identical to one already stored is not refused for its template.',
+          },
+          '409': {
+            description:
+              'Another save of the same stage landed first (code STAGES_CHANGED); nothing of this one was kept. Reload and save again.',
+          },
+        },
       },
     },
     // ── Patient Media ──────────────────────────────────────────────────────────
@@ -2678,6 +3258,8 @@ export const openapiSpec = {
       patch: {
         tags: ['Finance'],
         summary: 'Update reconciliation record',
+        description:
+          "A body with `insurerPaidAmount` records what the insurer paid: it sets `reconciledAt`, posts the payment and writes off any shortfall, and releases the claim's wallet credit for a refund (credit from a claim the insurer has not paid is held back until then). It is Administrator-only: anyone else is answered 403 `ADMINISTRATOR_ONLY` before the entry is read (`0` and `null` record a payment too, so they are refused like any other figure). A body with only `notes` is open to every `insurance:update` holder. While Insurance is switched off in Module Visibility, anyone but an Administrator is answered 403 `MODULE_SWITCHED_OFF` first.",
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
@@ -2692,7 +3274,13 @@ export const openapiSpec = {
             },
           },
         },
-        responses: { '200': { description: 'Updated record' } },
+        responses: {
+          '200': { description: 'Updated record' },
+          '403': {
+            description:
+              'No insurance:update, `MODULE_SWITCHED_OFF` (Insurance is switched off and the caller is not an Administrator), or `ADMINISTRATOR_ONLY` (a body with `insurerPaidAmount`, for anyone but an Administrator)',
+          },
+        },
       },
       delete: {
         tags: ['Finance'],
@@ -2989,7 +3577,12 @@ export const openapiSpec = {
       get: {
         tags: ['Services'],
         summary: 'Lab service catalog (all vendors × services)',
-        responses: { '200': { description: 'Full catalog' } },
+        responses: {
+          '200': {
+            description:
+              'Full catalog. Each vendor offering carries `regularCost` (what the lab charges the clinic, per unit) and `clinicPrice` (the offering’s “Price to patient”, per unit, or null when none is set): a new internal lab case starts at the clinic price × its units.',
+          },
+        },
       },
     },
     '/api/labs/base-services': {
@@ -3139,8 +3732,13 @@ export const openapiSpec = {
     '/api/labs/cases/expense-ready': {
       get: {
         tags: ['Services'],
-        summary: 'Lab cases ready for expense creation',
-        responses: { '200': { description: 'Cases with receivedAt set, no expense yet' } },
+        summary: 'Lab bills still to pay',
+        responses: {
+          '200': {
+            description:
+              'Cases that cost something, are not cancelled and have no payment recorded yet (no expense), oldest first. Their cost is already booked; paying one is POST /api/labs/cases/{id}/clear-expense',
+          },
+        },
       },
     },
     '/api/labs/cases/{id}': {
@@ -3176,7 +3774,7 @@ export const openapiSpec = {
     '/api/labs/cases/{id}/clear-expense': {
       post: {
         tags: ['Services'],
-        summary: 'Mark lab case expense as cleared',
+        summary: 'Pay the lab for a case (records the expense and settles the booked cost)',
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
@@ -3541,25 +4139,28 @@ export const openapiSpec = {
       post: {
         tags: ['Communications'],
         summary: 'Send payment reminder SMS',
+        description:
+          'Names the patient; the server reads the name, the number to text (the guardian, for a child) and the overdue amount itself. Refused with 409 when nothing is outstanding and with 429 (code COOLDOWN) inside the cooldown window.',
         requestBody: {
           required: true,
           content: {
             'application/json': {
               schema: {
                 type: 'object',
-                required: ['patientName', 'patientPhone', 'amountDue'],
+                required: ['patientId'],
                 properties: {
-                  patientName: { type: 'string' },
-                  patientPhone: { type: 'string' },
-                  amountDue: { type: 'number' },
-                  isChild: { type: 'boolean' },
-                  guardianPhone: { type: 'string' },
+                  patientId: { type: 'string', format: 'uuid' },
                 },
               },
             },
           },
         },
-        responses: { '200': { description: 'Reminder sent' } },
+        responses: {
+          '200': { description: 'Reminder sent' },
+          '400': { description: 'No patientId, or the patient has no phone number' },
+          '409': { description: 'Nothing is outstanding (code NOTHING_OUTSTANDING)' },
+          '429': { description: 'A reminder was already sent inside the window (code COOLDOWN)' },
+        },
       },
     },
     // ── Scheduled Reminders ────────────────────────────────────────────────────
@@ -3751,7 +4352,7 @@ export const openapiSpec = {
         description:
           'With a `password` (internal specialists) the doctor login and the specialist are ONE write: if any part fails nothing is kept and the same request can be retried. ' +
           'The e-mail is stored lower-case (Better Auth looks logins up that way). The login must change the admin-set password before doing anything else. ' +
-          '`userId` links an existing login instead: it must exist (400) and not already belong to another specialist (409).',
+          '`userId` links an existing login instead: it must exist (400), be one the caller may manage (`canManageLoginOf`: an Administrator any; anyone else only Staff, Receptionist, Lab Technician or no role — 403 `ADMINISTRATOR_ONLY`), and not already belong to another specialist (409).',
         requestBody: {
           required: true,
           content: {
@@ -3782,8 +4383,11 @@ export const openapiSpec = {
         responses: {
           '201': { description: 'Specialist created' },
           '400': {
+            description: `Missing name, a password the password rule refuses (at least ${MIN_PASSWORD_LENGTH} characters, no word that is easy to guess, not the e-mail address), e-mail missing or invalid for a login, a commission/withholding rate outside 0–100, or an unknown \`userId\``,
+          },
+          '403': {
             description:
-              'Missing name, password under 10 characters, e-mail missing or invalid for a login, a commission/withholding rate outside 0–100, or an unknown `userId`',
+              'No specialists:create, or `ADMINISTRATOR_ONLY`: `userId` is a login only an Administrator may manage',
           },
           '409': {
             description:
@@ -3805,6 +4409,8 @@ export const openapiSpec = {
       get: {
         tags: ['Staff'],
         summary: 'Get specialist',
+        description:
+          'Also carries `signInEmail` and `statusRefusal`: for a specialist with a login, the sentence a deactivation (or reactivation) would be refused with for THIS caller — their own account, or a login only an Administrator may manage — or null. The page writes it beside a disabled button.',
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
@@ -3815,7 +4421,9 @@ export const openapiSpec = {
         summary: 'Update specialist',
         description:
           '`specialistType` cannot be changed (400 `SPECIALIST_TYPE_LOCKED`) — use `POST /api/specialists/{id}/grant-login` to make an external specialist internal. ' +
-          'Setting `isActive` deactivates/reactivates the specialist and suspends/restores their login; deactivating also requires `specialists:delete`.',
+          '`registrationNumber` is the doctor’s registration number, printed on their prescriptions: text, trimmed, at most 60 characters (400 otherwise); an empty text or null clears it (stored as NULL). It is a profile field: it needs `specialists:update` and follows none of the login rules. ' +
+          'Setting `isActive` deactivates/reactivates the specialist and suspends/restores their login; deactivating also requires `specialists:delete`. For a specialist with a login a change of `isActive` follows the two rules the staff routes apply, checked before anything is written: nobody deactivates their own account (400 `OWN_ACCOUNT`), and a login only an Administrator may manage is theirs to suspend or restore (403 `ADMINISTRATOR_ONLY`; `canManageLoginOf`). ' +
+          'A change of `isActive` answers `login` beside `data`, as the staff routes do: `{ state: none | suspended | open, changed, heldBy: staff-record | specialist | other | null }`. After a reactivation `suspended` means the person still cannot sign in (their staff record is inactive, or the login was closed for another reason such as offboarding) and `heldBy` says whose the closing is, so the screen can say so instead of "reactivated". There is no `login` when the status did not change.',
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
@@ -3823,17 +4431,32 @@ export const openapiSpec = {
           required: true,
           content: { 'application/json': { schema: { type: 'object' } } },
         },
-        responses: { '200': { description: 'Updated specialist' } },
+        responses: {
+          '200': {
+            description:
+              '{ data: the specialist, login?: { state, changed, heldBy } } - `login` only for a change of status',
+          },
+          '400': { description: 'Invalid body, a locked field, or `OWN_ACCOUNT`' },
+          '403': { description: 'Missing permission, or `ADMINISTRATOR_ONLY`' },
+        },
       },
       delete: {
         tags: ['Staff'],
         summary: 'Deactivate specialist',
         description:
-          'Soft-deactivates (the row is kept). Also suspends the linked login and ends its open sessions. Reactivate with `PATCH { isActive: true }`.',
+          'Soft-deactivates (the row is kept). Also suspends the linked login and ends its open sessions. Reactivate with `PATCH { isActive: true }`. Nobody deactivates their own account (400 `OWN_ACCOUNT`), and a login only an Administrator may manage is theirs to suspend (403 `ADMINISTRATOR_ONLY`).',
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
-        responses: { '200': { description: 'Deactivated specialist' } },
+        responses: {
+          '200': {
+            description:
+              '{ data: the deactivated specialist, login: { state, changed, heldBy } }, as PATCH answers it',
+          },
+          '400': { description: '`OWN_ACCOUNT`: nobody deactivates their own account' },
+          '403': { description: 'No specialists:delete, or `ADMINISTRATOR_ONLY`' },
+          '404': { description: 'No such specialist' },
+        },
       },
     },
     '/api/specialists/{id}/grant-login': {
@@ -3856,7 +4479,13 @@ export const openapiSpec = {
                 required: ['email', 'password'],
                 properties: {
                   email: { type: 'string', format: 'email' },
-                  password: { type: 'string', minLength: 10 },
+                  password: {
+                    type: 'string',
+                    minLength: MIN_PASSWORD_LENGTH,
+                    maxLength: MAX_PASSWORD_LENGTH,
+                    description:
+                      'Must meet the password rule: no word that is easy to guess, and not the e-mail address.',
+                  },
                   portalAccess: { type: 'boolean', default: true },
                 },
               },
@@ -4013,7 +4642,8 @@ export const openapiSpec = {
     '/api/wallet/patient/{patientId}/credit': {
       post: {
         tags: ['Finance'],
-        summary: 'Credit patient wallet',
+        summary:
+          'Credit patient wallet (Administrator only; writes wallet rows only, no journal entry)',
         parameters: [
           {
             name: 'patientId',
@@ -4029,12 +4659,26 @@ export const openapiSpec = {
               schema: {
                 type: 'object',
                 required: ['amount'],
-                properties: { amount: { type: 'number' }, description: { type: 'string' } },
+                properties: {
+                  amount: {
+                    type: 'integer',
+                    minimum: 1,
+                    maximum: 2147483647,
+                    description: 'Whole pesewas',
+                  },
+                  description: { type: 'string' },
+                },
               },
             },
           },
         },
-        responses: { '200': { description: '{ wallet, transaction }' } },
+        responses: {
+          '200': { description: '{ wallet, transaction }' },
+          '400': { description: 'amount is not a whole number of pesewas from 1 to 2147483647' },
+          '403': {
+            description: 'No payments:create, or not an Administrator (`ADMINISTRATOR_ONLY`)',
+          },
+        },
       },
     },
     '/api/wallet/patient/{patientId}/allocate': {
@@ -4151,7 +4795,12 @@ export const openapiSpec = {
             },
           },
         },
-        responses: { '201': { description: 'X-ray created' } },
+        responses: {
+          '201': {
+            description:
+              'X-ray created. Beside `data`, `charge` says what was charged for it, or why nothing was: { charged, kind: invoice | direct | skipped, invoiceId?, invoiceNumber?, amount? (pesewas), reason? }, or null when the charge itself failed.',
+          },
+        },
       },
     },
     '/api/xrays/patient/{patientId}': {
@@ -5153,16 +5802,41 @@ export const openapiSpec = {
       post: {
         tags: ['Analytics'],
         summary: 'Create daily clinical report',
+        description:
+          "The day's payments total is the books' figure (money received: incoming, posted, not paid from the patient's credit, counted on its payment day), never the one sent. `balances` is what the cashier counted per payment method, in pesewas; it must add up to what should be in the till (payments received - refunds paid out to patients - the day's expenses), or the answer is 409 and nothing is written. An overspent day (a deficit) sends `balances: []`.",
         requestBody: {
           required: true,
           content: {
             'application/json': {
               schema: {
                 type: 'object',
+                required: [
+                  'checkedInCount',
+                  'newPatientsCount',
+                  'totalPayments',
+                  'totalExpenses',
+                  'balances',
+                ],
                 properties: {
                   reportDate: { type: 'string', format: 'date' },
+                  checkedInCount: { type: 'integer' },
+                  newPatientsCount: { type: 'integer' },
+                  totalPayments: {
+                    type: 'integer',
+                    description: "Advisory only: the server works the day's total out itself.",
+                  },
+                  totalExpenses: { type: 'integer' },
+                  balances: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['method', 'amount'],
+                      properties: { method: { type: 'string' }, amount: { type: 'integer' } },
+                    },
+                  },
                   inventoryUsed: { type: 'array', items: { type: 'object' } },
                   productsSold: { type: 'array', items: { type: 'object' } },
+                  restockedItems: { type: 'array', items: { type: 'object' } },
                   saleIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
                   expenseIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
                 },
@@ -5170,7 +5844,70 @@ export const openapiSpec = {
             },
           },
         },
-        responses: { '201': { description: 'Report created' } },
+        responses: {
+          '201': { description: 'Report created' },
+          '409': {
+            description:
+              "A report for this date already exists, or the counted balances do not add up to the books' figures (a payment was recorded while the form was open): reload the figures",
+          },
+        },
+      },
+    },
+    '/api/reports/daily-payments': {
+      get: {
+        tags: ['Analytics'],
+        summary: "The day's money received, for the daily report and the report detail page",
+        description:
+          'Totals for a caller with reports:create or reports:read; the rows (patient, method label, amount, time) only for a caller with payments:read, otherwise `payments` is [] and `paymentsHidden` is true. All amounts are pesewas. `refundsTotal` is what was paid back to patients out of the till that day: it is not received, but it lowers what should be in the till.',
+        parameters: [
+          {
+            name: 'date',
+            in: 'query',
+            required: true,
+            schema: { type: 'string', format: 'date', example: '2026-11-10' },
+          },
+        ],
+        responses: {
+          '200': {
+            description: "The day's figures",
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    success: { type: 'boolean' },
+                    data: {
+                      type: 'object',
+                      properties: {
+                        totalPayments: { type: 'integer' },
+                        paymentCount: { type: 'integer' },
+                        refundsTotal: { type: 'integer' },
+                        refundCount: { type: 'integer' },
+                        paymentsHidden: { type: 'boolean' },
+                        payments: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            properties: {
+                              id: { type: 'string', format: 'uuid' },
+                              patientName: { type: 'string', nullable: true },
+                              methodLabel: { type: 'string' },
+                              amount: { type: 'integer' },
+                              at: { type: 'string', format: 'date-time' },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': {
+            description: 'date is missing, not written YYYY-MM-DD, or not a day of the calendar',
+          },
+        },
       },
     },
     // ── Reports Injection ──────────────────────────────────────────────────────

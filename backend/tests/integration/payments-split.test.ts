@@ -18,9 +18,10 @@
 import { Hono } from 'hono'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
+import { isLocalDatabaseUrl } from '../_local-db'
 
 const RAW_DB_URL = process.env.DATABASE_URL ?? ''
-const IS_LOCAL = /@(localhost|127\.0\.0\.1|host\.docker\.internal)([:/]|$)/.test(RAW_DB_URL)
+const IS_LOCAL = isLocalDatabaseUrl(RAW_DB_URL)
 const skip = !IS_LOCAL
 
 vi.mock('../../src/config/env', () => ({
@@ -53,14 +54,28 @@ vi.mock('../../src/lib/logger', () => ({
 
 import { asc, eq, sql } from 'drizzle-orm'
 import { type DB, getDb } from '../../src/db'
-import { patients, payments } from '../../src/db/schema'
+import {
+  invoices,
+  patients,
+  paymentAllocations,
+  payments,
+  walletTransactions,
+} from '../../src/db/schema'
 import { createAuditLog } from '../../src/lib/audit'
 import { issueInvoice } from '../../src/lib/invoice-service'
 import { logError } from '../../src/lib/logger'
 import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
 import { sendSMS } from '../../src/lib/sms'
 import { paymentsApp } from '../../src/routes/payments'
-import { accountIdByCode, makeDraftInvoice, sweepLeakedFixtures } from './_fixtures'
+import {
+  accountIdByCode,
+  type CatalogService,
+  deleteCatalogServices,
+  makeCatalogService,
+  makeDraftInvoice,
+  sweepLeakedCatalogServices,
+  sweepLeakedFixtures,
+} from './_fixtures'
 
 const TAG = `split-${Date.now()}`
 const PHONE = '0240000062'
@@ -75,10 +90,18 @@ interface PaymentRow {
 interface PostBody {
   success?: boolean
   error?: string
+  code?: string
   smsError?: string
   data?: PaymentRow
   payments?: PaymentRow[]
   paymentGroupId?: string | null
+  invoice?: {
+    id: string
+    invoiceNumber: string
+    status: string
+    total: number
+    balance: number
+  }
 }
 
 let db: DB
@@ -434,6 +457,251 @@ describe.skipIf(skip)('G03 — POST /api/payments with sources (local Postgres)'
       expect(stored.find((p) => p.id === cash.id)?.status).toBe('posted')
       // The group stays, so the receipt can still show both and say which was reversed.
       expect(stored.every((p) => p.paymentGroupId === body?.paymentGroupId)).toBe(true)
+    })
+  })
+
+  // Task 8.1 (P2-15): a payment that names the services it is for (`lines`) is an invoice, paid. The
+  // server prices the lines, issues the invoice and pays it in ONE transaction, so the fee is income
+  // (DR cash / CR 1200 after DR 1200 / CR revenue) and none of it lands on 2200 Patient Deposits.
+  describe('Task 8.1 — a payment for services (lines) is an invoice, paid', () => {
+    let service: CatalogService
+    const LINES = () => [{ serviceId: service.serviceId }]
+
+    beforeAll(async () => {
+      await sweepLeakedCatalogServices(db)
+      // 500.00: the two methods of TWO_METHODS come to exactly this.
+      service = await makeCatalogService(db, { userId: adminUserId, amount: 50000 })
+    })
+    afterAll(async () => {
+      if (!skip && db && service) await deleteCatalogServices(db, [service])
+    })
+
+    const invoicesOfPatient = () =>
+      db.select().from(invoices).where(eq(invoices.patientId, patientId))
+    const entryCount = async () =>
+      Number(
+        (await db.execute<{ n: string }>(sql`SELECT count(*) AS n FROM journal_entries`)).rows[0].n
+      )
+
+    describe('POST /api/payments with lines + sources → an invoice and a group; a mismatch, or a refused second method, → 400 and zero invoices and zero journal entries kept', () => {
+      it('two methods that add up to the services → one paid invoice, one group, nothing on the deposit', async () => {
+        const { status, body } = await pay({
+          lines: LINES(),
+          sources: TWO_METHODS,
+          sendNotification: true,
+          // What the old sheet also sent: the server builds the stored itemisation itself.
+          treatments: [{ treatmentId: 'ignored', name: 'Ignored', amount: 1 }],
+        })
+
+        expect(status, JSON.stringify(body)).toBe(200)
+        expect(body?.payments).toHaveLength(2)
+        expect(body?.paymentGroupId).toBeTruthy()
+        const [invoice] = await invoicesOfPatient()
+        expect(invoice).toMatchObject({
+          status: 'paid',
+          type: 'one_time',
+          total: 50000,
+          paidAmount: 50000,
+          balance: 0,
+          appointmentId: null,
+          description: null,
+        })
+        // The answer names it.
+        expect(body?.invoice).toEqual({
+          id: invoice.id,
+          invoiceNumber: invoice.invoiceNumber,
+          status: 'paid',
+          total: 50000,
+          balance: 0,
+        })
+
+        // Each method pays its part of the invoice: nothing is left over as credit.
+        const stored = await paymentsOfPatient()
+        expect(
+          stored.map((p) => [p.method, Number(p.allocatedAmount), Number(p.unallocatedAmount)])
+        ).toEqual([
+          ['cash', 30000, 0],
+          ['card', 20000, 0],
+        ])
+        const allocations = await db
+          .select()
+          .from(paymentAllocations)
+          .where(eq(paymentAllocations.targetId, invoice.id))
+        expect(allocations.map((a) => a.amount).sort()).toEqual([20000, 30000])
+        expect(
+          await db
+            .select()
+            .from(walletTransactions)
+            .where(eq(walletTransactions.patientId, patientId))
+        ).toHaveLength(0)
+
+        // What the payment was for comes from the invoice's own lines, once.
+        expect(stored[0].treatments).toEqual([
+          { treatmentId: service.serviceId, name: service.name, amount: 50000 },
+        ])
+        expect(stored[1].treatments).toEqual([])
+
+        // One text for the whole payment, with the server's total; one audit entry naming the invoice.
+        expect(sendSMS).toHaveBeenCalledTimes(1)
+        expect(vi.mocked(sendSMS).mock.calls[0][0][0].message).toContain('GHS 500.00')
+        expect(createAuditLog).toHaveBeenCalledTimes(1)
+        const entry = vi.mocked(createAuditLog).mock.calls[0][1] as unknown as {
+          changes: { invoiceId: string; total: number }
+        }
+        expect(entry.changes.invoiceId).toBe(invoice.id)
+        expect(entry.changes.total).toBe(50000)
+      })
+
+      it('the one-method shape takes lines too', async () => {
+        const { status, body } = await pay({ lines: LINES(), amount: 50000, method: 'cash' })
+
+        expect(status, JSON.stringify(body)).toBe(200)
+        expect(body?.paymentGroupId).toBeNull()
+        expect(body?.payments).toHaveLength(1)
+        expect(body?.invoice).toMatchObject({ status: 'paid', total: 50000, balance: 0 })
+      })
+
+      it('a top-level externalReference is kept beside sources and lines: a method that names none carries it, one that names its own keeps it', async () => {
+        const { status, body } = await pay({
+          lines: LINES(),
+          sources: [
+            { method: 'cash', amount: 30000 },
+            { method: 'card', amount: 20000, externalReference: 'SLIP-2' },
+          ],
+          externalReference: 'REF-1',
+        })
+
+        expect(status, JSON.stringify(body)).toBe(200)
+        const stored = await paymentsOfPatient()
+        expect(stored.map((p) => [p.method, p.externalReference])).toEqual([
+          ['cash', 'REF-1'],
+          ['card', 'SLIP-2'],
+        ])
+      })
+
+      it('a total that does not match the services → 400 naming both figures, nothing kept', async () => {
+        const entriesBefore = await entryCount()
+
+        const { status, body } = await pay({
+          lines: LINES(),
+          sources: [{ method: 'cash', amount: 40000 }],
+        })
+
+        expect(status, JSON.stringify(body)).toBe(400)
+        expect(body?.error).toBe(
+          'The services come to GHS 500.00 (tax included); the payment methods add up to GHS 400.00'
+        )
+        expect(await invoicesOfPatient()).toHaveLength(0)
+        expect(await paymentsOfPatient()).toHaveLength(0)
+        expect(await entryCount()).toBe(entriesBefore)
+        expect(sendSMS).not.toHaveBeenCalled()
+      })
+
+      it('a refused second method → 400 and the invoice, the first payment and their entries are not kept', async () => {
+        const entriesBefore = await entryCount()
+
+        // Cash is taken and posted first; the second method is one nobody has set up.
+        const { status, body } = await pay({
+          lines: LINES(),
+          sources: [
+            { method: 'cash', amount: 30000 },
+            { method: 'banana', amount: 20000 },
+          ],
+        })
+
+        expect(status, JSON.stringify(body)).toBe(400)
+        expect(body?.error).toBe('unknown payment method "banana"')
+        expect(await invoicesOfPatient()).toHaveLength(0)
+        expect(await paymentsOfPatient()).toHaveLength(0)
+        expect(await entryCount()).toBe(entriesBefore)
+        expect(createAuditLog).not.toHaveBeenCalled()
+      })
+
+      it('a service that cannot be billed → 400 with the reason, nothing kept', async () => {
+        const entriesBefore = await entryCount()
+        const retired = await makeCatalogService(db, {
+          userId: adminUserId,
+          amount: 50000,
+          isActive: false,
+        })
+        try {
+          const { status, body } = await pay({
+            lines: [{ serviceId: retired.serviceId }],
+            sources: [{ method: 'cash', amount: 50000 }],
+          })
+
+          expect(status, JSON.stringify(body)).toBe(400)
+          expect(body?.error).toBe(`service "${retired.name}" is not active`)
+          expect(await invoicesOfPatient()).toHaveLength(0)
+          expect(await entryCount()).toBe(entriesBefore)
+        } finally {
+          await deleteCatalogServices(db, [retired])
+        }
+      })
+    })
+
+    it('lines together with invoiceId → 400', async () => {
+      const anInvoice = '00000000-0000-0000-0000-000000000000'
+      for (const extra of [{ invoiceId: anInvoice }, { paymentPlanId: anInvoice }]) {
+        const { status, body } = await pay({
+          lines: LINES(),
+          sources: [{ method: 'cash', amount: 50000 }],
+          ...extra,
+        })
+
+        expect(status, JSON.stringify(body)).toBe(400)
+        expect(body?.error).toMatch(/services .*or an invoice or plan/)
+      }
+      expect(await invoicesOfPatient()).toHaveLength(0)
+      expect(await paymentsOfPatient()).toHaveLength(0)
+    })
+
+    it.each([
+      [
+        'no services in the list',
+        () => ({ lines: [], sources: [{ method: 'cash', amount: 100 }] }),
+        /needs at least one service/,
+      ],
+      [
+        'a line with no service',
+        () => ({ lines: [{ quantity: 1 }], sources: [{ method: 'cash', amount: 100 }] }),
+        /string|UUID/,
+      ],
+      [
+        'a negative surcharge',
+        () => ({
+          lines: [{ serviceId: service.serviceId, surcharge: { type: 'amount', value: -5 } }],
+          sources: [{ method: 'cash', amount: 100 }],
+        }),
+        /cannot be negative/,
+      ],
+      [
+        // The invoice-number lock is held, with the rest of the transaction, while every line is priced.
+        'more than 50 services',
+        () => ({
+          lines: Array.from({ length: 51 }, () => ({ serviceId: service.serviceId })),
+          sources: [{ method: 'cash', amount: 100 }],
+        }),
+        /at most 50 services/,
+      ],
+    ])('refuses %s with a 400 and records nothing', async (_what, makeExtra, sentence) => {
+      const { status, body } = await pay(makeExtra())
+
+      expect(status, JSON.stringify(body)).toBe(400)
+      expect(body?.error).toMatch(sentence)
+      expect(await invoicesOfPatient()).toHaveLength(0)
+      expect(await paymentsOfPatient()).toHaveLength(0)
+    })
+
+    it('a body with no lines behaves as before: a deposit, no invoice', async () => {
+      // The old bundle (or a caller that is only taking a deposit) names no services.
+      const { status, body } = await pay({ amount: 5000, method: 'cash' })
+
+      expect(status, JSON.stringify(body)).toBe(200)
+      expect(body?.invoice).toBeUndefined()
+      expect(await invoicesOfPatient()).toHaveLength(0)
+      const [only] = await paymentsOfPatient()
+      expect(Number(only.unallocatedAmount)).toBe(5000)
     })
   })
 })

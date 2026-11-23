@@ -1,3 +1,10 @@
+import {
+  checkPasswordPolicy,
+  PASSWORD_RULE_HINT,
+  RESET_CODE_NOTE,
+  RESET_CODE_RESEND_LABEL,
+  RESET_CODE_RESENT,
+} from '@denel/utils'
 import { Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -16,10 +23,11 @@ const COPY: Record<Step, { title: string; description?: string }> = {
     title: 'Reset your password',
     description: "We'll text a 6-digit code to the phone number on your account.",
   },
-  otp: { title: 'Enter the code' },
+  // Not "we sent a code": a number that is not on an active account is sent nothing (UX-34).
+  otp: { title: 'Enter the code', description: RESET_CODE_NOTE },
   reset: {
     title: 'Choose a new password',
-    description: 'Use at least 8 characters.',
+    description: PASSWORD_RULE_HINT,
   },
   success: {
     title: 'Password updated',
@@ -30,7 +38,7 @@ const COPY: Record<Step, { title: string; description?: string }> = {
 function FormError({ message }: { message?: string }) {
   if (!message) return null
   return (
-    <p role="alert" className="text-sm text-destructive">
+    <p role="alert" className="text-sm text-destructive-text">
       {message}
     </p>
   )
@@ -43,6 +51,18 @@ export default function ForgotPasswordPage() {
   const [code, setCode] = useState('')
   const [resetToken, setResetToken] = useState('')
   const [error, setError] = useState<string | undefined>()
+  const [notice, setNotice] = useState('')
+
+  /**
+   * Asks for a code. The first step and "Send the code again" make this one request; a refusal (too
+   * many requests) comes back as the server's own sentence and is shown as the problem.
+   */
+  async function requestCode(): Promise<boolean> {
+    const res = await requestForgotOtp(phone.trim())
+    if (res.success) return true
+    setError(res.error || "That code couldn't be sent. Check the number and try again.")
+    return false
+  }
 
   async function handlePhoneSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -53,12 +73,18 @@ export default function ForgotPasswordPage() {
     }
 
     await submit(async () => {
-      const res = await requestForgotOtp(phone.trim())
-      if (res.success) {
+      if (await requestCode()) {
+        setNotice('')
         setStep('otp')
-      } else {
-        setError(res.error || "That code couldn't be sent. Check the number and try again.")
       }
+    })
+  }
+
+  async function handleResend() {
+    setError(undefined)
+    setNotice('')
+    await submit(async () => {
+      if (await requestCode()) setNotice(RESET_CODE_RESENT)
     })
   }
 
@@ -88,13 +114,15 @@ export default function ForgotPasswordPage() {
     const newPassword = data.get('newPassword') as string
     const confirmPassword = data.get('confirmPassword') as string
 
-    if (newPassword.length < 8) {
-      setError('Use at least 8 characters.')
+    if (newPassword !== confirmPassword) {
+      setError('The two new passwords do not match.')
       return
     }
-
-    if (newPassword !== confirmPassword) {
-      setError("Those passwords don't match.")
+    // The one password rule (P1-16). The server checks it again, against the account's e-mail
+    // address too, and its refusal is shown below in its own words.
+    const policy = checkPasswordPolicy(newPassword)
+    if (!policy.ok) {
+      setError(policy.error)
       return
     }
 
@@ -120,13 +148,7 @@ export default function ForgotPasswordPage() {
   return (
     <AuthLayout
       title={COPY[step].title}
-      description={
-        step === 'otp' ? (
-          <>We sent a 6-digit code to the number ending {phone.slice(-4)}.</>
-        ) : (
-          COPY[step].description
-        )
-      }
+      description={COPY[step].description}
       footer={step === 'phone' || step === 'reset' ? backToSignIn : undefined}
     >
       {step === 'phone' && (
@@ -188,10 +210,23 @@ export default function ForgotPasswordPage() {
               'Verify code'
             )}
           </Button>
+          {/* Always in the page, filled when the code was asked for again, so it is announced. */}
+          <p role="status" className="text-center text-sm text-muted-foreground">
+            {notice}
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleResend()}
+            disabled={isSubmitting}
+            className="w-full text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:opacity-60"
+          >
+            {RESET_CODE_RESEND_LABEL}
+          </button>
           <button
             type="button"
             onClick={() => {
               setError(undefined)
+              setNotice('')
               setStep('phone')
             }}
             className="w-full text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
@@ -208,10 +243,8 @@ export default function ForgotPasswordPage() {
             <PasswordInput
               id="newPassword"
               name="newPassword"
-              placeholder="At least 8 characters"
               autoComplete="new-password"
               required
-              minLength={8}
               autoFocus
             />
           </div>
@@ -222,7 +255,6 @@ export default function ForgotPasswordPage() {
               name="confirmPassword"
               autoComplete="new-password"
               required
-              minLength={8}
             />
           </div>
           <FormError message={error} />

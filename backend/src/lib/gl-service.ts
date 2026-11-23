@@ -59,6 +59,7 @@ export type PostEntryInput = {
     | 'wht_certificate' // admin-v1 §4.4 — WHT cert issued (DR WHT Expense / CR WHT Payable)
     | 'cit_installment' // admin-v1 §4.4 — CIT installment paid (DR CIT Expense / CR Bank)
     | 'asset_disposal' // admin-v1 §4.6 — fixed asset disposed (clear asset + accum dep; gain/loss)
+    | 'lab_case_cost' // Task 8.7 — a lab case's cost accrued at order (DR lab expense / CR 2150 Lab Fees Payable), and its delta entries
   sourceDocId?: string | null
   description?: string | null
   lines: JournalLineInput[]

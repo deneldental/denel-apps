@@ -62,6 +62,7 @@ const BASE_ENV: Record<string, string | undefined> = {
   PORTAL_URL: undefined,
   PATIENT_PORTAL_URL: undefined,
   SMS_REDIRECT_PHONE: undefined,
+  SMS_DEV_SEND_TO_REAL_RECIPIENTS: undefined,
   SMS_STUB_FILE: undefined,
   HUBTEL_CLIENT_ID: undefined,
   HUBTEL_CLIENT_SECRET: undefined,
@@ -231,6 +232,21 @@ describe('F01 — a sensitive message is redacted on every path sendSMS can take
     const { sendSMS } = await loadSms({ SMS_REDIRECT_PHONE: '0200000009' })
     await sendSMS(SENSITIVE)
 
+    expect(sent[0].body.Content).toContain(CODE)
+    expect(state.rows).toEqual([expect.objectContaining({ content: REDACTED })])
+    expect(everythingKept()).not.toContain(CODE)
+  })
+
+  it('switch on: the recipient gets the code, the log keeps only the stand-in', async () => {
+    state.card = CARD
+    const sent = stubHubtel('ok-single')
+    const { sendSMS } = await loadSms({
+      SMS_DEV_SEND_TO_REAL_RECIPIENTS: 'true',
+      SMS_REDIRECT_PHONE: '0200000009',
+    })
+    await sendSMS(SENSITIVE)
+
+    expect(sent[0].body.To).toBe('233240000001')
     expect(sent[0].body.Content).toContain(CODE)
     expect(state.rows).toEqual([expect.objectContaining({ content: REDACTED })])
     expect(everythingKept()).not.toContain(CODE)

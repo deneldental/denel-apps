@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import type { DB } from '../../src/db'
 import {
@@ -40,7 +40,11 @@ import {
   recordCompletion,
   removeCompletion,
 } from '../../src/lib/activity-completions-service'
-import { filterContactable, getContactablePatientIds } from '../../src/lib/comms-consent'
+import {
+  contactablePatientsWhere,
+  filterContactable,
+  getContactablePatientIds,
+} from '../../src/lib/comms-consent'
 import { recordCommsCost } from '../../src/lib/comms-cost'
 import {
   buildComplianceReminderMessage,
@@ -50,7 +54,7 @@ import { runCrmAutoQueue, selectCrmAutoQueueCandidates } from '../../src/lib/crm
 import { buildModuleSummaries } from '../../src/lib/digest'
 import { getOrCreatePeriodFor } from '../../src/lib/period-service'
 import { searchLabCases } from '../../src/routes/labs'
-import { countUnclearedLabExpenses, listDailyReports } from '../../src/routes/reports'
+import { listDailyReports } from '../../src/routes/reports'
 import { resolveCatalogPlanItems } from '../../src/routes/treatment-plans'
 import { normalizeAdaGroup } from '../../src/routes/treatments'
 import { searchXrayRecords } from '../../src/routes/xrays'
@@ -321,56 +325,6 @@ describe.skipIf(noDb)('admin-v1 §6.4 — ADA taxonomy (db)', () => {
   })
 })
 
-// ── §10.4 — server-side lab-expense gate on report submission ─────────────────
-
-describe.skipIf(noDb)('admin-v1 §10.4 — lab-expense gate', () => {
-  it('counts an uncleared expense-ready lab case, and stops counting once cleared', async () => {
-    await withRollback(async (tx) => {
-      const HORIZON = new Date('2099-01-01')
-      const before = await countUnclearedLabExpenses(tx, HORIZON)
-
-      const pid = await makePatient(tx, 'IT Lab Gate')
-      const [vendor] = await tx
-        .insert(labVendors)
-        .values({ name: `IT V ${randomUUID().slice(0, 8)}`, type: 'external' })
-        .returning()
-      const [lc] = await tx
-        .insert(labCases)
-        .values({
-          caseNumber: `LC-${randomUUID().slice(0, 8)}`,
-          serviceName: 'S',
-          patientId: pid,
-          vendorId: vendor.id,
-          status: 'sent',
-          domain: 'external',
-          expenseReadyAt: new Date('2098-01-01'), // ready, uncleared (no externalExpenseId)
-        })
-        .returning()
-
-      expect(await countUnclearedLabExpenses(tx, HORIZON)).toBe(before + 1)
-
-      // recording the expense (externalExpenseId set) clears the gate
-      await tx
-        .update(labCases)
-        .set({ externalExpenseId: randomUUID() })
-        .where(eq(labCases.id, lc.id))
-      expect(await countUnclearedLabExpenses(tx, HORIZON)).toBe(before)
-
-      // a case ready AFTER the horizon does not count
-      await tx.insert(labCases).values({
-        caseNumber: `LC-${randomUUID().slice(0, 8)}`,
-        serviceName: 'S',
-        patientId: pid,
-        vendorId: vendor.id,
-        status: 'sent',
-        domain: 'external',
-        expenseReadyAt: new Date('2099-06-01'),
-      })
-      expect(await countUnclearedLabExpenses(tx, HORIZON)).toBe(before)
-    })
-  })
-})
-
 // ── §18.1 — comms consent (do-not-contact) ───────────────────────────────────
 
 describe.skipIf(noDb)('admin-v1 §18.1 — comms consent', () => {
@@ -407,6 +361,71 @@ describe.skipIf(noDb)('admin-v1 §18.1 — comms consent', () => {
         { patientId: null, phone: 'adhoc' },
       ])
       expect(filtered.map((r) => r.phone).sort()).toEqual(['a', 'adhoc'])
+    })
+  })
+
+  // Task 8.12 (P2-32): an archived patient is left out of every outreach audience too. The choke
+  // point of `POST /api/sms/send` and the scheduler's birthday text is this pair.
+  async function makeArchived(tx: Parameters<Parameters<typeof withRollback>[0]>[0]) {
+    const [p] = await tx
+      .insert(patients)
+      .values({
+        name: `IT Archived ${randomUUID().slice(0, 8)}`,
+        dob: new Date('1990-01-01'),
+        gender: 'other',
+        archived: true,
+      })
+      .returning()
+    return p.id
+  }
+
+  it('getContactablePatientIds and filterContactable drop archived', async () => {
+    await withRollback(async (tx) => {
+      const okId = await makePatient(tx, 'IT Contactable3')
+      const optedId = await makeOptedOut(tx)
+      const archivedId = await makeArchived(tx)
+
+      const set = await getContactablePatientIds(tx, [okId, optedId, archivedId])
+      expect([...set]).toEqual([okId])
+
+      const filtered = await filterContactable(tx, [
+        { patientId: okId, phone: 'a' },
+        { patientId: optedId, phone: 'b' },
+        { patientId: archivedId, phone: 'c' },
+        { patientId: null, phone: 'adhoc' },
+      ])
+      expect(filtered.map((r) => r.phone).sort()).toEqual(['a', 'adhoc'])
+    })
+  })
+
+  // The upcoming-birthdays list (routes/sms.ts) hands the condition to a RELATIONAL query as its
+  // `where`, where Drizzle re-aims every column at the query's own alias: prove it still reads right.
+  it('contactablePatientsWhere works as the where of a relational query', async () => {
+    await withRollback(async (tx) => {
+      const okId = await makePatient(tx, 'IT Contactable4')
+      const optedId = await makeOptedOut(tx)
+      const archivedId = await makeArchived(tx)
+
+      const rows = await tx.query.patients.findMany({
+        columns: { id: true },
+        where: contactablePatientsWhere(),
+      })
+
+      const ids = new Set(rows.map((r) => r.id))
+      expect(ids.has(okId)).toBe(true)
+      expect(ids.has(optedId)).toBe(false)
+      expect(ids.has(archivedId)).toBe(false)
+    })
+  })
+
+  it('a patient who is restored is contactable again at once: nothing was stored when archiving', async () => {
+    await withRollback(async (tx) => {
+      const id = await makeArchived(tx)
+      expect((await getContactablePatientIds(tx, [id])).has(id)).toBe(false)
+
+      await tx.update(patients).set({ archived: false }).where(eq(patients.id, id))
+
+      expect((await getContactablePatientIds(tx, [id])).has(id)).toBe(true)
     })
   })
 })
@@ -751,6 +770,32 @@ describe.skipIf(noDb)('admin-v1 §13.2 — CRM auto-queue', () => {
       expect(byId.get(bday.id)).toBe('birthday')
       expect(byId.get(fu.id)).toBe('followup')
       expect(byId.has(optout.id)).toBe(false)
+    })
+  })
+
+  // Task 8.12 (P2-32): archiving takes a patient out of the birthday and follow-up queue; Restore
+  // puts them back at once.
+  it('leaves out an archived patient, for a birthday and for a follow-up', async () => {
+    await withRollback(async (tx) => {
+      const { bday, fu } = await seed(tx)
+      const ids = [bday.id, fu.id]
+      const picked = async () =>
+        (await selectCrmAutoQueueCandidates(tx, now)).map((c) => c.patientId)
+      expect(await picked()).toEqual(expect.arrayContaining(ids))
+
+      await tx.update(patients).set({ archived: true }).where(inArray(patients.id, ids))
+      const gone = await picked()
+      expect(gone).not.toContain(bday.id)
+      expect(gone).not.toContain(fu.id)
+      await runCrmAutoQueue(tx, now)
+      const queuedRows = await tx
+        .select()
+        .from(scheduledReminders)
+        .where(inArray(scheduledReminders.patientId, ids))
+      expect(queuedRows).toHaveLength(0)
+
+      await tx.update(patients).set({ archived: false }).where(inArray(patients.id, ids))
+      expect(await picked()).toEqual(expect.arrayContaining(ids))
     })
   })
 

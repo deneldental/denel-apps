@@ -6,6 +6,10 @@
  * Accept Payment sheet with the patient only, so the payment named no visit. It now
  * hands over the visit to NAME — not the check-in visit, because the check-in request
  * would refuse a visit that is already checked in and take no money.
+ *
+ * Task 8.1: the walk-in is recorded with its OWN invoice (issued, linked to the visit). The sheet
+ * hands that invoice over too, so the payment step offers "Pay invoice INV-…" instead of a one-time
+ * payment, which would raise a second invoice for the same services.
  */
 import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -69,12 +73,21 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-async function recordWalkIn() {
+/** Records a walk-in; `invoice` is what the server answers with (`null`: it sent none). */
+async function recordWalkIn(
+  invoice: Record<string, unknown> | null = {
+    id: 'inv-1',
+    invoiceNumber: 'INV-2026-00001',
+    total: 15000,
+    balance: 15000,
+    status: 'issued',
+  }
+) {
   vi.mocked(createWalkIn).mockResolvedValue({
     success: true,
     data: {
       appointment: { id: 'walk-1' },
-      invoice: { id: 'inv-1', total: 15000, balance: 15000, status: 'issued' },
+      ...(invoice ? { invoice } : {}),
       payment: null,
     },
   } as never)
@@ -106,5 +119,39 @@ describe('walk-in → Accept Payment', () => {
     await waitFor(() => expect(seen.accept).not.toBeNull())
     expect(seen.accept).toMatchObject({ linkAppointmentId: 'walk-1' })
     expect(seen.accept?.appointmentId).toBeUndefined()
+  })
+
+  // Task 8.1 (P2-30): the walk-in's invoice is linked to its visit, and what is owed on it is what
+  // the payment step offers to take. Only what the step needs travels: the number and the balance.
+  it('the sheet is handed the invoice', async () => {
+    await recordWalkIn()
+    await waitFor(() => expect(seen.accept).not.toBeNull())
+
+    expect(seen.accept?.invoice).toEqual({
+      id: 'inv-1',
+      invoiceNumber: 'INV-2026-00001',
+      balance: 15000,
+    })
+  })
+
+  it('hands it the balance as it stands after the walk-in, not the total', async () => {
+    // A walk-in recorded with part of its invoice already paid: 100.00 of 150.00 is still owed.
+    await recordWalkIn({
+      id: 'inv-2',
+      invoiceNumber: 'INV-2026-00002',
+      total: 15000,
+      balance: 10000,
+      status: 'partially_paid',
+    })
+    await waitFor(() => expect(seen.accept).not.toBeNull())
+
+    expect(seen.accept?.invoice).toMatchObject({ id: 'inv-2', balance: 10000 })
+  })
+
+  it('hands it no invoice when the server sent none, so the payment step is the ordinary one', async () => {
+    await recordWalkIn(null)
+    await waitFor(() => expect(seen.accept).not.toBeNull())
+
+    expect(seen.accept?.invoice).toBeUndefined()
   })
 })

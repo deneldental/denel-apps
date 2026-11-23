@@ -450,7 +450,7 @@ function VendorServiceDialog({
           </div>
           <div className="grid grid-cols-3 gap-3">
             <div className="space-y-2">
-              <Label>Cost to clinic (GHS)</Label>
+              <Label>Cost to clinic per unit (GHS)</Label>
               <Input
                 type="number"
                 min={0}
@@ -461,7 +461,7 @@ function VendorServiceDialog({
               />
             </div>
             <div className="space-y-2">
-              <Label>Price to patient (GHS)</Label>
+              <Label>Price to patient per unit (GHS)</Label>
               <Input
                 type="number"
                 min={0}

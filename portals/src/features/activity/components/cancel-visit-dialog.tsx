@@ -11,6 +11,7 @@ import {
 } from '@/shared/components/ui/dialog'
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
+import { VisitPaidNotice } from '@/shared/components/visit-paid-notice'
 
 interface CancelVisitDialogProps {
   open: boolean
@@ -18,6 +19,12 @@ interface CancelVisitDialogProps {
   onConfirm: (reason: string) => Promise<void>
   patientName?: string
   date?: string
+  /**
+   * The visit being cancelled. When given, the dialog reads what was paid for it as it opens and says
+   * so if it was ("Cancelling does not return it"). Leave it out where there is nothing to read, or
+   * the viewer may not read payments.
+   */
+  appointmentId?: string
 }
 
 export function CancelVisitDialog({
@@ -26,6 +33,7 @@ export function CancelVisitDialog({
   onConfirm,
   patientName,
   date,
+  appointmentId,
 }: CancelVisitDialogProps) {
   const [reason, setReason] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -65,6 +73,8 @@ export function CancelVisitDialog({
             Cancelling this visit will remove it from the active worklist. If this visit is in the
             past, you must provide a reason.
           </p>
+          {/* The dialog's content is only mounted while it is open, so this reads as it opens. */}
+          {appointmentId && <VisitPaidNotice appointmentId={appointmentId} />}
           <div className="space-y-2">
             <Label htmlFor="cancel-reason">Reason (optional, required if past)</Label>
             <Input

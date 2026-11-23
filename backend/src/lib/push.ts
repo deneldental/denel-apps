@@ -8,7 +8,8 @@
 import { eq, inArray } from 'drizzle-orm'
 import webPush from 'web-push'
 import { getDb } from '../db'
-import { pushSubscriptions } from '../db/schema'
+import { pushSubscriptions, user } from '../db/schema'
+import { isAccountDisabled } from './account-sessions'
 import { logError } from './logger'
 
 let webPushConfigured = false
@@ -82,6 +83,12 @@ async function deliver(subs: Sub[], payload: PushPayload): Promise<PushSendResul
 /**
  * Deliver a push notification to every subscription owned by the given staff
  * users. Returns delivery counts.
+ *
+ * A login that is suspended (a deactivated, deleted or offboarded person, a deactivated
+ * specialist: `isAccountDisabled`) is sent nothing (audit sec-8). Subscriptions are not removed
+ * when a login is suspended, so this send-time filter is the net for every caller — tasks, memos,
+ * requests, the generic /api/push/send. One query for the whole batch: each subscription joined to
+ * its login's ban columns.
  */
 export async function sendPushToUsers(
   userIds: string[],
@@ -94,10 +101,12 @@ export async function sendPushToUsers(
   if (!configureWebPush()) return { sent: 0, removed: 0, attempted: 0, configured: false }
 
   const db = getDb(process.env.DATABASE_URL!)
-  const subs = await db
-    .select()
+  const rows = await db
+    .select({ sub: pushSubscriptions, banned: user.banned, banExpires: user.banExpires })
     .from(pushSubscriptions)
+    .innerJoin(user, eq(user.id, pushSubscriptions.userId))
     .where(inArray(pushSubscriptions.userId, unique))
+  const subs = rows.filter((r) => !isAccountDisabled(r)).map((r) => r.sub)
   return deliver(subs, payload)
 }
 

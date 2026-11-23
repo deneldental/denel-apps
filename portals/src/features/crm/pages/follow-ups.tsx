@@ -1,11 +1,12 @@
 import { PhoneCall } from 'lucide-react'
 import { getCrmFollowUps } from '@/lib/actions/crm'
-import { useBranding } from '@/lib/branding-context'
+import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
 import { CampaignPageShell } from '../components/campaign-page-shell'
 import { useCrmCampaignEntries } from '../hooks/use-crm-campaign-entries'
 
 export default function FollowUpsPage() {
-  const branding = useBranding()
+  // The clinic's name as every patient text says it: Clinic Info's Short name.
+  const clinicName = useClinicSmsName()
   const { entries, loading } = useCrmCampaignEntries('follow-ups', getCrmFollowUps)
 
   return (
@@ -17,10 +18,10 @@ export default function FollowUpsPage() {
       entries={entries}
       loading={loading}
       buildMessage={(entry) =>
-        `Hello ${entry.patientName}, this is ${branding.name}. We hope you're recovering well after your recent visit. Please reply if you have any concerns.`
+        `Hello ${entry.patientName}, this is ${clinicName}. We hope you're recovering well after your recent visit. Please reply if you have any concerns.`
       }
       buildBulkMessage={() =>
-        `Hello, this is ${branding.name}. We hope you're recovering well after your recent visit. Please reply if you have any concerns.`
+        `Hello, this is ${clinicName}. We hope you're recovering well after your recent visit. Please reply if you have any concerns.`
       }
     />
   )

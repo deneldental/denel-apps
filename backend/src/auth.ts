@@ -1,3 +1,4 @@
+import { SUSPENDED_SIGN_IN_MESSAGE } from '@denel/rbac'
 import { betterAuth } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { APIError, createAuthMiddleware, getSessionFromCtx } from 'better-auth/api'
@@ -13,8 +14,15 @@ import { serverSession } from './lib/auth-plugins/server-session'
 import { logError, logger } from './lib/logger'
 import { hashPassword, verifyPassword } from './lib/password'
 import { clearPasswordChange, requirePasswordChange } from './lib/password-change'
-import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from './lib/password-policy'
+import {
+  checkPasswordPolicy,
+  MAX_PASSWORD_LENGTH,
+  MIN_PASSWORD_LENGTH,
+} from './lib/password-policy'
+import { resetTokenOwner } from './lib/password-reset-token'
 import { COOKIE_DOMAIN, sharesSiteWithBackend } from './lib/same-site'
+import { selfProfileProblem } from './lib/self-profile'
+import { appScopeForCookiePrefix } from './lib/session-app'
 import type { HonoEnv } from './lib/types'
 import { deriveInterface } from './rbac/middleware/detectInterface'
 import { invalidateSessionCacheForAuthPath } from './rbac/session-cache'
@@ -71,6 +79,135 @@ function endpointFailed(ctx: { context: { returned?: unknown } }): boolean {
  */
 const SELF_EDITABLE_USER_FIELDS: ReadonlySet<string> = new Set(['name', 'image'])
 
+/** A password an endpoint is about to set, and the address it must not contain, when known. */
+type PasswordBeingSet = { password: unknown; identifier?: unknown }
+
+/**
+ * The four endpoints where Better Auth writes a password itself, and where each takes it:
+ * `newPassword` on the change, the e-mailed reset and the admin set-password
+ * (`dist/api/routes/password.mjs`, `update-user.mjs`, `dist/plugins/admin/routes.mjs`), and
+ * `password` beside the new account's `email` on the admin create-user (the same admin file).
+ * Better Auth checks only the length on the first three, and nothing at all on create-user.
+ */
+const PASSWORD_SETTING_ENDPOINTS = new Map<
+  string,
+  (body: Record<string, unknown>) => PasswordBeingSet
+>([
+  ['/change-password', (body) => ({ password: body.newPassword })],
+  ['/reset-password', (body) => ({ password: body.newPassword })],
+  ['/admin/set-user-password', (body) => ({ password: body.newPassword })],
+  // An empty password makes a login with no credential at all: nothing is being set.
+  [
+    '/admin/create-user',
+    (body) => ({ password: body.password || undefined, identifier: body.email }),
+  ],
+])
+
+/** The rule's own 400, with the sentence every route and screen gives. */
+function refuseWeakPassword(password: string, identifier: string | null): void {
+  const policy = checkPasswordPolicy(password, identifier)
+  if (!policy.ok) throw new APIError('BAD_REQUEST', { message: policy.error })
+}
+
+const emailOf = (account: unknown): string | null => {
+  const email = (account as { email?: unknown } | null | undefined)?.email
+  return typeof email === 'string' && email ? email : null
+}
+
+/** The admin plugin's own test for who may set someone's password: the `admin` role. */
+const isAdministrator = (account: unknown): boolean => {
+  const role = (account as { role?: unknown } | null | undefined)?.role
+  return typeof role === 'string' && role.split(',').some((r) => r.trim() === 'admin')
+}
+
+/**
+ * The e-mail address of the account a password is about to be set for, where Better Auth can tell
+ * before its endpoint runs: the signed-in person on a change, the token's owner on an e-mailed
+ * reset, and the target on the admin set-password. The last only for an administrator: before the
+ * plugin's own check, an answer that depended on the target's address would tell anyone what it
+ * starts with. Every read is guarded; a failure means "not known", and the rule runs without it.
+ */
+async function accountEmailFor(
+  ctx: Parameters<typeof getSessionFromCtx>[0]
+): Promise<string | null> {
+  try {
+    const body = (ctx.body ?? {}) as Record<string, unknown>
+    if (ctx.path === '/change-password') {
+      // The same read the endpoint's own session check makes; it reuses this one.
+      return emailOf((await getSessionFromCtx(ctx, { disableCookieCache: true }))?.user)
+    }
+    if (ctx.path === '/admin/set-user-password') {
+      if (!isAdministrator((await getSessionFromCtx(ctx))?.user)) return null
+      const userId = body.userId
+      if (typeof userId !== 'string' && typeof userId !== 'number') return null
+      return emailOf(await ctx.context.internalAdapter.findUserById(String(userId)))
+    }
+    if (ctx.path === '/reset-password') {
+      // Where the endpoint itself looks for the token: the body, then the query.
+      const query = (ctx.query ?? {}) as Record<string, unknown>
+      const token = body.token || query.token
+      if (typeof token !== 'string' || !token) return null
+      return (await resetTokenOwner(ctx.context.internalAdapter, token))?.email ?? null
+    }
+  } catch {
+    // Not known: the rule still runs without it.
+  }
+  return null
+}
+
+/**
+ * Better Auth's `hooks.before`: it runs before every kernel endpoint, with `ctx.path` the
+ * endpoint's own path (basePath relative, '/change-password') and `ctx.body` the parsed request
+ * body, before the endpoint has validated it. Exported for the tests in auth-hardening.test.ts.
+ *
+ * Second layer for `update-user`: an allowlist, not a denylist. `input:
+ * false` above covers the fields we know about; this refuses anything else
+ * a plugin or a future column adds, including the username plugin's own
+ * fields, which cannot be locked from this config. The whole request is
+ * rejected — a forbidden key must not ride along with `name`.
+ */
+export const authBeforeHook = createAuthMiddleware(async (ctx) => {
+  // F20 — a forced password change that accepts the same password is no change:
+  // the admin who set it would still know it. Better Auth does not check.
+  if (ctx.path === '/change-password') {
+    const pair = (ctx.body ?? {}) as { currentPassword?: unknown; newPassword?: unknown }
+    if (typeof pair.newPassword === 'string' && pair.newPassword === pair.currentPassword) {
+      throw new APIError('BAD_REQUEST', {
+        message: 'Choose a password different from your current one.',
+      })
+    }
+  }
+  // P1-16 — the one password rule (lib/password-policy.ts) wherever Better Auth sets a password
+  // itself, with the sentence every route and screen gives; on create-user it is told the new
+  // account's address too. Never on a sign-in: a password set before the rule still opens its
+  // account. A missing or non-text password is left to the endpoint's own validation.
+  const passwordBeingSet = PASSWORD_SETTING_ENDPOINTS.get(ctx.path)
+  if (passwordBeingSet) {
+    const { password, identifier } = passwordBeingSet((ctx.body ?? {}) as Record<string, unknown>)
+    if (typeof password === 'string') {
+      refuseWeakPassword(password, typeof identifier === 'string' ? identifier : null)
+      // …and against the address of the account it is for, as the screens check it. Read only
+      // once the password has passed, so one the rule refuses anyway costs no lookup.
+      const accountEmail = await accountEmailFor(ctx)
+      if (accountEmail) refuseWeakPassword(password, accountEmail)
+    }
+    return
+  }
+  if (ctx.path !== '/update-user') return
+  const body = (ctx.body ?? {}) as Record<string, unknown>
+  const refused = Object.keys(body).filter((key) => !SELF_EDITABLE_USER_FIELDS.has(key))
+  if (refused.length > 0) {
+    logger.warn({ fields: refused }, '[auth] update-user refused: non-editable fields sent')
+    throw new APIError('BAD_REQUEST', {
+      message: 'Only name and image can be changed on your own profile.',
+    })
+  }
+  // The keys are the right ones; the VALUES must be too (audit sec-13): a name another person could
+  // pass for, or a ~1 MB picture string every Access listing would then return, is refused here.
+  const problem = await selfProfileProblem(body)
+  if (problem) throw new APIError('BAD_REQUEST', { message: problem })
+})
+
 /**
  * Builds the Better Auth kernel.
  *
@@ -117,6 +254,28 @@ function buildAuth({ db, cookiePrefix, isHttps, isSameSiteWithFrontend }: AuthBu
           defaultValue: false,
           fieldName: 'mustChangePassword',
           input: false,
+        },
+      },
+    },
+    // P1-25 — the app a session was signed in to, for the staff page's Sessions tab (migration
+    // 0237). The app exists only as this instance's cookie prefix (one instance per prefix, see
+    // getAuth), so every session this instance creates — a password sign-in, the Team app's text
+    // code or trusted device, the kiosk hand-off — is stamped from it. `input: false`: no client
+    // can set it. A session made before 0237 keeps NULL ("App not recorded").
+    session: {
+      additionalFields: {
+        appScope: {
+          type: 'string',
+          required: false,
+          fieldName: 'appScope',
+          input: false,
+        },
+      },
+    },
+    databaseHooks: {
+      session: {
+        create: {
+          before: async () => ({ data: { appScope: appScopeForCookiePrefix(cookiePrefix) } }),
         },
       },
     },
@@ -251,7 +410,18 @@ function buildAuth({ db, cookiePrefix, isHttps, isSameSiteWithFrontend }: AuthBu
     // every auth call. Custom rules tighten the most-targeted endpoints
     // (sign-in, password reset) beyond the global default.
     rateLimit: {
-      enabled: true,
+      // Better Auth's limiter is keyed on the client address, which is trustworthy only where the
+      // Cloudflare Tunnel sets the header (`TRUSTED_IP_MODE=enforce`, the default). Since Better Auth
+      // 1.6.35 (Task 8.19) it no longer skips when no address can be read: it counts ONE bucket per
+      // path for everybody (`no-trusted-ip|/sign-in/email`), so sign-in would be capped at 5 a minute
+      // for all users together in local dev, on Render staging and in production before the tunnel.
+      // There it stands aside, as it did before; sign-in and password reset are still capped per
+      // ACCOUNT by `lib/login-limiter.ts` (app.ts), which never depends on an address. Where the
+      // header is trusted every address keeps its own bucket. (Switching address tracking off instead
+      // would also stop a session recording its network address.)
+      enabled:
+        !isDevEnvironment() &&
+        (process.env.TRUSTED_IP_MODE ?? 'enforce').toLowerCase() === 'enforce',
       // In local dev the backend talks to a remote (Neon) database, so the
       // database-backed rate limiter adds a read+write round-trip to every auth
       // call (~hundreds of ms on the sign-in path). Use in-memory counters
@@ -269,6 +439,9 @@ function buildAuth({ db, cookiePrefix, isHttps, isSameSiteWithFrontend }: AuthBu
         // because a stale key is silently inert rather than an error.
         '/request-password-reset': { window: 60 * 15, max: 3 },
         '/forget-password': { window: 60 * 15, max: 3 },
+        // P1-04 — My profile lets a signed-in person try current passwords here; the global
+        // 100 per minute was the only cap.
+        '/change-password': { window: 60, max: 5 },
       },
     },
     advanced: {
@@ -279,11 +452,8 @@ function buildAuth({ db, cookiePrefix, isHttps, isSameSiteWithFrontend }: AuthBu
       // fresh bucket per request and defeated the /sign-in/email limit entirely
       // (verified). Pin it to the single header the trusted proxy sets.
       //
-      // Note Better Auth FAILS OPEN: when no listed header matches and the
-      // process is not in dev/test, getIp() returns null and the limiter is
-      // skipped with a warning. So this value must match whatever actually
-      // fronts the origin — keep it in step with TRUSTED_IP_HEADER in
-      // lib/rate-limiter.ts.
+      // Keep this value in step with TRUSTED_IP_HEADER in lib/rate-limiter.ts. Where the limiter is
+      // off (see `rateLimit.enabled` above) a missing header only means a session records no address.
       ipAddress: {
         ipAddressHeaders: [(process.env.TRUSTED_IP_HEADER ?? 'cf-connecting-ip').toLowerCase()],
       },
@@ -331,32 +501,7 @@ function buildAuth({ db, cookiePrefix, isHttps, isSameSiteWithFrontend }: AuthBu
     //
     // IT RUNS WHETHER OR NOT THE ENDPOINT SUCCEEDED — see `endpointFailed`.
     hooks: {
-      // Second layer for `update-user`: an allowlist, not a denylist. `input:
-      // false` above covers the fields we know about; this refuses anything else
-      // a plugin or a future column adds, including the username plugin's own
-      // fields, which cannot be locked from this config. The whole request is
-      // rejected — a forbidden key must not ride along with `name`.
-      before: createAuthMiddleware(async (ctx) => {
-        // F20 — a forced password change that accepts the same password is no change:
-        // the admin who set it would still know it. Better Auth does not check.
-        if (ctx.path === '/change-password') {
-          const pair = (ctx.body ?? {}) as { currentPassword?: unknown; newPassword?: unknown }
-          if (typeof pair.newPassword === 'string' && pair.newPassword === pair.currentPassword) {
-            throw new APIError('BAD_REQUEST', {
-              message: 'Choose a password different from your current one.',
-            })
-          }
-          return
-        }
-        if (ctx.path !== '/update-user') return
-        const body = (ctx.body ?? {}) as Record<string, unknown>
-        const refused = Object.keys(body).filter((key) => !SELF_EDITABLE_USER_FIELDS.has(key))
-        if (refused.length === 0) return
-        logger.warn({ fields: refused }, '[auth] update-user refused: non-editable fields sent')
-        throw new APIError('BAD_REQUEST', {
-          message: 'Only name and image can be changed on your own profile.',
-        })
-      }),
+      before: authBeforeHook,
       after: createAuthMiddleware(async (ctx) => {
         // F20 / D8 — keep `user.mustChangePassword` in step with who chose the password.
         // Written BEFORE the session cache is dropped just below, so the next request
@@ -429,7 +574,13 @@ function buildAuth({ db, cookiePrefix, isHttps, isSameSiteWithFrontend }: AuthBu
       }),
     },
     plugins: [
-      admin(),
+      // A suspended login (a deactivated or deleted staff record, a deactivated specialist,
+      // offboarding) is refused a new session with 403 BANNED_USER and this sentence, in place of
+      // the plugin's English default ("You have been banned from this application…"). It leaks
+      // nothing to someone guessing passwords: the plugin checks the ban when it creates the
+      // session, which a password sign-in reaches only after the password was verified — a wrong
+      // one is refused before, as "Invalid email or password".
+      admin({ bannedUserMessage: SUSPENDED_SIGN_IN_MESSAGE }),
       // Lets our own code create a session for a user (staff phone+OTP login,
       // kiosk operator hand-off) inside the kernel, so the cookie, hooks and
       // ban check all apply. Refuses any call that arrived over HTTP — see the

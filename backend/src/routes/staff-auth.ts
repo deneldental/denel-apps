@@ -19,18 +19,19 @@
  * switch. See project-docs/auth-consolidation-plan.md.
  */
 
+import { SUSPENDED_SIGN_IN_MESSAGE } from '@denel/rbac'
 import { and, eq, isNull } from 'drizzle-orm'
-import { Hono } from 'hono'
+import { type Context, Hono } from 'hono'
 import { getAuth } from '../auth'
 import { env, isDevEnvironment } from '../config/env'
 import { getDb } from '../db'
 import { staff, user } from '../db/schema'
 import { recordAuthEvent } from '../lib/auth-events'
 import { issueUserSession } from '../lib/issue-session'
-import { logError } from '../lib/logger'
-import { clientIp } from '../lib/rate-limiter'
+import { clientIp, requireClientIp } from '../lib/rate-limiter'
 import { getCurrentUser } from '../lib/rbac'
-import { requestStaffOtp, verifyStaffOtp } from '../lib/staff-otp'
+import { OTP_GENERIC_ERROR, requestStaffOtp, verifyStaffOtp } from '../lib/staff-otp'
+import { findActiveStaffByPhone } from '../lib/staff-phone'
 import { clearStaffSession } from '../lib/staff-session'
 import {
   clearCurrentStaffDeviceTrust,
@@ -53,8 +54,19 @@ const IP_STORE_MAX = 5000
 
 staffAuthApp.use('*', async (c, next) => {
   if (isDevEnvironment()) return next()
-  const ip = c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For') ?? ''
-  if (!ip) return next()
+  // The caller as the trusted proxy reports it (`clientIp`), never X-Forwarded-For: a caller can
+  // rotate that header to get a fresh allowance on every request (audit sec-14). With no trusted
+  // address the request did not come through the proxy — TRUSTED_IP_MODE decides: `enforce` refuses
+  // it, `dryrun` logs it and lets it through, `off` lets it through.
+  const ip = clientIp(c)
+  if (!ip) {
+    if (!requireClientIp(c).ok) {
+      return c.json({ error: 'Too many requests. Please try again later.' }, 429, {
+        'Retry-After': '60',
+      })
+    }
+    return next()
+  }
   const now = Date.now()
   const entry = _ipStore.get(ip)
   if (!entry || now > entry.resetAt) {
@@ -82,37 +94,8 @@ staffAuthApp.use('*', async (c, next) => {
 type StaffRow = typeof staff.$inferSelect
 type UserRow = typeof user.$inferSelect
 
-// Resolve the active, non-deleted staff member (with a linked auth user) whose
-// phone normalizes to `normalizedPhone`. Phone is intended to be 1:1 with staff.
-// Exactly one match resolves; zero or MORE THAN ONE resolves to null.
-//
-// Ambiguity is refused rather than tie-broken. Until the uniqueness constraint
-// lands (Phase 4) a duplicate number used to resolve silently to the oldest row
-// — which in practice was an account with no `pwa` interface scope, so the user
-// got an unexplainable "no access" wall instead of a diagnosable failure. The
-// caller now sees the same generic answer as an unknown number (no enumeration,
-// no hint about who collided); the colliding staff IDs go to the server log.
-async function findActiveStaffByPhone(
-  db: ReturnType<typeof getDb>,
-  normalizedPhone: string
-): Promise<{ staff: StaffRow; user: UserRow } | null> {
-  const rows = await db
-    .select({ staff, user })
-    .from(staff)
-    .innerJoin(user, eq(user.id, staff.userId))
-    .where(and(eq(staff.status, 'active'), isNull(staff.deletedAt)))
-    .orderBy(staff.createdAt)
-  const matches = rows.filter((r) => formatPhoneNumber(r.staff.phone) === normalizedPhone)
-  if (matches.length > 1) {
-    logError(new Error('Ambiguous staff phone — sign-in refused'), {
-      scope: 'staff-auth',
-      phoneSuffix: normalizedPhone.slice(-4),
-      staffIds: matches.map((m) => m.staff.staffId),
-    })
-    return null
-  }
-  return matches[0] ?? null
-}
+// The active staff record a phone number signs in with: lib/staff-phone.ts, shared with the
+// text-code password reset so both follow one rule (an unknown or inactive number is nobody).
 
 // Shape returned to the staff PWA on login + /me. Auth identity from `user`
 // (drives RBAC routing via roleId/role); display bits from the staff record.
@@ -154,6 +137,64 @@ async function hasTeamAppAccess(userId: string): Promise<boolean> {
 
 const NO_TEAM_ACCESS = 'Your account does not have access to the Team app.'
 
+/**
+ * What a number that cannot sign in is told at the code REQUEST — whether it is unknown, inactive,
+ * suspended, deleted, without a login or shared by two people: one sentence, so the request does
+ * not tell a caller why a number cannot sign in (audit sec-6). The request has to say it: it is
+ * where a person learns their number is not set up, and it is throttled and sends a text to the
+ * real person. The code CHECK, which is free and sends nothing, answers such a number exactly what
+ * a wrong code answers (400 `OTP_GENERIC_ERROR`), or anyone could ask through it whether a number
+ * belongs to current staff (final review R1-1). A person who asks for a code too often is still
+ * told to wait: only a number that was already given a code can be that person, so it says
+ * nothing the first answer did not.
+ */
+const CANNOT_SIGN_IN = "We can't sign you in with this number. Please contact your administrator."
+
+/** A staff id nobody has: the code check of an unknown number verifies against it (see verify-otp). */
+const NO_STAFF_ID = '00000000-0000-0000-0000-000000000000'
+
+/**
+ * What the trusted-device step tells a number that is unknown AND a number whose device is not
+ * trusted: the same sentence, so this step is no oracle either.
+ */
+const DEVICE_NEEDS_CODE = 'This device needs to verify with a code first.'
+
+/** Better Auth refused the session because the login is suspended (lib/auth-plugins/server-session.ts). */
+function isSuspendedLoginError(err: unknown): boolean {
+  return (err as { body?: { code?: unknown } } | null)?.body?.code === 'BANNED_USER'
+}
+
+/**
+ * Make the session for a person whose phone and code (or trusted device) were accepted. Null when
+ * it was made. A login suspended after the code was typed — the staff record can stay active, as
+ * when only the specialist side is deactivated — makes the kernel refuse; that is a 403 with the
+ * deactivated sentence, as the password sign-in gives, not a 500 and a Sentry report (audit sec-6).
+ * Any other failure is not ours to answer and is rethrown.
+ */
+async function startSession(
+  c: Context<HonoEnv>,
+  login: { id: string },
+  phone: string
+): Promise<Response | null> {
+  try {
+    await issueUserSession(c, login.id)
+    return null
+  } catch (err) {
+    if (!isSuspendedLoginError(err)) throw err
+    recordAuthEvent({
+      event: 'session_issue',
+      outcome: 'blocked',
+      userId: login.id,
+      identifier: phone,
+      reason: 'banned',
+      appScope: 'pwa',
+      ipAddress: clientIp(c),
+      userAgent: c.req.header('User-Agent') ?? null,
+    })
+    return c.json({ error: SUSPENDED_SIGN_IN_MESSAGE }, 403)
+  }
+}
+
 // ── POST /login — phone entry ────────────────────────────────────────────────
 staffAuthApp.post('/login', async (c) => {
   const body = (await c.req.json().catch(() => null)) as { phone?: string } | null
@@ -168,13 +209,9 @@ staffAuthApp.post('/login', async (c) => {
 
   const db = getDb(env.DATABASE_URL)
   const found = await findActiveStaffByPhone(db, phone)
-  // Gate: unknown / inactive phone → generic message, NO SMS (no enumeration).
+  // Gate: a number that cannot sign in → ONE sentence for every reason, NO SMS (audit sec-6).
   if (!found) {
-    return c.json({
-      success: false,
-      enabled: false,
-      error: "This phone number isn't set up for staff sign-in. Please contact your administrator.",
-    })
+    return c.json({ success: false, enabled: false, error: CANNOT_SIGN_IN })
   }
 
   // Trusted device → skip OTP.
@@ -207,7 +244,15 @@ staffAuthApp.post('/verify-otp', async (c) => {
 
   const db = getDb(env.DATABASE_URL)
   const found = await findActiveStaffByPhone(db, phone)
-  if (!found) return c.json({ error: 'This phone number is not recognised.' }, 401)
+  // Exactly what a wrong code answers (audit sec-6, final review R1-1): this step costs nothing
+  // and sends no text, so it must not tell a number that is not current staff from one that is.
+  // The code request (`/login`) is where such a number is told it cannot sign in. The stand-in
+  // verification reads the same table and makes the same checks against nobody, so the time is
+  // alike; whatever it answers is ignored.
+  if (!found) {
+    await verifyStaffOtp(db, NO_STAFF_ID, 'login_phone', code)
+    return c.json({ error: OTP_GENERIC_ERROR }, 400)
+  }
 
   const verify = await verifyStaffOtp(db, found.staff.id, 'login_phone', code)
   if (!verify.ok) {
@@ -250,8 +295,11 @@ staffAuthApp.post('/verify-otp', async (c) => {
     userAgent: c.req.header('User-Agent') ?? null,
   })
 
+  // The session first: a device is trusted only once the person is really signed in. Trusting it
+  // first left a trusted-device row behind when the session was then refused (audit sec-6).
+  const refused = await startSession(c, found.user, phone)
+  if (refused) return refused
   await trustStaffDevice(db, found.staff.id, c)
-  await issueUserSession(c, found.user.id)
   return c.json({ success: true, staff: staffSelfPayload(found.user, found.staff) })
 })
 
@@ -264,15 +312,17 @@ staffAuthApp.post('/session', async (c) => {
 
   const db = getDb(env.DATABASE_URL)
   const found = await findActiveStaffByPhone(db, phone)
-  if (!found) return c.json({ error: 'This phone number is not recognised.' }, 401)
-  if (!(await isTrustedStaffDevice(db, found.staff.id, c))) {
-    return c.json({ error: 'This device needs to verify with a code first.' }, 401)
+  // An unknown number and a device that is not trusted get the same answer, or this free,
+  // unauthenticated step would tell a caller which numbers are staff (audit sec-6).
+  if (!found || !(await isTrustedStaffDevice(db, found.staff.id, c))) {
+    return c.json({ error: DEVICE_NEEDS_CODE }, 401)
   }
   // A device trusted before the user's scope was revoked must not keep minting
   // sessions — trust is about the device, not about current authorization.
   if (!(await hasTeamAppAccess(found.user.id))) return c.json({ error: NO_TEAM_ACCESS }, 403)
 
-  await issueUserSession(c, found.user.id)
+  const refused = await startSession(c, found.user, phone)
+  if (refused) return refused
   return c.json({ success: true, staff: staffSelfPayload(found.user, found.staff) })
 })
 

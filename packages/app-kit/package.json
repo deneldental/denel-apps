@@ -11,12 +11,13 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "typecheck:tests": "tsc -p tsconfig.tests.json --noEmit"
   },
   "dependencies": {
     "@denel/ui": "workspace:^",
     "@sentry/react": "^8.51.0",
-    "better-auth": "^1.4.10",
+    "better-auth": "~1.6.22",
     "lucide-react": "^0.562.0"
   },
   "peerDependencies": {
@@ -33,7 +34,7 @@
     "jsdom": "^28.1.0",
     "react": "19.2.5",
     "react-dom": "19.2.5",
-    "react-router-dom": "^7",
+    "react-router-dom": "^7.18.2",
     "typescript": "^5",
     "vitest": "^4.0.18"
   }

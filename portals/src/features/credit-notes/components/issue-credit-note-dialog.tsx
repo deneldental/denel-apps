@@ -119,6 +119,7 @@ export function IssueCreditNoteDialog({
     amount !== centsToCedisInput(invoiceBalance) || reasonNotes !== '' || reason !== 'discount'
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })

@@ -29,6 +29,7 @@ import { MemoDetailSheet } from '@/features/staff/components/memo-detail-sheet'
 import { getStaff } from '@/lib/actions/staff'
 import { type UploadProfile, uploadFile } from '@/lib/actions/upload'
 import { api } from '@/lib/api-client'
+import { roleLabel } from '@/lib/modules'
 import { ROLE_OPTIONS } from '@/lib/roles'
 import { cn } from '@/lib/utils'
 import {
@@ -89,11 +90,7 @@ type StaffOption = { id: string; fullName: string }
 function summarizeAudience(filter: AudienceFilter, staffName?: Map<string, string>): string {
   const parts: string[] = []
   if (filter.roles?.length) {
-    parts.push(
-      filter.roles
-        .map((r) => ROLE_OPTIONS.find((o) => o.value === r)?.label ?? r.replace(/_/g, ' '))
-        .join(', ')
-    )
+    parts.push(filter.roles.map((r) => roleLabel(r)).join(', '))
   }
   if (filter.staffIds?.length) {
     if (staffName) {

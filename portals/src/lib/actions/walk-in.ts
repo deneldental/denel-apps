@@ -26,7 +26,15 @@ export type WalkInRequest = {
 export async function createWalkIn(data: WalkInRequest) {
   return api.post<{
     appointment: { id: string; [k: string]: unknown }
-    invoice: { id: string; total: number; balance: number; status: string; [k: string]: unknown }
+    /** The visit's own invoice (linked to it, issued), as it stands after the optional payment. */
+    invoice: {
+      id: string
+      invoiceNumber: string
+      total: number
+      balance: number
+      status: string
+      [k: string]: unknown
+    }
     payment: { id: string; amount: number; [k: string]: unknown } | null
   }>('/api/walk-in', data)
 }

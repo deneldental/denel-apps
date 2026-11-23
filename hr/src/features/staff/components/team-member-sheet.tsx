@@ -23,11 +23,15 @@ import {
   Switch,
   Textarea,
 } from '@denel/ui'
-import { cn } from '@denel/utils'
+import { cn, PASSWORD_RULE_HINT } from '@denel/utils'
 import { ArrowLeft, KeyRound, ShieldCheck, Upload } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { type WizardRole, wizardRoleOptions } from '@/features/staff/role-access'
+import {
+  passwordToSetProblem,
+  type WizardRole,
+  wizardRoleOptions,
+} from '@/features/staff/role-access'
 import {
   type EmploymentTypeRow,
   type LookupRow,
@@ -256,6 +260,21 @@ const DRAFT_TTL_MS = 24 * 60 * 60 * 1000
 
 type StaffDraft = Omit<WizardForm, 'initialPassword'> & { timestamp: number }
 
+/**
+ * Does the form hold anything a person typed or chose? Every field starts at INITIAL_FORM except the
+ * employment type: the sheet fills in the first one in the list as soon as the lists arrive, so an
+ * empty type or that default is no work, and only another choice is. (Comparing with the empty type
+ * made an untouched sheet count as changed: Cancel asked "Discard unsaved changes?" and the next
+ * open said "Restored your unsaved draft" above a blank form.)
+ */
+function formHasWork(form: WizardForm, defaultEmploymentType: string): boolean {
+  return (Object.keys(INITIAL_FORM) as Array<keyof WizardForm>).some((key) =>
+    key === 'employmentType'
+      ? form.employmentType !== '' && form.employmentType !== defaultEmploymentType
+      : form[key] !== INITIAL_FORM[key]
+  )
+}
+
 function readStaffDraft(): StaffDraft | null {
   if (typeof window === 'undefined') return null
   try {
@@ -264,6 +283,15 @@ function readStaffDraft(): StaffDraft | null {
     const parsed = JSON.parse(raw) as StaffDraft
     if (!parsed || typeof parsed.timestamp !== 'number') return null
     if (Date.now() - parsed.timestamp > DRAFT_TTL_MS) {
+      window.localStorage.removeItem(DRAFT_KEY)
+      return null
+    }
+    // A draft of the untouched form (an earlier version saved one on every open) is no draft: it
+    // would only put a "restored" note above a blank form. Its employment type is the list's
+    // default as far as anyone can tell here, so it is left out of the comparison.
+    const { timestamp: _timestamp, ...rest } = parsed
+    const fields = { ...INITIAL_FORM, ...knownDraftFields(rest) }
+    if (!formHasWork(fields, fields.employmentType)) {
       window.localStorage.removeItem(DRAFT_KEY)
       return null
     }
@@ -336,6 +364,10 @@ export function TeamMemberSheet({ open, onOpenChange, onSave }: TeamMemberSheetP
   const { isSubmitting, submit } = useSubmitGuard()
   const [statusMessage, setStatusMessage] = useState<string | undefined>()
   const [draftRestored, setDraftRestored] = useState(false)
+  // True once the form on screen is this visit's: the commit in which the sheet opens still holds
+  // the previous visit's fields (the effect below replaces them one render later), and writing
+  // those back as a draft would undo a Discard.
+  const [draftReady, setDraftReady] = useState(false)
 
   // Admin-managed lookups (0178). Fetched on open so a type HR added five
   // minutes ago is already here.
@@ -349,7 +381,10 @@ export function TeamMemberSheet({ open, onOpenChange, onSave }: TeamMemberSheetP
   }
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setDraftReady(false)
+      return
+    }
     setStep(1)
     setStatusMessage(undefined)
     const draft = readStaffDraft()
@@ -361,6 +396,7 @@ export function TeamMemberSheet({ open, onOpenChange, onSave }: TeamMemberSheetP
       setForm(INITIAL_FORM)
       setDraftRestored(false)
     }
+    setDraftReady(true)
 
     setLookupsLoading(true)
     void Promise.all([listStaffTitles(), listHrDepartments(), listEmploymentTypes()]).then(
@@ -373,10 +409,16 @@ export function TeamMemberSheet({ open, onOpenChange, onSave }: TeamMemberSheetP
     )
   }, [open])
 
+  /** The type the form takes when nobody picks one (the effect further down puts it in). */
+  const defaultEmploymentType = employmentTypes[0]?.name ?? ''
+
+  // A draft is saved only for work worth keeping, and an untouched form removes it, so a form
+  // nobody typed in never comes back as "restored". The password is never part of it.
   useEffect(() => {
-    if (!open) return
-    writeStaffDraft(form)
-  }, [open, form])
+    if (!open || !draftReady) return
+    if (formHasWork({ ...form, initialPassword: '' }, defaultEmploymentType)) writeStaffDraft(form)
+    else clearStaffDraft()
+  }, [open, draftReady, form, defaultEmploymentType])
 
   // Default the employment type to the first available once loaded, rather than
   // hard-coding 'permanent' — the admin owns this list and could rename or
@@ -404,14 +446,12 @@ export function TeamMemberSheet({ open, onOpenChange, onSave }: TeamMemberSheetP
   }, [isFixedTerm, form.contractEndDate])
 
   const isDirty = useMemo(
-    () =>
-      (Object.keys(INITIAL_FORM) as Array<keyof WizardForm>).some(
-        (k) => form[k] !== INITIAL_FORM[k]
-      ),
-    [form]
+    () => formHasWork(form, defaultEmploymentType),
+    [form, defaultEmploymentType]
   )
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty: isDirty && !isSubmitting,
     onClose: () => onOpenChange(false),
   })
@@ -456,8 +496,10 @@ export function TeamMemberSheet({ open, onOpenChange, onSave }: TeamMemberSheetP
       if (!form.employmentType) return { error: 'Pick an employment type.', step: 3 }
     }
     if (target >= LAST_STEP) {
-      if (form.initialPassword.trim().length < 10)
-        return { error: 'Initial password must be at least 10 characters.', step: 5 }
+      // The one password rule (P1-16) on exactly what is sent (trimmed, see handleSubmit), told
+      // the login's e-mail — the server checks the same.
+      const passwordProblem = passwordToSetProblem(form.initialPassword, form.email)
+      if (passwordProblem) return { error: passwordProblem, step: 5 }
       if (form.systemRole === UNSET)
         return {
           error: 'Pick a system role. It decides what they can do and where they can sign in.',
@@ -636,7 +678,11 @@ export function TeamMemberSheet({ open, onOpenChange, onSave }: TeamMemberSheetP
       />
       <ConfirmDiscardDialog
         open={confirmOpen}
-        onConfirm={confirmDiscard}
+        onConfirm={() => {
+          // The dialog says the changes will be lost: that includes the copy kept in the browser.
+          clearStaffDraft()
+          confirmDiscard()
+        }}
         onCancel={cancelDiscard}
       />
     </>
@@ -1194,10 +1240,11 @@ function AccessStep({
         <Label htmlFor="tm-password">Initial password *</Label>
         <PasswordInput
           id="tm-password"
+          autoComplete="new-password"
           value={form.initialPassword}
           onChange={(e) => set('initialPassword', e.target.value)}
         />
-        <p className="text-xs text-muted-foreground">At least 10 characters.</p>
+        <p className="text-xs text-muted-foreground">{PASSWORD_RULE_HINT}</p>
       </div>
 
       <ToggleRow

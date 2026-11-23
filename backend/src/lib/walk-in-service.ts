@@ -23,7 +23,7 @@
  */
 
 import { computeGhanaTax, Money, type MoneyLike } from '@denel/utils'
-import { and, eq, inArray } from 'drizzle-orm'
+import { eq, inArray } from 'drizzle-orm'
 import type { DB } from '../db'
 import {
   accounts,
@@ -31,14 +31,15 @@ import {
   invoiceLines,
   invoices,
   type payments,
-  serviceDoctors,
   services,
 } from '../db/schema'
 import type { PaymentMethod } from './channel-accounts'
 import { checkDoctorAvailable } from './doctor-availability'
+import { resolveSpecialistIdForDoctor } from './doctor-identity'
 import { FINANCE_ACCOUNTS } from './finance-accounts'
 import { computeLine, issueInvoice } from './invoice-service'
 import { generateInvoiceNumber } from './ledger-service'
+import { resolveLineCommission } from './line-commission'
 import { createDraftPayment, postPayment } from './payment-service'
 import { resolveServicePrice } from './service-pricing'
 import { loadTaxRateMap, serviceTaxRatePct } from './service-tax'
@@ -80,7 +81,10 @@ export type WalkInLineInput = {
   /** Pricing-matrix selectors (P1). Absent → flat `services.amount`. */
   variantName?: string | null
   toothClassId?: string | null
-  /** Optional specialist (specialists.id) credited for commission on this line. */
+  /**
+   * The doctor (specialists.id) credited for this line. Leave it out for the visit's doctor; `null` is no
+   * doctor (Task 8.3). The rate is the server's to decide.
+   */
   specialistId?: string | null
   discount?: { type: 'percent' | 'amount'; value: number; reason?: string | null } | null
 }
@@ -143,7 +147,10 @@ export async function createWalkIn(
     )
     if (blocked) throw new Error(blocked.error)
 
-    // 1. The encounter — a same-day, already-checked-in appointment.
+    // 1. The encounter — a same-day, already-checked-in appointment. It reads `invoiced`: the walk-in
+    //    is billed in this same transaction (the invoice drafted in step 2 names this visit), so the
+    //    day's list shows "View invoice / Collect Payment" for it and offers no second invoice
+    //    (Task 8.1, P2-30).
     const [appointment] = await tx
       .insert(appointments)
       .values({
@@ -155,6 +162,7 @@ export async function createWalkIn(
         notes: input.appointment.notes ?? null,
         chairId: input.appointment.chairId ?? null,
         checkedInAt: now,
+        estimateStatus: 'invoiced',
       })
       .returning()
 
@@ -188,6 +196,9 @@ export async function createWalkIn(
       .where(inArray(accounts.code, [...neededCodes]))
     const acctIdByCode = new Map(acctRows.map((a) => [a.code, a.id]))
 
+    // The visit's doctor, as a specialist, once: every line that names no doctor of its own takes it.
+    const visitSpecialistId = await resolveSpecialistIdForDoctor(tx, input.appointment.doctorId)
+
     const invoiceNumber = await generateInvoiceNumber(tx)
     const [draft] = await tx
       .insert(invoices)
@@ -196,6 +207,9 @@ export async function createWalkIn(
         patientId: input.patientId,
         type: 'one_time',
         status: 'draft',
+        // The visit this invoice was raised for (P2-30): without it the day's list could not tie the
+        // walk-in's invoice back to its visit.
+        appointmentId: appointment.id,
         amount: 0,
         paidAmount: 0,
         subtotal: 0,
@@ -252,19 +266,14 @@ export async function createWalkIn(
         throw new Error(`revenue account ${revenueCode} is not seeded — run the CoA migration`)
       }
 
-      // Per-service commission snapshot. A `service_doctors` row may override
-      // the specialist's default rate or zero it out (noCommission); absent a
-      // row, leave it null so issueInvoice falls back to the default rate.
-      let commissionRate: number | null = null
-      if (line.specialistId) {
-        const sd = await tx.query.serviceDoctors.findFirst({
-          where: and(
-            eq(serviceDoctors.serviceId, line.serviceId),
-            eq(serviceDoctors.doctorId, line.specialistId)
-          ),
-        })
-        if (sd) commissionRate = sd.noCommission ? 0 : (sd.commissionRate ?? null)
-      }
+      // The doctor and the rate of the line: the visit's doctor unless the line names another (or null,
+      // none), with the rate the doctor↔service link gives, 0 for a service that earns nothing, else NULL
+      // so `issueInvoice` reads the doctor's own default. One rule for every line the server prices.
+      const doctor = await resolveLineCommission(tx, {
+        service: svc,
+        chosenSpecialistId: line.specialistId,
+        visitSpecialistId,
+      })
 
       lineNumber++
       await tx.insert(invoiceLines).values({
@@ -289,8 +298,8 @@ export async function createWalkIn(
         lineTotal: computed.lineTotal,
         revenueAccountId,
         taxStatus: svc.taxStatus,
-        specialistId: line.specialistId ?? null,
-        commissionRate,
+        specialistId: doctor.specialistId,
+        commissionRate: doctor.commissionRate,
       })
     }
 

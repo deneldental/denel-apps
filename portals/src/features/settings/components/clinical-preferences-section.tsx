@@ -84,8 +84,9 @@ export function ClinicalPreferencesSection() {
             Dental Charting & Notation Preferences
           </CardTitle>
           <CardDescription>
-            How tooth numbers are shown across the portal — odontogram, perio chart, treatment plans
-            and x-rays. Records always store FDI numbers, so switching is safe.
+            How tooth numbers are shown across the portal — odontogram, perio chart, treatment
+            plans, x-rays and the case dental chart. Records always store FDI numbers, so switching
+            is safe.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
@@ -111,8 +112,8 @@ export function ClinicalPreferencesSection() {
                 </SelectContent>
               </Select>
               <p className="text-xs text-muted-foreground">
-                Applies to every tooth label and picker in the portal. The Team and Patient apps
-                keep FDI.
+                Applies to every tooth label and picker in the portal, the case dental chart
+                included. The Team and Patient apps keep FDI.
               </p>
             </div>
 

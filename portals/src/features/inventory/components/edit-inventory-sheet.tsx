@@ -99,6 +99,7 @@ export function EditInventorySheet({
   }, [product, name, unit, category, image, location, minQuantity, expiryDate])
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     // `&& !isSubmitting` matters: without it the guard's beforeunload listener
     // still counts the form as dirty while the save is in flight, so any
     // navigation triggered by a successful save raises the browser's

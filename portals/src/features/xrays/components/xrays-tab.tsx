@@ -4,7 +4,7 @@ import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { useToothNotation } from '@/features/clinical/use-clinical-preferences'
 import { uploadFile } from '@/lib/actions/upload'
-import { api } from '@/lib/api-client'
+import { type ApiResponse, api } from '@/lib/api-client'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { Badge } from '@/shared/components/ui/badge'
@@ -30,7 +30,8 @@ import {
 import { Skeleton } from '@/shared/components/ui/skeleton'
 import { Switch } from '@/shared/components/ui/switch'
 import { Textarea } from '@/shared/components/ui/textarea'
-import type { ShareCreateResponse, XrayRecord, XrayType } from '../types'
+import type { ShareCreateResponse, XrayCharge, XrayRecord, XrayType } from '../types'
+import { chargeRefreshKeys, xrayChargeMessage } from '../utils/charge-message'
 
 interface Props {
   patientId: string
@@ -76,13 +77,27 @@ export function XraysTab({ patientId, canEdit = true }: Props) {
 
   const loading = recordsQuery.isLoading || typesQuery.isLoading
 
-  // Also invalidates the admin xrays list (queryKeys.xrays.list()'s filtered
-  // variants all share that prefix), so a new/removed record shows up there too.
-  const uploadMutation = useApiMutation((payload: any) => api.post('/api/xrays', payload), {
-    invalidates: [patientXraysKey, queryKeys.xrays.list()],
-  })
+  // Everything under 'xrays' is refetched: this patient's X-rays, the admin list and the "X-rays today"
+  // count (its own query, keyed `['xrays', 'today-count', date]`), so a new/removed record shows up
+  // everywhere.
+  // The server answers `{ data: record, charge }`: `charge` (what was charged, or why nothing was) sits
+  // beside `data`, which `useApiMutation` would hand back alone, so it is carried out here. An upload
+  // that was charged also raised an invoice, so the patient's ledger and the invoice lists are refetched
+  // too (`chargeRefreshKeys`).
+  const uploadMutation = useApiMutation(
+    async (payload: Record<string, unknown>) => {
+      const res = (await api.post('/api/xrays', payload)) as ApiResponse<unknown> & {
+        charge?: XrayCharge | null
+      }
+      if (!res.success) throw new Error(res.error || 'Failed to save')
+      return { success: true, data: { charge: res.charge } }
+    },
+    {
+      invalidates: (data) => [queryKeys.xrays.all, ...chargeRefreshKeys(data.charge, patientId)],
+    }
+  )
   const deleteMutation = useApiMutation((id: string) => api.delete(`/api/xrays/${id}`), {
-    invalidates: [patientXraysKey, queryKeys.xrays.list()],
+    invalidates: [queryKeys.xrays.all],
   })
 
   function onFilePicked(e: React.ChangeEvent<HTMLInputElement>) {
@@ -121,8 +136,16 @@ export function XraysTab({ patientId, canEdit = true }: Props) {
         payload.externalCapturedDate = externalDate || null
       }
       try {
-        await uploadMutation.mutateAsync(payload)
-        toast.success('X-ray uploaded')
+        const { charge } = await uploadMutation.mutateAsync(payload)
+        // An answer that carries no `charge` at all says nothing about the money.
+        if (charge === undefined) {
+          toast.success('X-ray uploaded')
+        } else {
+          const said = xrayChargeMessage(charge, { typeChosen: !!xrayTypeId })
+          const text = `X-ray uploaded. ${said.text}`
+          if (said.tone === 'success') toast.success(text)
+          else toast.warning(text)
+        }
         setUploadOpen(false)
         setSelectedFile(null)
         setXrayTypeId('')

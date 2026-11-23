@@ -1,4 +1,3 @@
-import { format } from 'date-fns'
 import { Printer } from 'lucide-react'
 import { forwardRef, useEffect, useRef } from 'react'
 import { useReactToPrint } from 'react-to-print'
@@ -12,6 +11,7 @@ import {
 } from '@/shared/components/ui/dialog'
 import { formatAmount } from '@/shared/utils/currency'
 import {
+  formatReceiptDate,
   hasInvoiceTotals,
   methodStatusSuffix,
   reversalBanner,
@@ -99,15 +99,6 @@ function truncateService(service: string, maxLength: number = 22): string {
   if (!service) return ''
   if (service.length <= maxLength) return service
   return `${service.slice(0, maxLength).trimEnd()}...`
-}
-
-function formatReceiptDate(dateStr?: string | null): string {
-  if (!dateStr) {
-    return format(new Date(), 'dd MMM yyyy, hh:mm a')
-  }
-  const d = new Date(dateStr)
-  if (Number.isNaN(d.getTime())) return dateStr
-  return format(d, 'dd MMM yyyy, hh:mm a')
 }
 
 function deriveService(receiptData: ReceiptDataShape): string {
@@ -299,7 +290,9 @@ const ReceiptSlip = forwardRef<HTMLDivElement, SlipProps>(function ReceiptSlip(
       {/* ── Body — name, service ───────────────────────────────────── */}
       <div style={{ margin: '12px 0' }}>
         <Row label="Patient:" value={receiptData.patientName} />
-        {receiptData.appointmentDate && <Row label="Date:" value={receiptData.appointmentDate} />}
+        {receiptData.appointmentDate && (
+          <Row label="Appointment:" value={formatReceiptDate(receiptData.appointmentDate)} />
+        )}
         {/* If we have allocations with items, render them as a table. Otherwise fallback to the old Service string. */}
         {receiptData.allocations &&
         receiptData.allocations.some((a) => a.items && a.items.length > 0) ? (

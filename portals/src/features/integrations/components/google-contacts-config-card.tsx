@@ -41,7 +41,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   expired: 'The connection request expired. Please try again.',
   'bad signature': 'The connection request was tampered with. Please try again.',
   no_refresh_token:
-    'Google did not return a refresh token. This usually means your Google account has already authorized this app — go to https://myaccount.google.com/permissions, remove "Framada", and try again.',
+    "Google did not return a refresh token. This usually means your Google account has already authorized this app — go to https://myaccount.google.com/permissions, remove the app you connected here (look for the name on Google's sign-in screen), and try again.",
   token_exchange_failed: 'Failed to complete the Google handshake. Check the backend logs.',
   access_denied: 'You declined access. Connect again if this was a mistake.',
 }

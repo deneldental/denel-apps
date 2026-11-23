@@ -67,11 +67,16 @@ export function PatientPrescriptionsTab({ patientId, patientName, canEdit = fals
       `/api/patient-cases/patient/${patientId}/prescription-stages`
     )
     if (res.success && res.data) {
-      // Inject patient object into each stage since it's not provided by this endpoint
+      // The server names the patient on every stage (name, printed ID, date of birth: the paper shows
+      // the age). The tab's own name stands in only for an older server that sends none.
       const formattedStages = res.data.map((stage) => ({
         ...stage,
         stageType: 'prescription',
-        patient: { id: patientId, name: patientName || 'Unknown Patient', patientId: null },
+        patient: stage.patient ?? {
+          id: patientId,
+          name: patientName || 'Unknown Patient',
+          patientId: null,
+        },
       })) as PrescriptionStageRow[]
       setStages(formattedStages)
     }

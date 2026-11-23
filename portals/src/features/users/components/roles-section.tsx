@@ -1,3 +1,9 @@
+import {
+  APP_SCOPE_OPTIONS,
+  appScopeLabel,
+  BUILT_IN_ROLE_APPS_NOTE,
+  type InterfaceScope,
+} from '@denel/rbac'
 import { ArrowRight, Minus, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '@/lib/api-client'
@@ -50,7 +56,7 @@ type RoleDetail = RoleSummary & {
 type EditState = {
   name: string
   description: string
-  scopes: ('portal' | 'pwa')[]
+  scopes: InterfaceScope[]
   bundleIds: string[]
 }
 
@@ -116,7 +122,7 @@ export function RolesSection() {
       const initial: EditState = {
         name: d.data.name,
         description: d.data.description ?? '',
-        scopes: d.data.scopes as ('portal' | 'pwa')[],
+        scopes: d.data.scopes as InterfaceScope[],
         bundleIds: d.data.bundles.map((b) => b.id),
       }
       setEditingRole(d.data)
@@ -135,10 +141,12 @@ export function RolesSection() {
       if (editingRole) {
         const ops: Promise<unknown>[] = [
           api.put(`/api/roles/${editingRole.id}/bundles`, { bundleIds: editState.bundleIds }),
-          api.put(`/api/roles/${editingRole.id}/scopes`, { scopes: editState.scopes }),
         ]
+        // A built-in role keeps the apps it comes with: the server refuses to change them, so they
+        // are neither offered nor sent (the boxes are switched off with the reason beside them).
         if (!editingRole.isSystem) {
           ops.push(
+            api.put(`/api/roles/${editingRole.id}/scopes`, { scopes: editState.scopes }),
             api.patch(`/api/roles/${editingRole.id}`, {
               name: editState.name,
               description: editState.description || null,
@@ -178,7 +186,7 @@ export function RolesSection() {
     }
   }
 
-  function toggleScope(scope: 'portal' | 'pwa') {
+  function toggleScope(scope: InterfaceScope) {
     setEditState((s) => ({
       ...s,
       scopes: s.scopes.includes(scope)
@@ -199,7 +207,7 @@ export function RolesSection() {
   // ── Diff preview ────────────────────────────────────────────────────────────
   // Compare the current edit state against the snapshot captured on open and
   // surface what will change. Helps the admin avoid stripping the wrong bundle
-  // or scope before the (irreversible) write fans out across three endpoints.
+  // or app before the (irreversible) write fans out across three endpoints.
   const bundleNameById = useMemo(() => {
     const m = new Map<string, string>()
     for (const b of allBundles) m.set(b.id, b.name)
@@ -241,6 +249,9 @@ export function RolesSection() {
 
   // ─── Render ─────────────────────────────────────────────────────────────────
 
+  // A built-in role's apps cannot be changed (the server refuses), so its boxes are switched off.
+  const appsFixed = editingRole?.isSystem === true
+
   if (loading) {
     return (
       <div className="space-y-3">
@@ -253,7 +264,7 @@ export function RolesSection() {
 
   if (error) {
     return (
-      <div className="rounded-lg border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive">
+      <div className="rounded-lg border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive-text">
         {error}
         <Button variant="link" size="sm" className="ml-2 p-0" onClick={load}>
           Retry
@@ -281,7 +292,7 @@ export function RolesSection() {
           <TableHeader>
             <TableRow>
               <TableHead>Role</TableHead>
-              <TableHead>Scopes</TableHead>
+              <TableHead>Apps</TableHead>
               <TableHead className="text-center">Bundles</TableHead>
               <TableHead className="w-[100px]" />
             </TableRow>
@@ -313,11 +324,11 @@ export function RolesSection() {
                   <TableCell>
                     <div className="flex gap-1.5">
                       {role.scopes.length === 0 ? (
-                        <span className="text-xs text-muted-foreground">—</span>
+                        <span className="text-xs text-muted-foreground">No apps</span>
                       ) : (
                         role.scopes.map((scope) => (
-                          <Badge key={scope} variant="outline" className="text-xs capitalize">
-                            {scope}
+                          <Badge key={scope} variant="outline" className="text-xs">
+                            {appScopeLabel(scope)}
                           </Badge>
                         ))
                       )}
@@ -396,20 +407,26 @@ export function RolesSection() {
               </div>
             )}
 
-            {/* Scopes */}
-            <div className="space-y-2">
-              <Label>Application Access</Label>
+            {/* Apps: the same three the HR app offers, each by its own name */}
+            <div className="space-y-2" role="group" aria-labelledby="role-apps-label">
+              <Label id="role-apps-label">Apps this role can sign in to</Label>
               <p className="text-xs text-muted-foreground">
-                Which interfaces can users with this role log into?
+                {appsFixed
+                  ? BUILT_IN_ROLE_APPS_NOTE
+                  : 'People with this role can sign in to the apps you tick.'}
               </p>
-              <div className="flex gap-4">
-                {(['portal', 'pwa'] as const).map((scope) => (
-                  <label key={scope} className="flex cursor-pointer items-center gap-2">
+              <div className="flex flex-wrap gap-4">
+                {APP_SCOPE_OPTIONS.map(({ value, label }) => (
+                  <label
+                    key={value}
+                    className={`flex items-center gap-2 ${appsFixed ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}
+                  >
                     <Checkbox
-                      checked={editState.scopes.includes(scope)}
-                      onCheckedChange={() => toggleScope(scope)}
+                      checked={editState.scopes.includes(value)}
+                      disabled={appsFixed}
+                      onCheckedChange={() => toggleScope(value)}
                     />
-                    <span className="text-sm capitalize">{scope}</span>
+                    <span className="text-sm">{label}</span>
                   </label>
                 ))}
               </div>
@@ -437,8 +454,8 @@ export function RolesSection() {
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5">
                               <span className="text-sm font-medium">{bundle.name}</span>
-                              <Badge variant="outline" className="text-[10px] capitalize">
-                                {bundle.scope}
+                              <Badge variant="outline" className="text-[10px]">
+                                {appScopeLabel(bundle.scope)}
                               </Badge>
                               {bundle.isSystem && (
                                 <Badge variant="secondary" className="text-[10px]">
@@ -479,7 +496,7 @@ export function RolesSection() {
               {diff.descChanged && <div className="text-muted-foreground">Description updated</div>}
               {diff.addedScopes.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-muted-foreground">Scopes added:</span>
+                  <span className="text-muted-foreground">Apps added:</span>
                   {diff.addedScopes.map((s) => (
                     <Badge
                       key={s}
@@ -487,22 +504,22 @@ export function RolesSection() {
                       className="border-emerald-500/50 text-[10px] text-emerald-700 dark:text-emerald-400"
                     >
                       <Plus className="mr-0.5 h-2.5 w-2.5" />
-                      {s}
+                      {appScopeLabel(s)}
                     </Badge>
                   ))}
                 </div>
               )}
               {diff.removedScopes.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-muted-foreground">Scopes removed:</span>
+                  <span className="text-muted-foreground">Apps removed:</span>
                   {diff.removedScopes.map((s) => (
                     <Badge
                       key={s}
                       variant="outline"
-                      className="border-destructive/50 text-[10px] text-destructive"
+                      className="border-destructive/50 text-[10px] text-destructive-text"
                     >
                       <Minus className="mr-0.5 h-2.5 w-2.5" />
-                      {s}
+                      {appScopeLabel(s)}
                     </Badge>
                   ))}
                 </div>
@@ -529,7 +546,7 @@ export function RolesSection() {
                     <Badge
                       key={id}
                       variant="outline"
-                      className="border-destructive/50 text-[10px] text-destructive"
+                      className="border-destructive/50 text-[10px] text-destructive-text"
                     >
                       <Minus className="mr-0.5 h-2.5 w-2.5" />
                       {bundleNameById.get(id) ?? id}

@@ -74,4 +74,26 @@ describe('confirmEstimate', () => {
       acceptedLineItemIds: ['l1'],
     })
   })
+
+  // Task 8.3 (P2-16): the doctor reception changed for a line (id → specialist, null = none) reaches the
+  // server, which applies it before the invoice is issued. It travels only when there is a change.
+  it('sends the doctors reception changed, when it is given them', async () => {
+    post.mockResolvedValue({ success: true })
+
+    await confirmEstimate('appt-1', payments, { lineDoctors: { l1: 'sp-1', l2: null } })
+
+    expect(post).toHaveBeenCalledWith('/api/worklist/appt-1/confirm', {
+      payments,
+      lineDoctors: { l1: 'sp-1', l2: null },
+    })
+  })
+
+  it('says nothing about the doctors when none was changed', async () => {
+    post.mockResolvedValue({ success: true })
+
+    await confirmEstimate('appt-1', payments, { lineDoctors: {} })
+    await confirmEstimate('appt-1', payments, { lineDoctors: undefined })
+
+    expect(post.mock.calls.map((c) => c[1])).toEqual([{ payments }, { payments }])
+  })
 })

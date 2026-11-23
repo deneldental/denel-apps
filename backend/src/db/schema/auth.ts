@@ -201,19 +201,28 @@ export const twoFactor = pgTable('two_factor', {
   verified: boolean('verified').default(true).notNull(),
 })
 
-export const session = pgTable('session', {
-  id: text('id').primaryKey(),
-  expiresAt: timestamp('expiresAt').notNull(),
-  token: text('token').notNull().unique(),
-  createdAt: timestamp('createdAt').notNull(),
-  updatedAt: timestamp('updatedAt').notNull(),
-  ipAddress: text('ipAddress'),
-  userAgent: text('userAgent'),
-  userId: text('userId')
-    .notNull()
-    .references(() => user.id, { onDelete: 'cascade' }),
-  impersonatedBy: text('impersonatedBy'), // Better Auth admin plugin field for impersonation
-})
+export const session = pgTable(
+  'session',
+  {
+    id: text('id').primaryKey(),
+    expiresAt: timestamp('expiresAt').notNull(),
+    token: text('token').notNull().unique(),
+    createdAt: timestamp('createdAt').notNull(),
+    updatedAt: timestamp('updatedAt').notNull(),
+    ipAddress: text('ipAddress'),
+    userAgent: text('userAgent'),
+    userId: text('userId')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    impersonatedBy: text('impersonatedBy'), // Better Auth admin plugin field for impersonation
+    // The app the session was signed in to: portal / hr / reports / patient / pwa (the Team app).
+    // Stamped on creation by auth.ts (P1-25, migration 0237); NULL for a session made before it.
+    appScope: text('appScope'),
+  },
+  // Every query for one person's sessions (migration 0238, audit 2 L2-9); the lookup by token has
+  // its own unique index.
+  (t) => [index('session_userId_idx').on(t.userId)]
+)
 
 export const account = pgTable('account', {
   id: text('id').primaryKey(),

@@ -27,11 +27,12 @@
 import { Hono } from 'hono'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
+import { isLocalDatabaseUrl } from '../_local-db'
 
 // ── Gate ─────────────────────────────────────────────────────────────────────
 
 const RAW_DB_URL = process.env.DATABASE_URL ?? ''
-const IS_LOCAL = /@(localhost|127\.0\.0\.1|host\.docker\.internal)([:/]|$)/.test(RAW_DB_URL)
+const IS_LOCAL = isLocalDatabaseUrl(RAW_DB_URL)
 /** Never run against Neon/production — this suite commits rows. */
 const skip = !IS_LOCAL
 
@@ -58,7 +59,6 @@ vi.mock('../../src/lib/audit', () => ({
 }))
 vi.mock('../../src/lib/sms', () => ({
   sendSMS: vi.fn(async () => ({ success: true })),
-  DEFAULT_SMS_TEMPLATES: { welcome: 'welcome {Patientname}' },
 }))
 vi.mock('../../src/lib/logger', () => ({
   logError: vi.fn(),

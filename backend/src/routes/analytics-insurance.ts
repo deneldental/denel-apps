@@ -13,6 +13,7 @@ import { parsePeriod } from '../lib/analytics-period'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { paymentDay, receivedBetween } from '../lib/received-payments'
 import type { HonoEnv } from '../lib/types'
 
 const analyticsInsuranceApp = new Hono<HonoEnv>()
@@ -52,7 +53,9 @@ analyticsInsuranceApp.get('/insurance', async (c) => {
       pricingDocsRows,
       companyCountRow,
     ] = await Promise.all([
-      // Payer mix: revenue grouped by payment method within window
+      // Payer mix: money received, grouped by payment method within window (the one definition,
+      // lib/received-payments.ts: a payment made from the patient's credit is not new money, and a
+      // refund paid out is not revenue). The insurer's own payments stay: that is the page's point.
       db
         .select({
           method: payments.method,
@@ -60,32 +63,20 @@ analyticsInsuranceApp.get('/insurance', async (c) => {
           count: sql<number>`COUNT(*)::int`,
         })
         .from(payments)
-        .where(
-          and(
-            eq(payments.status, 'posted'),
-            gte(payments.createdAt, windowStart),
-            sql`${payments.createdAt} < ${windowEnd}`
-          )
-        )
+        .where(receivedBetween(windowStart, windowEnd))
         .groupBy(payments.method),
 
-      // Monthly trend: insurance vs OOP
+      // Monthly trend: insurance vs OOP, each payment on the month of its payment day
       db
         .select({
-          month: sql<string>`TO_CHAR(DATE_TRUNC('month', ${payments.createdAt}), 'YYYY-MM')`,
+          month: sql<string>`TO_CHAR(DATE_TRUNC('month', ${paymentDay}::timestamp), 'YYYY-MM')`,
           method: payments.method,
           amount: sql<number>`COALESCE(SUM(${payments.amount}), 0)::float`,
         })
         .from(payments)
-        .where(
-          and(
-            eq(payments.status, 'posted'),
-            gte(payments.createdAt, windowStart),
-            sql`${payments.createdAt} < ${windowEnd}`
-          )
-        )
-        .groupBy(sql`DATE_TRUNC('month', ${payments.createdAt})`, payments.method)
-        .orderBy(sql`DATE_TRUNC('month', ${payments.createdAt})`),
+        .where(receivedBetween(windowStart, windowEnd))
+        .groupBy(sql`DATE_TRUNC('month', ${paymentDay}::timestamp)`, payments.method)
+        .orderBy(sql`DATE_TRUNC('month', ${paymentDay}::timestamp)`),
 
       // Reconciliation per company — charged vs paid
       db

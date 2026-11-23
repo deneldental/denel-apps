@@ -1,14 +1,12 @@
+import { validatePasswordChange } from '@denel/utils'
 import { authClient } from '@/lib/auth-client'
 
 /**
- * The backend's minimum (`MIN_PASSWORD_LENGTH` in backend/src/lib/password-policy.ts).
- * Better Auth enforces it too; checking here only spares a round trip.
- */
-export const MIN_PASSWORD_LENGTH = 12
-const MAX_PASSWORD_LENGTH = 128
-
-/**
  * F20 / D8 — the person replaces the password an administrator set for them.
+ *
+ * The form is checked first with the one password rule (`validatePasswordChange` in
+ * `@denel/utils`, P1-16), which the server applies again; `identifier` is the account's e-mail
+ * address, which the new password may not contain.
  *
  * `revokeOtherSessions` always: whoever was handed the old password might hold a session,
  * and a forced change that leaves it alive is not a change of hands. Better Auth issues a
@@ -17,29 +15,17 @@ const MAX_PASSWORD_LENGTH = 128
 export async function changePassword(
   currentPassword: string,
   newPassword: string,
-  confirmPassword: string
+  confirmPassword: string,
+  identifier?: string | null
 ): Promise<{ error?: string; success: boolean }> {
-  if (!currentPassword) {
-    return { error: 'Enter the password you were given.', success: false }
-  }
-  if (newPassword.length < MIN_PASSWORD_LENGTH) {
-    return {
-      error: `Your new password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
-      success: false,
-    }
-  }
-  if (newPassword.length > MAX_PASSWORD_LENGTH) {
-    return {
-      error: `Your new password must be at most ${MAX_PASSWORD_LENGTH} characters.`,
-      success: false,
-    }
-  }
-  if (newPassword === currentPassword) {
-    return { error: 'Choose a password different from the one you were given.', success: false }
-  }
-  if (newPassword !== confirmPassword) {
-    return { error: 'The two new passwords do not match.', success: false }
-  }
+  const check = validatePasswordChange({
+    current: currentPassword,
+    next: newPassword,
+    confirm: confirmPassword,
+    identifier,
+    mode: 'forced',
+  })
+  if (!check.ok) return { error: check.error, success: false }
 
   const { error } = await authClient.changePassword({
     currentPassword,

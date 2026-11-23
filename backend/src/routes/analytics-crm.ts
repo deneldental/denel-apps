@@ -323,7 +323,7 @@ analyticsCrmApp.get('/crm', async (c) => {
         remindersByStatus,
         pwaFunnel: [
           { stage: 'Total patients', count: totalPatients },
-          { stage: 'PWA enabled', count: pwaEnabled },
+          { stage: 'Patient app enabled', count: pwaEnabled },
           { stage: 'Active in period', count: pwaActiveInPeriod },
         ],
       },

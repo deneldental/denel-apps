@@ -2,21 +2,20 @@
  * `crm:automation_policies` (Settings → CRM → Automations) as both the backend
  * and the portal read it — settings-domain-audit S5-B.
  *
- *   reminder24h / reminder2h / reminderTemplate — two global-default appointment
- *     reminder stages the backend keeps in `appointment_type_reminders`.
  *   birthdayGreetings / birthdaySendTime / birthdayTemplate — the daily CRM
  *     auto-queue's birthday segment (queued for staff confirmation).
  *   recall*Months — presets offered when a recare plan is created.
  *   quietHours* — the scheduler holds queued sends inside the window.
+ *
+ * Appointment reminders are not here: they are set up in Scheduling →
+ * Appointment Reminders only (walk P1-11). A value saved before that still
+ * carries `reminder24h`, `reminder2h` and `reminderTemplate`; they are ignored.
  *
  * Templates use the engine's `{placeholder}` form; the older `{{snake_case}}`
  * tags some rows still carry are rewritten by `normalizeSmsTags`.
  */
 
 export interface CrmAutomationPolicies {
-  reminder24h: boolean
-  reminder2h: boolean
-  reminderTemplate: string
   birthdayGreetings: boolean
   /** `HH:mm`, clinic-local. */
   birthdaySendTime: string
@@ -30,10 +29,6 @@ export interface CrmAutomationPolicies {
 }
 
 export const DEFAULT_CRM_POLICIES: CrmAutomationPolicies = {
-  reminder24h: true,
-  reminder2h: true,
-  reminderTemplate:
-    'Hello {patientName}, this is a reminder of your dental appointment on {appointmentDate} at {appointmentTime}. Please call us if you need to reschedule.',
   birthdayGreetings: true,
   birthdaySendTime: '09:00',
   birthdayTemplate:
@@ -121,9 +116,6 @@ export function normalizeCrmPolicies(raw: unknown): CrmAutomationPolicies {
   const r = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
   const d = DEFAULT_CRM_POLICIES
   return {
-    reminder24h: bool(r.reminder24h, d.reminder24h),
-    reminder2h: bool(r.reminder2h, d.reminder2h),
-    reminderTemplate: template(r.reminderTemplate, d.reminderTemplate),
     birthdayGreetings: bool(r.birthdayGreetings, d.birthdayGreetings),
     birthdaySendTime: clock(r.birthdaySendTime, d.birthdaySendTime),
     birthdayTemplate: template(r.birthdayTemplate, d.birthdayTemplate),

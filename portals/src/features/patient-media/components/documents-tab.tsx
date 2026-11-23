@@ -30,6 +30,7 @@ import { useToothNotation } from '@/features/clinical/use-clinical-preferences'
 import type { XrayRecord } from '@/features/xrays/types'
 import { uploadFile } from '@/lib/actions/upload'
 import { api } from '@/lib/api-client'
+import { useCan } from '@/lib/permissions-context'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { Button } from '@/shared/components/ui/button'
@@ -187,6 +188,18 @@ function TagPill({
 export function DocumentsTab({ patientId, canEdit = true }: DocumentsTabProps) {
   const { toothLabel } = useToothNotation()
   const [filter, setFilter] = useState<FilterValue>('all')
+
+  // Delete asks the permission the server asks, by what the item is (`routes/patient-media.ts`,
+  // `routes/xrays.ts`): a document or photo marked clinical needs medical_records:delete, any other one
+  // patients:delete, and an X-ray xrays:delete. `canEdit` (patients:update) is for the upload form only:
+  // it neither grants nor withholds a delete.
+  const canDeletePatientMedia = useCan('patients', 'delete')
+  const canDeleteClinicalMedia = useCan('medical_records', 'delete')
+  const canDeleteXray = useCan('xrays', 'delete')
+  function canDelete(item: MediaItem): boolean {
+    if (item.mediaType === 'xray') return canDeleteXray
+    return item.source.clinicalScope ? canDeleteClinicalMedia : canDeletePatientMedia
+  }
 
   // Upload composer state (document-only for v1).
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -624,7 +637,7 @@ export function DocumentsTab({ patientId, canEdit = true }: DocumentsTabProps) {
                               <ExternalLink className="mr-2 h-4 w-4" />
                               Open in new tab
                             </DropdownMenuItem>
-                            {canEdit && (
+                            {canDelete(item) && (
                               <DropdownMenuItem
                                 onClick={() => setDeleteTarget(item)}
                                 className="text-destructive focus:text-destructive"

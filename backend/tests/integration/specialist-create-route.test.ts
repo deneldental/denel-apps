@@ -8,14 +8,16 @@
  * server error" with no hint of what to change.
  *
  * Runs against a REAL Postgres with COMMITTED rows, cleaned up by name/email
- * prefix. Gated on DATABASE_URL like every other integration test.
+ * prefix. Gated on a database on this machine whose name is `denel` or
+ * `denel_*` (`isLocalDb`: these tests COMMIT rows).
  */
 import { randomUUID } from 'node:crypto'
 import { eq, ilike, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
-import { getTestDb, noDb } from './_setup'
+import { isLocalDb, TEST_PASSWORD } from './_session'
+import { getTestDb } from './_setup'
 
 vi.mock('../../src/lib/rbac')
 vi.mock('../../src/lib/audit', () => ({ recordDiffAudit: vi.fn(), createAuditLog: vi.fn() }))
@@ -32,7 +34,6 @@ const mockGetCurrentUser = vi.mocked(getCurrentUser)
 const mockCheckPermission = vi.mocked(checkPermission)
 
 const PREFIX = '__it_sc_'
-const PASSWORD = 'a-long-enough-password'
 let adminUserId: string
 
 const app = new Hono<HonoEnv>().route('/api/specialists', specialistsApp)
@@ -70,7 +71,7 @@ async function makeExistingUser(addr: string) {
   return row
 }
 
-describe.skipIf(noDb)('POST /api/specialists — creating a portal login', () => {
+describe.skipIf(!isLocalDb)('POST /api/specialists — creating a portal login', () => {
   beforeAll(async () => {
     const db = getTestDb()
     const admin = await db.query.user.findFirst({
@@ -107,7 +108,7 @@ describe.skipIf(noDb)('POST /api/specialists — creating a portal login', () =>
   const payload = (over: Record<string, unknown>) => ({
     name: `${PREFIX}Dr Test`,
     specialistType: 'internal',
-    password: PASSWORD,
+    password: TEST_PASSWORD,
     portalAccess: true,
     ...over,
   })

@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, Loader2, Mail, Plus, X } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { leftOutSentence } from '@/features/messaging/lib/send-outcome'
 import { type EmailRecipient, getEmailConfigStatus, sendEmail } from '@/lib/actions/email'
 import { getPatients } from '@/lib/actions/patients'
 import { useApiQuery } from '@/lib/query'
@@ -39,7 +40,9 @@ interface SelectedRecipient {
  * `sendEmail` action. The gateway answers `503` when `RESEND_API_KEY` is
  * absent, so we probe `getEmailConfigStatus()` on mount and surface a
  * not-configured banner (send is disabled). Failures bubble through
- * `surfaceApiError`; success / partial-send counts go through a toast.
+ * `surfaceApiError`; success / partial-send counts go through a toast. The server leaves out a
+ * patient who asked not to be contacted or is archived and answers how many (`skippedDoNotContact`):
+ * the toast says so, and a batch with nobody left to e-mail is the server's own sentence (a 400).
  */
 const EMAIL_CONFIG_STATUS_KEY = ['messaging', 'email', 'config-status'] as const
 
@@ -123,20 +126,29 @@ export function EmailComposerTab() {
     const res = await sendEmail(payload, undefined, 'custom')
     setSending(false)
 
-    if (!res.success) {
+    // The gateway's counts sit on the answer itself, not under `data`. When SOME e-mails failed the
+    // server answers 207 with `success: false`, which is not a refusal: the others went out, so say
+    // how many each way. When none went out it is a failure like any other.
+    const failed = res.failed ?? 0
+    const went = res.sent
+    const partial = failed > 0 && went !== undefined && went > 0
+    if (!res.success && !partial) {
       // 503 (not configured) flips the banner so the operator gets the why.
       if (res.error?.toLowerCase().includes('not configured')) setConfiguredOverride(false)
       surfaceApiError(res, 'Failed to send email')
       return
     }
 
-    const failed = res.data?.failed ?? 0
-    if (failed > 0) {
-      const sent = res.data?.sent ?? recipients.length - failed
-      toast.warning(`Sent ${sent}, ${failed} failed`)
+    // What the server did: a patient who asked not to be contacted, or is archived, is left out of
+    // an e-mail, so the sentences count who it went to, not who was listed (Task 8.12).
+    const leftOut = res.skippedDoNotContact ?? 0
+    const leftOutText = leftOut > 0 ? `; ${leftOutSentence(leftOut)}` : ''
+    if (partial) {
+      toast.warning(`Sent ${went}, ${failed} failed${leftOutText}`)
     } else {
+      const sent = went ?? recipients.length - leftOut
       toast.success(
-        `Email sent to ${recipients.length} ${recipients.length === 1 ? 'recipient' : 'recipients'}`
+        `Email sent to ${sent} ${sent === 1 ? 'recipient' : 'recipients'}${leftOutText}`
       )
     }
     setRecipients([])

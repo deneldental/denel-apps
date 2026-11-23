@@ -27,6 +27,7 @@ import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
+import { surfaceApiError } from '@/shared/lib/api-error'
 import { localDateISO } from '@/shared/lib/dates'
 import { formatCurrency } from '@/shared/utils/currency'
 
@@ -68,14 +69,21 @@ export function WalletTopUpDialog({
   const [receiptData, setReceiptData] = useState<ReceiptDataShape | null>(null)
   const [receiptOpen, setReceiptOpen] = useState(false)
 
-  useEffect(() => {
-    if (!open) return
+  // Back to a form nobody has touched. It is done when the dialog opens, and again once the top-up is
+  // posted and once the form is discarded: a parent that has not closed the dialog yet must not be left
+  // holding fields that still count as unsaved (the browser asked "Leave site?" about a top-up taken).
+  const resetFields = useCallback(() => {
     setMethod('cash')
     setAmount('')
     setReference('')
     setReferenceBlurred(false)
     setPaymentDate(localDateISO())
-  }, [open])
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    resetFields()
+  }, [open, resetFields])
 
   // The field is CEDIS (type="number", placeholder "0.00"), but `currentBalance`
   // and the payment API are in cents. This used to post `amountNum` straight
@@ -90,8 +98,12 @@ export function WalletTopUpDialog({
 
   const isDirty = amount !== '' || reference !== ''
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
-    onClose: () => onOpenChange(false),
+    onClose: () => {
+      onOpenChange(false)
+      resetFields()
+    },
   })
 
   const handleSubmit = useCallback(() => {
@@ -113,14 +125,19 @@ export function WalletTopUpDialog({
         // wallet on post.
         allocations: [],
       }
+      // A refusal is an answer, so it is said here and not thrown: `submit` has no catch, and a throw
+      // from this callback was an unhandled rejection with nothing on screen. The amount stays typed (it
+      // is not saved, so the guard keeps asking) and nothing is tried a second time on its own.
       const draftRes = await createDraftPayment(draft)
       if (!draftRes.success || !draftRes.data) {
-        throw new Error(draftRes.error ?? 'Failed to create top-up draft')
+        surfaceApiError(draftRes, 'Failed to create top-up draft')
+        return
       }
       const paymentId = draftRes.data.id
       const postRes = await postDraftPayment(paymentId)
       if (!postRes.success) {
-        throw new Error(postRes.error ?? 'Failed to post top-up')
+        surfaceApiError(postRes, 'Failed to post top-up')
+        return
       }
 
       toast.success(`Wallet topped up by ${formatCurrency(amountNum)}`)
@@ -134,6 +151,7 @@ export function WalletTopUpDialog({
         toast.warning('Top-up posted — receipt unavailable')
       }
       onOpenChange(false)
+      resetFields()
     })
   }, [
     amountNum,
@@ -145,6 +163,7 @@ export function WalletTopUpDialog({
     patientId,
     onPosted,
     onOpenChange,
+    resetFields,
   ])
 
   return (

@@ -5,6 +5,7 @@
  * All routes require a valid patient_session cookie (enforced by getSessionPatient).
  */
 
+import { chartTeethAsFdi } from '@denel/utils'
 import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
@@ -45,6 +46,46 @@ import { getSessionPatient } from './patient-auth'
 import { buildLedgerEntries } from './patient-statements'
 
 const patientPortalApp = new Hono<HonoEnv>()
+
+/**
+ * The columns of an invoice the patient app is sent. An invoice row also carries what staff wrote for
+ * the clinic: the doctor's note on an estimate (`internalNote`, Task 8.6 / P2-22), the invoice's
+ * description and its deprecated treatments list, and who created, archived or voided it and why. The
+ * list is explicit so that a column added to the table later is not sent to patients by default:
+ * `integration/patient-portal-statement.test.ts` pins it.
+ */
+const PATIENT_APP_INVOICE_COLUMNS = {
+  id: true,
+  invoiceNumber: true,
+  type: true,
+  status: true,
+  installmentNumber: true,
+  amount: true,
+  paidAmount: true,
+  subtotal: true,
+  discountTotal: true,
+  taxTotal: true,
+  total: true,
+  balance: true,
+  currency: true,
+  dueDate: true,
+  issueDate: true,
+  issuedAt: true,
+  createdAt: true,
+} as const
+
+/**
+ * The same for a row of the patient's wallet. Its `description` is what staff typed when they adjusted
+ * the credit, and the row says which staff member made it (`createdById`); the app draws neither (it
+ * does not draw these rows), so only the figures are sent.
+ */
+const PATIENT_APP_WALLET_ROW_COLUMNS = {
+  id: true,
+  type: true,
+  amount: true,
+  sourceType: true,
+  createdAt: true,
+} as const
 
 // Middleware — every route in this app requires a valid patient session
 patientPortalApp.use('/*', async (c, next) => {
@@ -104,8 +145,9 @@ patientPortalApp.get('/records', async (c) => {
 
 // Patient-safe one-line summary of a case stage's clinical data. Deliberately
 // excludes raw images (base64), internal ids, and staff-only free-text notes.
+// Exported so the unit test can call it without a database.
 // biome-ignore lint/suspicious/noExplicitAny: stage `data` is loosely-typed jsonb
-function summarizeStage(stageType: string, data: any): string | null {
+export function summarizeStage(stageType: string, data: any): string | null {
   if (!data || typeof data !== 'object') return null
   switch (stageType) {
     case 'patient_concern':
@@ -132,8 +174,12 @@ function summarizeStage(stageType: string, data: any): string | null {
         return data.conditions
           .map(
             // biome-ignore lint/suspicious/noExplicitAny: loose
-            (c: any) =>
-              `${c.label ?? c.type}${Array.isArray(c.teeth) && c.teeth.length ? ` (${c.teeth.join(', ')})` : ''}`
+            (c: any) => {
+              // The patient app keeps FDI: a chart saved before Task 8.14 holds Universal numbers
+              // and says so by having no `notation: 'fdi'` marker (`chartTeethAsFdi`).
+              const teeth = chartTeethAsFdi(data, c.teeth)
+              return `${c.label ?? c.type}${teeth.length ? ` (${teeth.join(', ')})` : ''}`
+            }
           )
           .join(' · ')
       }
@@ -249,6 +295,7 @@ patientPortalApp.get('/payments', async (c) => {
     // and void/draft/written-off statuses. Balances come from the `balance`
     // column (not legacy amount − paidAmount) so totals tally with the portal.
     db.query.invoices.findMany({
+      columns: PATIENT_APP_INVOICE_COLUMNS,
       where: and(
         eq(invoices.patientId, patient.id),
         eq(invoices.archived, false),
@@ -261,6 +308,7 @@ patientPortalApp.get('/payments', async (c) => {
       where: eq(patientWallets.patientId, patient.id),
     }),
     db.query.walletTransactions.findMany({
+      columns: PATIENT_APP_WALLET_ROW_COLUMNS,
       where: eq(walletTransactions.patientId, patient.id),
       orderBy: [desc(walletTransactions.createdAt)],
       limit: 50,
@@ -700,9 +748,15 @@ patientPortalApp.get('/payment-history', async (c) => {
 patientPortalApp.get('/statement', async (c) => {
   const patient = c.get('patientUser')!
   const db = getDb(process.env.DATABASE_URL!)
-  const fromDate = new Date(0)
   const toDate = new Date()
-  const { entries, amountDue } = await buildLedgerEntries(db, patient.id, fromDate, toDate)
+  // All activity, from the first: the ledger takes the epoch, but the page must not print it as a date
+  // ("1970-01-01 -"), so it is told there is no start.
+  const { entries, opening, totals, amountDue, creditOnAccount } = await buildLedgerEntries(
+    db,
+    patient.id,
+    new Date(0),
+    toDate
+  )
   const branding = await getBranding().catch(() => null)
   const pdf = await renderHtmlToPdf(
     renderStatementHtml({
@@ -711,17 +765,20 @@ patientPortalApp.get('/statement', async (c) => {
       clinicAddress: branding?.address ?? null,
       patientName: patient.name,
       patientIdDisplay: patient.patientId ?? null,
-      fromDate,
+      fromDate: null,
       toDate,
       entries,
+      opening,
+      totals,
       amountDue,
+      creditOnAccount,
       generatedAt: toDate,
       generatedByName: patient.name,
     })
   )
   return c.body(new Uint8Array(pdf), 200, {
     'Content-Type': 'application/pdf',
-    'Content-Disposition': 'attachment; filename="framada-statement.pdf"',
+    'Content-Disposition': 'attachment; filename="denel-statement.pdf"',
   })
 })
 
@@ -778,7 +835,8 @@ patientPortalApp.get('/payment-history/:id/receipt', async (c) => {
       amount: Number(pay.amount),
       status: pay.status,
       paymentDate: pay.paymentDate ?? pay.createdAt,
-      description: pay.description,
+      // Not `pay.description`: it holds what reception typed on the payment and the "[Ledger Adjustment
+      // by ...]" lines, which are the clinic's. The app never drew it.
       patientName: patient.name,
       patientIdDisplay: patient.patientId,
       allocations,

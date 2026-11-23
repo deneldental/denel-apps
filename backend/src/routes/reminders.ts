@@ -1,23 +1,32 @@
-import { formatCurrency } from '@denel/utils'
-import { and, desc, eq, inArray } from 'drizzle-orm'
+import { paymentReminderText } from '@denel/utils'
+import { eq, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
-import { smsMessages } from '../db/schema'
-import { clinicSettings } from '../db/schema/operations'
+import { patients, smsMessages } from '../db/schema'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { contactPhoneOf } from '../lib/patient-contact'
+import {
+  isCoolingDown,
+  lastPaymentReminderSent,
+  PAYMENT_REMINDER_TYPE,
+  paymentReminderCooldownHours,
+} from '../lib/payment-reminder-cooldown'
+import { overdueAmountForPatient } from '../lib/plan-overdue'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
+import { clinicNameForSms } from '../lib/sms-templates'
 import type { HonoEnv } from '../lib/types'
 
-const DEFAULT_COOLDOWN_HOURS = 24
-
 const remindersApp = new Hono<HonoEnv>()
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 // GET /api/reminders/payment/cooldown-status
 // Returns the timestamp of the last successful payment_reminder SMS per phone,
 // plus the configured cooldown window. Used by the dashboard to gate the
-// "Remind" button without spamming patients.
+// "Remind" button without spamming patients. POST /payment enforces the same
+// window itself (lib/payment-reminder-cooldown.ts is the one source of both).
 remindersApp.get('/payment/cooldown-status', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -34,20 +43,7 @@ remindersApp.get('/payment/cooldown-status', async (c) => {
   const db = getDb(process.env.DATABASE_URL!)
 
   // Read cooldown from settings kv (default 24 h if not set)
-  let cooldownHours = DEFAULT_COOLDOWN_HOURS
-  try {
-    const [setting] = await db
-      .select({ value: clinicSettings.value })
-      .from(clinicSettings)
-      .where(eq(clinicSettings.key, 'reminder_payment_cooldown_hours'))
-      .limit(1)
-    if (setting?.value) {
-      const parsed = Number(setting.value)
-      if (!Number.isNaN(parsed) && parsed > 0) cooldownHours = parsed
-    }
-  } catch {
-    // non-critical — fall back to default
-  }
+  const cooldownHours = await paymentReminderCooldownHours(db)
 
   // Build last-sent map
   const lastSentMap: Record<string, string | null> = {}
@@ -57,24 +53,8 @@ remindersApp.get('/payment/cooldown-status', async (c) => {
 
   if (phones.length > 0) {
     try {
-      const rows = await db
-        .select({ recipient: smsMessages.recipient, sentAt: smsMessages.sentAt })
-        .from(smsMessages)
-        .where(
-          and(
-            eq(smsMessages.type, 'payment_reminder'),
-            eq(smsMessages.status, 'sent'),
-            inArray(smsMessages.recipient, phones)
-          )
-        )
-        .orderBy(desc(smsMessages.sentAt))
-
-      // First occurrence per phone (DESC order → latest first)
-      for (const row of rows) {
-        if (lastSentMap[row.recipient] === null) {
-          lastSentMap[row.recipient] = row.sentAt.toISOString()
-        }
-      }
+      const last = await lastPaymentReminderSent(db, phones)
+      for (const [phone, sentAt] of last) lastSentMap[phone] = sentAt.toISOString()
     } catch (error) {
       logError(error, { route: 'reminders.cooldown-status', userId: user.id })
     }
@@ -84,6 +64,11 @@ remindersApp.get('/payment/cooldown-status', async (c) => {
 })
 
 // POST /api/reminders/payment
+//
+// The request names the PATIENT; the name, the number to text and the amount are read here
+// (batch B2, 3-10). The body used to carry all three, and the server stated the client's figure as
+// the debt without looking at the ledger. An old browser tab that still sends them is not refused
+// for it — its fields are simply not used — but a request with no `patientId` is told to reload.
 remindersApp.post('/payment', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -91,32 +76,132 @@ remindersApp.post('/payment', async (c) => {
   if (!(await checkPermission(c, user.id, MODULES.SMS as string, ACTIONS.CREATE as string)))
     return c.json({ error: 'Unauthorized' }, 403)
 
-  const { patientName, patientPhone, amountDue, isChild, guardianPhone } = await c.req.json()
+  const body = (await c.req.json().catch(() => null)) as { patientId?: unknown } | null
+  const patientId = typeof body?.patientId === 'string' ? body.patientId.trim() : ''
+  // No patient, or one that is not an id (a page from before this change): reload, not a 500 from
+  // the database refusing the text as an id.
+  if (!UUID.test(patientId)) return c.json({ error: 'Reload the page and try again.' }, 400)
+
   const db = getDb(process.env.DATABASE_URL!)
 
   try {
-    const recipientPhone = isChild && guardianPhone ? guardianPhone : patientPhone
-    if (!recipientPhone) return c.json({ error: 'No phone' }, 400)
+    const patient = await db.query.patients.findFirst({
+      where: eq(patients.id, patientId),
+      columns: {
+        id: true,
+        name: true,
+        phone: true,
+        isChild: true,
+        guardianName: true,
+        guardianPhone: true,
+      },
+    })
+    if (!patient) return c.json({ error: 'Patient not found' }, 404)
 
-    const formattedAmount = formatCurrency(amountDue)
+    // A child is reached through the guardian.
+    const recipientPhone = contactPhoneOf(patient)
+    if (!recipientPhone) return c.json({ error: 'This patient has no phone number.' }, 400)
 
-    const message = `Dear ${patientName}, this is a gentle reminder about your outstanding payment of ${formattedAmount}. Please contact Denel Dental Clinic to arrange payment. Thank you!`
+    // What the ledger says, in cents — the figure the dashboard card lists.
+    const owed = await overdueAmountForPatient(db, patient.id)
+    if (!(owed > 0)) {
+      return c.json(
+        { error: 'This patient has nothing outstanding.', code: 'NOTHING_OUTSTANDING' },
+        409
+      )
+    }
 
-    const result = await sendSMS([{ phone: recipientPhone, message }])
-
-    // Always persist — even on failure — so the admin can see the attempt.
-    await db.insert(smsMessages).values({
-      recipient: recipientPhone,
-      content: message,
-      type: 'payment_reminder',
-      status: result.success ? 'sent' : 'failed',
-      from: 'Denel',
-      sentById: user.id,
+    // GSM-7 only: `formatCurrency` wrote the cedi sign, which is not in the GSM alphabet and turned
+    // this one-message text into three. Every other money text says `GHS ` + the grouped figure, and
+    // the dashboard's question shows this same text (paymentReminderText, @denel/utils). A child's
+    // reminder goes to the guardian, so it is addressed to the guardian and says whom it is for.
+    const message = paymentReminderText({
+      patientName: patient.name,
+      isChild: patient.isChild,
+      guardianName: patient.guardianName,
+      guardianPhone: patient.guardianPhone,
+      amountInCents: owed,
+      clinicName: await clinicNameForSms(),
     })
 
+    // The cooldown check and the reservation happen under one lock per number: two requests at once
+    // cannot both find the window empty. The check reads the same rows cooldown-status does. The
+    // reservation is the log row itself, written as `sent` (only a `sent` row starts the cooldown)
+    // and COMMITTED before anything is sent, so the Hubtel call does not hold a pooled connection or
+    // the lock, and a bookkeeping step that fails after the text went out can no longer roll the row
+    // back and let a retry text the patient twice (final review R2-8).
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`payment-reminder:${recipientPhone}`}))`
+      )
+
+      const hours = await paymentReminderCooldownHours(tx)
+      const lastSent = (await lastPaymentReminderSent(tx, [recipientPhone])).get(recipientPhone)
+      if (isCoolingDown(lastSent, hours)) {
+        return { kind: 'cooling' as const, hours, lastSent: lastSent as Date }
+      }
+
+      const [row] = await tx
+        .insert(smsMessages)
+        .values({
+          recipient: recipientPhone,
+          content: message,
+          type: PAYMENT_REMINDER_TYPE,
+          status: 'sent',
+          patientId: patient.id,
+          sentById: user.id,
+        })
+        .returning({ id: smsMessages.id })
+      return { kind: 'reserved' as const, id: row.id }
+    })
+
+    if (outcome.kind === 'cooling') {
+      return c.json(
+        {
+          error: `A payment reminder was already sent to this patient in the last ${outcome.hours} hours.`,
+          code: 'COOLDOWN',
+          lastSentAt: outcome.lastSent.toISOString(),
+          cooldownHours: outcome.hours,
+        },
+        429
+      )
+    }
+
+    // The send, outside the lock. It never throws by design; if it does, that is a failed send too.
+    let result: Awaited<ReturnType<typeof sendSMS>>
+    try {
+      result = await sendSMS([{ phone: recipientPhone, message }])
+    } catch (sendError) {
+      result = {
+        success: false,
+        error: sendError instanceof Error ? sendError.message : 'SMS failed',
+      }
+    }
+
     if (!result.success) {
+      // Release the reservation, so the patient can be reminded again; the row stays in the log as a
+      // failure, as before. If this write fails too the row stays `sent` — no second text before the
+      // window passes, the safe way round — and the failure is logged.
+      try {
+        await db.update(smsMessages).set({ status: 'failed' }).where(eq(smsMessages.id, outcome.id))
+      } catch (releaseError) {
+        logError(releaseError, { route: 'reminders.payment.release', userId: user.id })
+      }
       logError(result.error, { route: 'reminders.payment', userId: user.id, recipientPhone })
       return c.json({ error: 'SMS send failed', code: 'SMS_SEND_FAILED' }, 500)
+    }
+
+    // The text went out. Record the sender it went out under; the row already counts as sent, so
+    // failing here changes nothing for the patient or the clinic.
+    if (result.from) {
+      try {
+        await db
+          .update(smsMessages)
+          .set({ from: result.from })
+          .where(eq(smsMessages.id, outcome.id))
+      } catch (noteError) {
+        logError(noteError, { route: 'reminders.payment.sender', userId: user.id })
+      }
     }
 
     return c.json({ success: true })

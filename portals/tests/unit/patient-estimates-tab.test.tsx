@@ -133,6 +133,51 @@ describe('PatientEstimatesTab — what a doctor sees', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  // Task 8.6 (P2-22): an estimate's invoice has no description of its own any more (the doctor's note
+  // lives in `note`), so the row's title would have read a bare "Estimate" for every one of them.
+  it('a null invoice title falls back to the invoice number', async () => {
+    perms.held = new Set(['estimates:read'])
+    route({
+      '/api/patients/': () => PATIENT,
+      '/api/estimates/patient/p-1': () => ({
+        success: true,
+        data: [
+          row({ id: 'a', invoiceNumber: 'INV-0099', description: null }),
+          row({ id: 'b', invoiceNumber: 'INV-0100', description: '   ' }),
+        ],
+      }),
+    })
+    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+
+    expect(await screen.findByText('Estimate INV-0099')).toBeInTheDocument()
+    expect(screen.getByText('Estimate INV-0100')).toBeInTheDocument()
+  })
+
+  it('shows the doctor’s note under the title of the estimate it is on', async () => {
+    perms.held = new Set(['estimates:read'])
+    route({
+      '/api/patients/': () => PATIENT,
+      '/api/estimates/patient/p-1': () => ({
+        success: true,
+        data: [
+          row({
+            id: 'a',
+            invoiceNumber: 'INV-0099',
+            description: null,
+            note: 'Anxious patient, offer sedation',
+          }),
+          row({ id: 'b', invoiceNumber: 'INV-0100', description: null, note: null }),
+        ],
+      }),
+    })
+    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+
+    expect(await screen.findByText('Estimate INV-0099')).toBeInTheDocument()
+    expect(screen.getByText('Anxious patient, offer sedation')).toBeInTheDocument()
+    // An estimate with no note shows none.
+    expect(screen.getAllByText(/anxious patient/i)).toHaveLength(1)
+  })
+
   it('shows the genuine empty state when there are none', async () => {
     perms.held = new Set(['estimates:read'])
     route({

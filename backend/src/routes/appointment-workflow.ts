@@ -7,6 +7,7 @@
  * - Public confirmation landing endpoint (no auth — token-based)
  */
 
+import { clinicDayAndTime, firstNameOf, SMS_TEMPLATE_REGISTRY, textAudience } from '@denel/utils'
 import { eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -15,33 +16,45 @@ import { appointments, patients } from '../db/schema'
 import { CheckInError, checkInAppointment } from '../lib/appointment-checkin'
 import {
   canChangeStatus,
+  estimateFieldsOnCompletion,
   isPreArrivalStatus,
+  NO_SHOW_TOO_EARLY,
+  noShowTooEarly,
   pastDayDecision,
   TERMINAL_APPOINTMENT_STATUSES,
 } from '../lib/appointment-status'
 import { createAuditLog } from '../lib/audit'
+import { doctorDisplayName } from '../lib/doctor-name'
 import { enrichAppointment, syncAppointmentUpdated } from '../lib/google-calendar'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { contactPhoneOf } from '../lib/patient-contact'
 import { sendPaymentReceiptSms } from '../lib/payment-receipt-sms'
 import { ensurePendingMedicalRecord } from '../lib/pending-medical-record-service'
 import { portalLink } from '../lib/public-urls'
 import { createRateLimiter, requireClientIp } from '../lib/rate-limiter'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { denyUnless } from '../lib/route-access'
 import { sendSMS } from '../lib/sms'
 import { REDACTED_TOKEN_MARKER } from '../lib/sms-redaction'
-import { renderSms, resolveSmsTemplate } from '../lib/sms-templates'
+import { clinicNameForSms, renderSms, resolveSmsTemplate } from '../lib/sms-templates'
 import type { HonoEnv } from '../lib/types'
 import { isPastAppointmentDate } from '../lib/validate-date'
+import { visitInvoiceLineSchema, visitPaidTotalOf } from '../lib/visit-invoice'
+import { noteAuthor, visitNoteLine } from '../lib/visit-note'
 
 const appointmentWorkflowApp = new Hono<HonoEnv>()
 
-const STATUS_TRANSITIONS: Record<string, { status: string; timestampField?: string }> = {
-  'check-in': { status: 'checked_in', timestampField: 'checkedInAt' },
-  seat: { status: 'in_chair', timestampField: 'inChairAt' },
-  complete: { status: 'completed', timestampField: 'completedAt' },
-  'no-show': { status: 'no_show' },
-  cancel: { status: 'cancelled' },
+/** `noteLabel` heads the line a note adds to the visit (`lib/visit-note.ts`): "No-show: <note> (Sarah, 10 Nov 18:42)". */
+const STATUS_TRANSITIONS: Record<
+  string,
+  { status: string; timestampField?: string; noteLabel: string }
+> = {
+  'check-in': { status: 'checked_in', timestampField: 'checkedInAt', noteLabel: 'Checked in' },
+  seat: { status: 'in_chair', timestampField: 'inChairAt', noteLabel: 'Seated' },
+  complete: { status: 'completed', timestampField: 'completedAt', noteLabel: 'Completed' },
+  'no-show': { status: 'no_show', noteLabel: 'No-show' },
+  cancel: { status: 'cancelled', noteLabel: 'Cancelled' },
 }
 
 // ─── PATCH /api/appointment-workflow/:id/transition ──────────────────────────
@@ -115,6 +128,11 @@ appointmentWorkflowApp.patch('/:id/transition', async (c) => {
         }
       }
 
+      // A no-show waits for the visit to start (P2-45). Cancelling or checking in a future visit is fine.
+      if (transition.status === 'no_show' && noShowTooEarly(new Date(current.date), now)) {
+        return { ok: false, status: 409, body: { ...NO_SHOW_TOO_EARLY } }
+      }
+
       // A visit from a previous day: admin with a reason, or yesterday's close-out (D6).
       const decision = pastDayDecision({
         appointmentDate: new Date(current.date),
@@ -154,10 +172,22 @@ appointmentWorkflowApp.patch('/:id/transition', async (c) => {
         updates.estimateStatus = 'awaiting_estimate'
       }
 
-      // Append a timestamped note when provided (e.g. no-show "last response from patient")
+      // A visit completed while its estimate was still awaited goes back to reception-direct, so it
+      // is not left "Needs estimate" on the Done list with nothing to press (P2-68).
+      if (transition.status === 'completed') {
+        Object.assign(updates, estimateFieldsOnCompletion(current))
+      }
+
+      // Append a note when provided (e.g. no-show "last response from patient"): one line a person
+      // reads, with who wrote it and when (P2-29), not a raw ISO string.
       if (incomingNote) {
-        const stamp = `[${transition.status} ${now.toISOString()}]: ${incomingNote}`
-        updates.notes = current.notes ? `${current.notes}\n${stamp}` : stamp
+        const line = visitNoteLine({
+          label: transition.noteLabel,
+          text: incomingNote,
+          by: noteAuthor(user.name),
+          at: now,
+        })
+        updates.notes = current.notes ? `${current.notes}\n${line}` : line
       }
 
       const [updated] = await rawTx
@@ -213,16 +243,25 @@ appointmentWorkflowApp.patch('/:id/transition', async (c) => {
 // Check a patient in: the payment (if any), the status change and the doctor's
 // note in ONE transaction. See lib/appointment-checkin.ts.
 // Body: exactly one of
-//   { payment: { amount, method, description?, treatments?, sendNotification? } }
+//   { payment: { amount, method, lines, description?, sendNotification? } }
 //   { noPaymentReason: string }
 //   { paymentRecordedElsewhere: true }   — plan or insurance, already linked to this visit
 // plus { overrideReason } when an admin changes a visit from a previous day.
+// A payment names the services it is for (`lines`, required): the server prices them, issues an
+// invoice and pays it in the same transaction (Task 8.1). `payment.amount` is a check value — it must
+// equal what the services come to — and `treatments` is ignored.
+const CHECKIN_MODE_MESSAGE =
+  'Give exactly one of payment, noPaymentReason or paymentRecordedElsewhere'
+
 const checkInSchema = z
   .object({
     payment: z
       .object({
         amount: z.number().positive(),
         method: z.string().trim().min(1),
+        // Optional HERE so that a body without it gets the check-in's own sentence (below), not a
+        // generic validation error; the value is parsed by the same schema as every other caller's.
+        lines: z.array(visitInvoiceLineSchema).optional(),
         description: z.string().nullish(),
         treatments: z.array(z.unknown()).optional(),
         sendNotification: z.boolean().optional(),
@@ -239,7 +278,7 @@ const checkInSchema = z
     (v) =>
       [v.payment, v.noPaymentReason, v.paymentRecordedElsewhere].filter((m) => m !== undefined)
         .length === 1,
-    { message: 'Give exactly one of payment, noPaymentReason or paymentRecordedElsewhere' }
+    { message: CHECKIN_MODE_MESSAGE }
   )
 
 appointmentWorkflowApp.post('/:id/check-in', async (c) => {
@@ -253,10 +292,16 @@ appointmentWorkflowApp.post('/:id/check-in', async (c) => {
 
   const parsed = checkInSchema.safeParse(await c.req.json().catch(() => null))
   if (!parsed.success) {
+    // The answer is the first problem in its own words, as on the other two routes that take lines (a
+    // bad line says which rule it broke); the whole list rides along as `issues`. Only the "which of the
+    // three" rule carries `CHECKIN_PAYMENT_MODE_REQUIRED`: a bad line is not a missing payment mode.
+    const [first] = parsed.error.issues
     return c.json(
       {
-        error: 'Invalid check-in request',
-        code: 'CHECKIN_PAYMENT_MODE_REQUIRED',
+        error: first?.message ?? 'Invalid check-in request',
+        ...(first?.message === CHECKIN_MODE_MESSAGE
+          ? { code: 'CHECKIN_PAYMENT_MODE_REQUIRED' }
+          : {}),
         issues: parsed.error.issues,
       },
       400
@@ -272,6 +317,20 @@ appointmentWorkflowApp.post('/:id/check-in', async (c) => {
     return c.json({ error: 'Unauthorized' }, 403)
   }
 
+  // Nothing says what the money is for (a stale browser tab, or a caller that never heard of `lines`):
+  // no invoice can be raised, and the fee must not become a deposit. Refused before anything is read.
+  const payment = body.payment && { ...body.payment, lines: body.payment.lines ?? [] }
+  if (payment && payment.lines.length === 0) {
+    return c.json(
+      {
+        error:
+          'Name the services this payment is for: the check-in raises an invoice for them and pays it.',
+        code: 'CHECKIN_PAYMENT_NEEDS_SERVICES',
+      },
+      400
+    )
+  }
+
   const id = c.req.param('id')
   const db = getDb(process.env.DATABASE_URL!)
 
@@ -279,8 +338,8 @@ appointmentWorkflowApp.post('/:id/check-in', async (c) => {
   try {
     result = await checkInAppointment(db, {
       appointmentId: id,
-      user: { id: user.id, roleId: user.roleId },
-      payment: body.payment,
+      user: { id: user.id, roleId: user.roleId, name: user.name },
+      payment,
       noPaymentReason: body.noPaymentReason,
       paymentRecordedElsewhere: body.paymentRecordedElsewhere,
       overrideReason: body.overrideReason,
@@ -304,6 +363,7 @@ appointmentWorkflowApp.post('/:id/check-in', async (c) => {
       changes: {
         status: 'checked_in',
         paymentId: result.payment?.id ?? null,
+        invoiceId: result.invoice?.id ?? null,
         mode: body.payment ? 'payment' : body.noPaymentReason ? 'no_payment' : 'recorded_elsewhere',
         noPaymentReason: body.noPaymentReason ?? null,
       },
@@ -323,7 +383,8 @@ appointmentWorkflowApp.post('/:id/check-in', async (c) => {
       if (patient) {
         const sms = await sendPaymentReceiptSms(db, {
           patient,
-          amount: body.payment.amount,
+          // What was posted, which the check already made equal to the cashier's total.
+          amount: result.payment.amount,
           balance: null,
           description: body.payment.description,
           userId: user.id,
@@ -338,11 +399,55 @@ appointmentWorkflowApp.post('/:id/check-in', async (c) => {
     data: {
       appointment: result.appointment,
       payment: result.payment,
+      // The paid invoice the payment settled, so the screen and the receipt can say which.
+      invoice: result.invoice && {
+        id: result.invoice.id,
+        invoiceNumber: result.invoice.invoiceNumber,
+        status: result.invoice.status,
+        total: result.invoice.total,
+        balance: result.invoice.balance,
+      },
       alreadyCheckedIn: result.alreadyCheckedIn,
     },
     ...(smsError ? { smsError } : {}),
   })
 })
+
+// ─── GET /api/appointment-workflow/:id/paid-total ────────────────────────────
+// What was received for a visit, in pesewas: its posted, incoming, non-wallet payments (the figure the
+// day's list reports as `visitPaidTotal`). Read by the two cancel dialogs, which warn that cancelling a
+// visit does not return what was paid for it. Read-only.
+appointmentWorkflowApp.get('/:id/paid-total', async (c) => {
+  const user = await getCurrentUser(c)
+  if (!user) return c.json({ error: 'Not authenticated' }, 401)
+  const denied = await denyUnless(c, user.id, {
+    apps: ['portal'],
+    anyOf: [[MODULES.PAYMENTS, ACTIONS.READ]],
+  })
+  if (denied) return denied
+
+  const id = c.req.param('id')
+  if (!z.string().uuid().safeParse(id).success) return c.json({ error: 'Not found' }, 404)
+
+  try {
+    const db = getDb(process.env.DATABASE_URL as string)
+    return c.json({ success: true, data: { paidTotal: await visitPaidTotalOf(db, id) } })
+  } catch (error) {
+    logError(error, { route: 'appointment-workflow.paid-total', appointmentId: id })
+    return c.json({ error: 'Failed to read what was paid for this visit' }, 500)
+  }
+})
+
+/**
+ * What `POST /:id/send-confirmation` answers (409) for a visit that has begun, ended or been cancelled
+ * (final-fix V-15). The link's own page refuses such a visit (`alreadyActed`), so a text for it would give
+ * the patient a link that does nothing; the portal hides the button, the server now says no as well.
+ */
+const CONFIRMATION_NOT_UPCOMING = {
+  error:
+    'A confirmation link can only be sent for a visit that is still to come; this one has already started, ended or been cancelled.',
+  code: 'APPOINTMENT_NOT_UPCOMING',
+} as const
 
 // ─── POST /api/appointment-workflow/:id/send-confirmation ───────────────────
 // Generates/rotates a confirmation token and sends a reminder SMS with the confirmation URL.
@@ -358,35 +463,44 @@ appointmentWorkflowApp.post('/:id/send-confirmation', async (c) => {
   const id = c.req.param('id')
   const db = getDb(process.env.DATABASE_URL!)
 
+  // A doctor is a staff login OR a specialist (a doctor made by Add specialist has no login): load both,
+  // so the text names him as the appointment list does (Task 8.9, P2-06).
   const appt = await db.query.appointments.findFirst({
     where: eq(appointments.id, id),
-    with: { patient: true, doctor: { with: { user: true } } },
+    with: { patient: true, doctor: { with: { user: true, specialist: { with: { user: true } } } } },
   })
   if (!appt) return c.json({ error: 'Appointment not found' }, 404)
+
+  // Only a visit still to come is texted a link: before a token is rotated, the text's template or the
+  // clinic's name is read, or anything is sent (final-fix V-15).
+  if (!isPreArrivalStatus(appt.status)) return c.json(CONFIRMATION_NOT_UPCOMING, 409)
 
   // Generate new token (rotate on each send)
   const token = crypto.randomUUID()
   // /c/:token is a page of the clinic portal (not of the patient app).
   const confirmationUrl = portalLink(`/c/${token}`)
 
-  const patientPhone =
-    appt.patient?.isChild && appt.patient?.guardianPhone
-      ? appt.patient.guardianPhone
-      : appt.patient?.phone
+  // A child is reached through the guardian (contactPhoneOf).
+  const patientPhone = appt.patient ? contactPhoneOf(appt.patient) : null
   if (!patientPhone) return c.json({ error: 'Patient has no phone number' }, 400)
 
-  const apptDate = new Date(appt.date)
-  const doctorName = (appt.doctor as any)?.user?.name || 'your doctor'
+  const doctorName = doctorDisplayName(appt.doctor) ?? 'your doctor'
   const template = await resolveSmsTemplate(
     db,
     'appointment:confirm_link',
-    'Hi {name}, reminder: appointment at {ClinicName} on {date} at {time} with {doctor}. Confirm or cancel: {url}'
+    SMS_TEMPLATE_REGISTRY['appointment:confirm_link'].defaultText
   )
+  const patientName = appt.patient?.name || 'Patient'
   const templateVars = {
-    name: appt.patient?.name || 'Patient',
-    ClinicName: process.env.CLINIC_NAME || 'Denel',
-    date: apptDate.toLocaleDateString(),
-    time: apptDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    patientName,
+    // `{name}` is how this text was first shipped (migration 0173); stores may still hold it.
+    name: patientName,
+    // Who the text is for (Task 8.9): the link goes to a child's guardian, so the text is addressed to
+    // the guardian and says whose appointment it is.
+    ...textAudience(appt.patient ?? {}),
+    clinicName: await clinicNameForSms(),
+    // The day and time as every patient text writes them: the clinic's locale and zone, no seconds.
+    ...clinicDayAndTime(appt.date),
     doctor: doctorName,
   }
   const message = renderSms(template, { ...templateVars, url: confirmationUrl })
@@ -432,11 +546,11 @@ appointmentWorkflowApp.post('/:id/send-confirmation', async (c) => {
   })
 
   if (!smsResult.success) {
+    // The visit, never the recipient's number: the log is not a place for a patient's phone (V-15).
     logError(smsResult.error, {
       route: 'appointment-workflow.send-confirmation',
       userId: user.id,
       appointmentId: id,
-      patientPhone,
     })
   }
 
@@ -472,6 +586,9 @@ function checkPublicConfirmLimit(c: Parameters<typeof requireClientIp>[0], token
 }
 
 appointmentWorkflowApp.get('/public/confirm/:token', async (c) => {
+  // The answer names people and belongs to whoever holds the link: no browser or proxy keeps a copy
+  // (final review R2 #4; it applies to the 404 and the 429 below as well).
+  c.header('Cache-Control', 'no-store')
   const token = c.req.param('token')
   if (!token) return c.json({ error: 'Invalid token' }, 400)
 
@@ -483,24 +600,43 @@ appointmentWorkflowApp.get('/public/confirm/:token', async (c) => {
   }
 
   const db = getDb(process.env.DATABASE_URL!)
+  // Only the names the page says, as columns: nothing else of the patient or the doctor is read.
   const appt = await db.query.appointments.findFirst({
     where: eq(appointments.confirmationToken, token),
     columns: { id: true, date: true, status: true, confirmationResponse: true },
+    with: {
+      patient: { columns: { name: true, isChild: true, guardianName: true, guardianPhone: true } },
+      doctor: {
+        with: {
+          user: { columns: { name: true } },
+          specialist: { columns: { name: true }, with: { user: { columns: { name: true } } } },
+        },
+      },
+    },
   })
 
   if (!appt) return c.json({ error: 'Link not found or expired' }, 404)
 
-  // Minimal payload. Patient/doctor names removed — knowing the date + that the
-  // token is valid is enough for the landing page; identity stays out of any
-  // response that's reachable without auth.
+  // While the visit is still to come, the page says what the SMS that carried the link already said: the
+  // reader's FIRST name (the guardian's for a child, as the text is addressed), the doctor, and for a child
+  // whose visit it is, the child's first name (Task 8.9, P2-03, P2-06). Nothing else, and never a surname,
+  // a number or an ID: this endpoint answers anyone who holds the token (a UUID with per-IP and per-token
+  // limiters), so a field added here is on a page anybody holding a link can read. A test pins the exact
+  // set. A link that can no longer act (the visit is over, cancelled or begun, or its day has passed) has
+  // nothing to confirm, so it names no one: the three names are null and the key set is the same
+  // (Task 8.18, P2-89).
+  const alreadyActed =
+    !isPreArrivalStatus(appt.status) || isPastAppointmentDate(new Date(appt.date))
+  const audience = !alreadyActed && appt.patient ? textAudience(appt.patient) : null
   return c.json({
     success: true,
     data: {
       date: appt.date,
       currentResponse: appt.confirmationResponse,
-      // The link can no longer act once the visit is over, the patient has
-      // arrived, or the day has passed.
-      alreadyActed: !isPreArrivalStatus(appt.status) || isPastAppointmentDate(new Date(appt.date)),
+      alreadyActed,
+      greetingName: audience?.recipientFirstName ?? null,
+      aboutName: appt.patient && audience?.forPatient ? firstNameOf(appt.patient.name) : null,
+      doctorName: alreadyActed ? null : doctorDisplayName(appt.doctor),
     },
   })
 })

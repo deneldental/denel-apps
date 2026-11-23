@@ -106,6 +106,7 @@ export function AddPatientSheet({ onCreated, trigger }: AddPatientSheetProps) {
     guardianPhone !== ''
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => {
       reset()
@@ -251,7 +252,15 @@ export function AddPatientSheet({ onCreated, trigger }: AddPatientSheetProps) {
       if (result.success) {
         reset()
         setOpen(false)
-        toast.success('Patient created. Welcome SMS sent.')
+        // Say only what the server says about the welcome text (E1): sent, or why it was not (the
+        // registration stands either way); an answer with nothing about a text promises none.
+        if (result.smsSent === true) {
+          toast.success('Patient created. Welcome SMS sent.')
+        } else if (result.smsError) {
+          toast.warning(`Patient created. The welcome text was not sent: ${result.smsError}`)
+        } else {
+          toast.success('Patient created.')
+        }
         onCreated?.(result.data?.id as string | undefined)
       } else {
         surfaceApiError(result)

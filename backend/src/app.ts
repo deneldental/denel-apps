@@ -1,8 +1,10 @@
 import * as Sentry from '@sentry/node'
-import { Hono } from 'hono'
+import { type Context, Hono } from 'hono'
 import { cors } from 'hono/cors'
-import { getAuth } from './auth'
+import { getAuth, resolveCookiePrefix } from './auth'
+import { getDb } from './db'
 import { auditMiddleware } from './lib/audit'
+import { type AuthAuditInput, recordAuthAudit, signedInUserOf } from './lib/auth-audit'
 import { recordAuthEvent } from './lib/auth-events'
 import { readAuthIdentifier } from './lib/auth-identifier'
 import { bodyLimitFor } from './lib/body-limit'
@@ -10,12 +12,14 @@ import { csrfMiddleware, ensureCsrfCookie } from './lib/csrf'
 import { describeDbFlavor } from './lib/db-flavor'
 import { logError } from './lib/logger'
 import { checkIdentifierThrottle, recordFailure, recordSuccess } from './lib/login-limiter'
+import { resetTokenOwner } from './lib/password-reset-token'
 import { privateFileLinks } from './lib/private-file-links'
 import { clientIp } from './lib/rate-limiter'
 import { getCurrentUser } from './lib/rbac'
+import { appScopeForCookiePrefix } from './lib/session-app'
 import type { HonoEnv } from './lib/types'
 import { blockTeamAppFromStaffAdmin } from './rbac/middleware/blockTeamAppFromStaffAdmin'
-import { detectInterface, resolveAppScope } from './rbac/middleware/detectInterface'
+import { detectInterface } from './rbac/middleware/detectInterface'
 import { enforceInterfaceScope } from './rbac/middleware/enforceInterfaceScope'
 import { enforcePasswordChange } from './rbac/middleware/enforcePasswordChange'
 import { accessManagementApp } from './routes/access-management'
@@ -102,6 +106,7 @@ import { perioApp } from './routes/perio-chart'
 import { periodsApp } from './routes/periods'
 import { pettyCashApp } from './routes/petty-cash'
 import { productsApp } from './routes/products'
+import { profileSessionsApp } from './routes/profile-sessions'
 import { pushApp } from './routes/push'
 import { recareApp } from './routes/recare'
 import { reminderTemplatesApp } from './routes/reminder-templates'
@@ -170,6 +175,110 @@ function isOriginAllowed(origin: string, patterns: string[]): boolean {
     }
   }
   return false
+}
+
+/**
+ * P1-36 — Better Auth endpoints no app uses, answered 404 before the kernel sees them.
+ * `/sign-in/username` is the username plugin's staff-ID sign-in, outside the per-account lockout
+ * and the sign-in record (both read /sign-in/email); the Team app signs in with a phone number and
+ * a text code instead. `/is-username-available` tells anyone, signed in or not, whether a staff ID
+ * exists. The plugins stay: the username plugin owns the staff-ID columns, and the hook's password
+ * rule still covers the admin plugin's create-user for any in-process call. (The admin plugin's own
+ * HTTP endpoints are closed as a whole below, CLOSED_AUTH_PREFIXES.)
+ */
+const CLOSED_AUTH_PATHS: ReadonlySet<string> = new Set([
+  '/api/auth/sign-in/username',
+  '/api/auth/is-username-available',
+  // Hands a signed-in caller the TOKENS of all their other sessions, in every app: the credential
+  // a cookie carries, readable by script (httpOnly undone). The Sessions tab and My profile list
+  // devices without tokens (lib/user-sessions.ts); no app calls this.
+  '/api/auth/list-sessions',
+  // Tests a password against the signed-in account with no per-account lockout and none of the
+  // 5-a-minute limit /change-password has: any session holder (an unlocked desk, a stolen cookie)
+  // could guess the current password at the global rate. No app calls it (audit sec-5).
+  '/api/auth/verify-password',
+  // Writes session fields from the browser (the admin plugin's `impersonatedBy` is client-writable
+  // there). No app calls it (audit sec-5).
+  '/api/auth/update-session',
+])
+
+/**
+ * The admin plugin's whole HTTP surface (/admin/impersonate-user, /set-role, /update-user,
+ * /remove-user, /ban-user, /set-user-password, /revoke-user-session(s), /list-users,
+ * /list-user-sessions, /create-user, …) — Task 4.5 review I3, owner's decision. No app calls any
+ * of it, and each call goes round a rule the app builds: who may be signed out
+ * (canManageSessionsOf), who may be given which role (canDelegateRoleChange), the one-transaction
+ * person-creation routes, the audit trail. Impersonation even writes everything the administrator
+ * does under someone else's name. The people-management routes of this app do the same work under
+ * those rules; in-process auth.api.* calls (and the hooks in auth.ts) are untouched — only the
+ * HTTP door is shut.
+ */
+const CLOSED_AUTH_PREFIXES: readonly string[] = ['/api/auth/admin/']
+
+/**
+ * Is this request path behind a closed door? It is also read percent-decoded, with repeated
+ * slashes collapsed, trailing slashes dropped and capitals ignored, so no spelling of it slips by
+ * (Better Auth's router is stricter than this, which makes the check a superset, never a gap).
+ */
+function isClosedAuthPath(rawPath: string): boolean {
+  const spellings = [rawPath]
+  try {
+    spellings.push(decodeURIComponent(rawPath))
+  } catch {
+    // A malformed escape: the raw spelling is still checked.
+  }
+  return spellings
+    .map((p) =>
+      p
+        .toLowerCase()
+        .replace(/\/{2,}/g, '/')
+        .replace(/\/+$/, '')
+    )
+    .some(
+      (path) =>
+        CLOSED_AUTH_PATHS.has(path) ||
+        CLOSED_AUTH_PREFIXES.some((prefix) => `${path}/`.startsWith(prefix))
+    )
+}
+
+/**
+ * The app an audit entry and an `auth_events` row name: the one the request's session is (or would
+ * be) stamped with, from the same cookie prefix (P1-25), so both records and the staff page's
+ * Sessions tab agree. `resolveAppScope` knows no reports app and called a reports sign-in 'portal'.
+ * A label only: the throttle and lockout keys are the address alone and never held the app.
+ */
+const auditAppOf = (c: Context<HonoEnv>) => appScopeForCookiePrefix(resolveCookiePrefix(c))
+
+/** P1-23 — the audit entry for a sign-in, password change or reset, started and left running. */
+function recordAuthTrail(input: AuthAuditInput): void {
+  try {
+    void recordAuthAudit(getDb(process.env.DATABASE_URL as string), input)
+  } catch (err) {
+    logError(err, { context: '[auth-audit] write not started', action: input.action })
+  }
+}
+
+/**
+ * P1-23 — whose password an e-mailed reset link is about to set, read before Better Auth spends
+ * the token: the token from the body (or the query, where the endpoint also looks), then
+ * `resetTokenOwner`, the lookup the hook in auth.ts uses. The body is read from a copy, so the
+ * kernel still gets it. Null when it cannot be told.
+ */
+async function linkResetOwner(c: Context<HonoEnv>) {
+  try {
+    let token: unknown
+    try {
+      token = ((await c.req.raw.clone().json()) as { token?: unknown } | null)?.token
+    } catch {
+      token = undefined
+    }
+    if (typeof token !== 'string' || !token) token = new URL(c.req.url).searchParams.get('token')
+    if (typeof token !== 'string' || !token) return null
+    const { internalAdapter } = await getAuth(c).$context
+    return await resetTokenOwner(internalAdapter, token)
+  } catch {
+    return null
+  }
 }
 
 export const app = new Hono<HonoEnv>()
@@ -323,21 +432,39 @@ app.all('/api/auth/*', async (c, next) => {
     return res
   }
 
+  // P1-36 — answered here, before the kernel sees it (see CLOSED_AUTH_PATHS).
+  if (isClosedAuthPath(c.req.path)) {
+    return withCors(
+      new Response(JSON.stringify({ error: 'Not found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+  }
+
+  // P1-23 — a sign-in, a password change and a reset through the e-mailed link record themselves
+  // below. The generic row the audit middleware (lib/audit.ts) would add names whoever the
+  // request's cookie belongs to: nobody, or the PREVIOUS person, on a sign-in or a reset; on a
+  // change, a session Better Auth has deleted.
+  const isAnySignIn = c.req.path.startsWith('/api/auth/sign-in/')
+  const isPasswordChange = c.req.path === '/api/auth/change-password'
+  const isLinkReset = c.req.path === '/api/auth/reset-password'
+  if (isAnySignIn || isPasswordChange || isLinkReset) c.set('skipAudit', true)
+
   // Per-account sign-in throttle (lib/login-limiter.ts). Better Auth's own
   // limit is IP-keyed, so it does nothing against a distributed attempt; this
   // layer is keyed on the identifier and applies wherever the attempt is from.
   // Wrapped here rather than in a Better Auth hook so it does not depend on
   // that library's internals.
   //
-  // It also has to stand in for Better Auth's limiter entirely, not just
-  // complement it: when no client address can be resolved, Better Auth's rate
-  // limiter does not fall back — it logs one warning per PROCESS and then skips
-  // the limit for every request thereafter
-  // (`dist/api/rate-limiter/index.mjs`, `if (!ip) return null`). Since
+  // It also has to stand in for Better Auth's limiter wherever that one is off:
   // `advanced.ipAddress.ipAddressHeaders` was narrowed to the single trusted
-  // header (C1), "no address" is exactly what happens whenever the deployment
-  // is not behind the intended proxy. Sign-in and password reset must therefore
-  // be capped by something that never depends on the address.
+  // header (C1), so "no address" is exactly what happens whenever the deployment
+  // is not behind the intended proxy, and there (local dev, or
+  // `TRUSTED_IP_MODE` not `enforce`) auth.ts switches Better Auth's limiter off
+  // (`rateLimit.enabled`; since 1.6.35 it would otherwise count one shared
+  // bucket for everybody). Sign-in and password reset must
+  // therefore be capped by something that never depends on the address.
   const isSignIn = c.req.path === '/api/auth/sign-in/email'
   // Better Auth 1.6 renamed `/forget-password` to `/request-password-reset`;
   // only the latter is mounted (the former 404s). Both are matched so a client
@@ -383,7 +510,7 @@ app.all('/api/auth/*', async (c, next) => {
           outcome: 'blocked',
           identifier,
           reason: 'throttled',
-          appScope: resolveAppScope(c),
+          appScope: auditAppOf(c),
           ipAddress: clientIp(c),
           userAgent: c.req.header('User-Agent') ?? null,
         })
@@ -413,10 +540,70 @@ app.all('/api/auth/*', async (c, next) => {
   // on sign-out only.
   const isSignOut = c.req.path === '/api/auth/sign-out'
   const signingOut = isSignOut ? await getCurrentUser(c).catch(() => null) : null
+  // P1-23 — a password change: read before the kernel, because Better Auth deletes the caller's
+  // sessions before it answers. The answer names the person (below); this read only says whether
+  // the password was one someone else had set, and only when it is the same person.
+  const changingPassword = isPasswordChange ? await getCurrentUser(c).catch(() => null) : null
+  // P1-23 — a reset through the e-mailed link: the token's owner, read before Better Auth spends it.
+  const resettingFor = isLinkReset ? await linkResetOwner(c) : null
 
   try {
     const auth = getAuth(c)
     const response = await auth.handler(c.req.raw)
+    // P1-23 — who signed in, or whose password was changed, from a copy of Better Auth's answer:
+    // a sign-in has no session to name them by, and the cookies before a change may belong to
+    // someone else. Only the id, the name, the e-mail and the must-change flag are read from it.
+    const signedIn = isAnySignIn && response.ok ? await signedInUserOf(response) : null
+    const changedBy = isPasswordChange && response.ok ? await signedInUserOf(response) : null
+
+    if (isPasswordChange) {
+      recordAuthEvent({
+        event: 'password_changed',
+        outcome: response.ok ? 'success' : 'failure',
+        userId: changedBy?.id ?? changingPassword?.id ?? null,
+        identifier: changedBy?.email ?? changingPassword?.email ?? null,
+        reason: response.ok ? null : `http_${response.status}`,
+        appScope: auditAppOf(c),
+        ipAddress: clientIp(c),
+        userAgent: c.req.header('User-Agent') ?? null,
+      })
+      if (changedBy) {
+        recordAuthTrail({
+          action: 'password_changed',
+          userId: changedBy.id,
+          name: changedBy.name,
+          appScope: auditAppOf(c),
+          wasForced:
+            changingPassword?.id === changedBy.id && changingPassword.mustChangePassword === true,
+          ipAddress: clientIp(c),
+          userAgent: c.req.header('User-Agent') ?? null,
+        })
+      }
+    }
+
+    if (isLinkReset && response.ok && resettingFor) {
+      recordAuthTrail({
+        action: 'password_reset',
+        userId: resettingFor.id,
+        name: resettingFor.name,
+        appScope: auditAppOf(c),
+        via: 'link',
+        ipAddress: clientIp(c),
+        userAgent: c.req.header('User-Agent') ?? null,
+      })
+    }
+
+    if (signedIn) {
+      recordAuthTrail({
+        action: 'sign_in',
+        userId: signedIn.id,
+        name: signedIn.name,
+        appScope: auditAppOf(c),
+        wasForced: signedIn.mustChangePassword,
+        ipAddress: clientIp(c),
+        userAgent: c.req.header('User-Agent') ?? null,
+      })
+    }
 
     if (isSignOut) {
       recordAuthEvent({
@@ -424,7 +611,7 @@ app.all('/api/auth/*', async (c, next) => {
         outcome: response.ok ? 'success' : 'failure',
         userId: signingOut?.id ?? null,
         identifier: signingOut?.email ?? null,
-        appScope: resolveAppScope(c),
+        appScope: auditAppOf(c),
         ipAddress: clientIp(c),
         userAgent: c.req.header('User-Agent') ?? null,
       })
@@ -443,9 +630,10 @@ app.all('/api/auth/*', async (c, next) => {
       recordAuthEvent({
         event: isPasswordReset ? 'password_reset_request' : 'sign_in',
         outcome: response.ok ? 'success' : 'failure',
+        userId: signedIn?.id ?? null,
         identifier,
         reason: response.ok ? null : `http_${response.status}`,
-        appScope: resolveAppScope(c),
+        appScope: auditAppOf(c),
         ipAddress: clientIp(c),
         userAgent: c.req.header('User-Agent') ?? null,
       })
@@ -478,6 +666,8 @@ app.all('/api/auth/*', async (c, next) => {
 
 // Custom auth routes (e.g. /api/auth/check-permission)
 app.route('/api/auth', authApp)
+// My profile's "Where you're signed in": the caller's own sessions only, no id anywhere (Task 4.7).
+app.route('/api/profile', profileSessionsApp)
 app.route('/api/users', usersApp)
 app.route('/api/patients', patientsApp)
 app.route('/api/appointment-type-reminders', appointmentTypeRemindersApp)

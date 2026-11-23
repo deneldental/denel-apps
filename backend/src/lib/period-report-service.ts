@@ -29,8 +29,8 @@
  *   `+=`, matching `financial-reports.ts`. Currency is GHS.
  */
 
-import { Money } from '@denel/utils'
-import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm'
+import { ARRIVED_APPOINTMENT_STATUSES, Money } from '@denel/utils'
+import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm'
 import type { DB } from '../db'
 import {
   appointments,
@@ -51,6 +51,7 @@ import {
 } from '../db/schema'
 import { generateProfitLoss } from './financial-reports'
 import { countPendingConsents } from './pending-consents-service'
+import { paymentDay, receivedOn } from './received-payments'
 
 // ── Contract types (mirror portals/src/lib/actions/period-report.ts) ──────────
 
@@ -131,8 +132,19 @@ const MS_DAY = 86_400_000
 /** Strict YYYY-MM-DD guard — `Date.parse` alone accepts far too much. */
 export const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
+/**
+ * A day of the calendar written `YYYY-MM-DD`. The pattern and `Date.parse` alone let an impossible day
+ * through (V8 rolls `2026-02-31` over to 3 March) which Postgres then refuses, so the day must also
+ * read back as itself. Year 0000 matches and reads back, but no database has it, so it is refused too.
+ */
 export function isIsoDate(v: string): boolean {
-  return ISO_DATE_RE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00.000Z`))
+  if (!ISO_DATE_RE.test(v)) return false
+  const parsed = new Date(`${v}T00:00:00.000Z`)
+  return (
+    !Number.isNaN(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === v &&
+    parsed.getUTCFullYear() >= 1
+  )
 }
 
 function utc(d: string): Date {
@@ -227,18 +239,9 @@ const BREAKDOWN_LIMIT = 20
 
 // ── Shared SQL fragments ─────────────────────────────────────────────────────
 
-/**
- * A payment's effective calendar day: the explicit `payment_date` when set,
- * else the row's creation day. Matches how the finance module dates cash.
- */
-const paymentDay = sql`COALESCE(${payments.paymentDate}, (${payments.createdAt})::date)`
-
+/** Money received in the window: the one definition (`lib/received-payments.ts`). */
 function paymentsInWindow(from: string, to: string) {
-  return and(
-    eq(payments.direction, 'incoming'),
-    eq(payments.status, 'posted'),
-    sql`${paymentDay} BETWEEN ${from}::date AND ${to}::date`
-  )
+  return receivedOn(from, to)
 }
 
 function expensesInWindow(from: string, to: string) {
@@ -247,6 +250,16 @@ function expensesInWindow(from: string, to: string) {
 
 function appointmentsInWindow(from: string, to: string) {
   return sql`(${appointments.date})::date BETWEEN ${from}::date AND ${to}::date`
+}
+
+/**
+ * Visits whose patient is here or has been: `ARRIVED_APPOINTMENT_STATUSES` (checked in, in the chair,
+ * completed), the set the Overview's three routes and the daily report's head count ask. Built from the
+ * set, as parameters, so the period report can never say something else about the same visits (final-fix
+ * V-7). What the report's "booked" counts is a different, documented measure and is not this.
+ */
+export function arrivedAppointmentsWhere() {
+  return inArray(appointments.status, [...ARRIVED_APPOINTMENT_STATUSES])
 }
 
 /** Invoice effective issue day, falling back to creation day for legacy rows. */
@@ -467,7 +480,7 @@ export async function buildPeriodSummary(db: DB, from: string, to: string): Prom
       db
         .select({
           booked: sql<number>`COUNT(*)::int`,
-          checkedIn: sql<number>`COUNT(*) FILTER (WHERE ${appointments.status} IN ('checked_in', 'in_chair', 'completed'))::int`,
+          checkedIn: sql<number>`COUNT(*) FILTER (WHERE ${arrivedAppointmentsWhere()})::int`,
           cancelled: sql<number>`COUNT(*) FILTER (WHERE ${appointments.status} = 'cancelled')::int`,
           noShow: sql<number>`COUNT(*) FILTER (WHERE ${appointments.status} IN ('no_show', 'no-show'))::int`,
         })

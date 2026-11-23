@@ -42,6 +42,7 @@ export function AddReportSheet({
   }
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty: open ? isDirtyRef.current : false,
     onClose: () => {
       isDirtyRef.current = false

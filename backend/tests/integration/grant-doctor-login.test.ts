@@ -17,9 +17,9 @@ import { account, specialists, staff, user, userScopes } from '../../src/db/sche
 import { GrantLoginError, grantDoctorLogin } from '../../src/lib/doctor-onboarding'
 import { verifyPassword } from '../../src/lib/password'
 import { anyUserId } from './_fixtures'
+import { TEST_PASSWORD } from './_session'
 import { noDb, withRollback } from './_setup'
 
-const PASSWORD = 'a-long-enough-password'
 const addr = () => `grant-${randomUUID().slice(0, 8)}@it.local`
 
 async function makeSpecialist(tx: DB, over: Partial<typeof specialists.$inferInsert> = {}) {
@@ -58,7 +58,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
       const result = await grantDoctorLogin(tx, {
         specialistId: spec.id,
         email,
-        password: PASSWORD,
+        password: TEST_PASSWORD,
         grantedById,
       })
 
@@ -77,7 +77,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
       expect(acct?.providerId).toBe('credential')
       const hash = acct?.password
       if (!hash) throw new Error('the credential account has no password hash')
-      expect(await verifyPassword({ hash, password: PASSWORD })).toBe(true)
+      expect(await verifyPassword({ hash, password: TEST_PASSWORD })).toBe(true)
       expect(await verifyPassword({ hash, password: 'wrong-password-123' })).toBe(false)
     })
   })
@@ -93,7 +93,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
       const result = await grantDoctorLogin(tx, {
         specialistId: spec.id,
         email: addr(),
-        password: PASSWORD,
+        password: TEST_PASSWORD,
         grantedById: await anyUserId(tx),
       })
 
@@ -110,7 +110,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
       const { userId } = await grantDoctorLogin(tx, {
         specialistId: spec.id,
         email: addr(),
-        password: PASSWORD,
+        password: TEST_PASSWORD,
         grantedById: await anyUserId(tx),
       })
       const scopes = await tx.select().from(userScopes).where(eq(userScopes.userId, userId))
@@ -127,7 +127,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
       const { userId } = await grantDoctorLogin(tx, {
         specialistId: spec.id,
         email: addr(),
-        password: PASSWORD,
+        password: TEST_PASSWORD,
         portalAccess: false,
         grantedById: await anyUserId(tx),
       })
@@ -145,7 +145,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
       const { userId } = await grantDoctorLogin(tx, {
         specialistId: spec.id,
         email: `  Grant-${randomUUID().slice(0, 6)}@It.Local  `,
-        password: PASSWORD,
+        password: TEST_PASSWORD,
         grantedById: await anyUserId(tx),
       })
       const u = await tx.query.user.findFirst({ where: eq(user.id, userId) })
@@ -175,7 +175,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
       const result = await grantDoctorLogin(tx, {
         specialistId: spec.id,
         email: addr(),
-        password: PASSWORD,
+        password: TEST_PASSWORD,
         grantedById: await anyUserId(tx),
       })
 
@@ -195,14 +195,14 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
       await grantDoctorLogin(tx, {
         specialistId: spec.id,
         email: addr(),
-        password: PASSWORD,
+        password: TEST_PASSWORD,
         grantedById,
       })
       const code = await refusalCode(
         grantDoctorLogin(tx, {
           specialistId: spec.id,
           email: addr(),
-          password: PASSWORD,
+          password: TEST_PASSWORD,
           grantedById,
         })
       )
@@ -221,7 +221,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
         grantDoctorLogin(tx, {
           specialistId: spec.id,
           email: taken.email.toUpperCase(),
-          password: PASSWORD,
+          password: TEST_PASSWORD,
           grantedById,
         })
       )
@@ -257,7 +257,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
         grantDoctorLogin(tx, {
           specialistId: spec.id,
           email: `legacy-${local}@it.local`,
-          password: PASSWORD,
+          password: TEST_PASSWORD,
           grantedById,
         })
       )
@@ -272,7 +272,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
         grantDoctorLogin(tx, {
           specialistId: spec.id,
           email: addr(),
-          password: PASSWORD,
+          password: TEST_PASSWORD,
           grantedById: await anyUserId(tx),
         })
       )
@@ -303,7 +303,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
         grantDoctorLogin(tx, {
           specialistId: spec.id,
           email: addr(),
-          password: PASSWORD,
+          password: TEST_PASSWORD,
           grantedById,
         })
       )
@@ -317,7 +317,7 @@ describe.skipIf(noDb)('grantDoctorLogin', () => {
         grantDoctorLogin(tx, {
           specialistId: randomUUID(),
           email: addr(),
-          password: PASSWORD,
+          password: TEST_PASSWORD,
           grantedById: await anyUserId(tx),
         })
       )

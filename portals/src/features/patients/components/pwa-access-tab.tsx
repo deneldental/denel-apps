@@ -56,6 +56,7 @@ export function PwaAccessTab({
   const revokeSessionsGuard = useSubmitGuard()
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open: revokeOpen,
     isDirty: revokeReason.trim().length > 0,
     onClose: () => {
       setRevokeOpen(false)
@@ -89,7 +90,7 @@ export function PwaAccessTab({
     void grantGuard.submit(async () => {
       const res = await api.post(`/api/patients/${patientId}/enable-pwa`, { enabled: true })
       if (!res.success) {
-        surfaceApiError(res, 'Failed to enable PWA access')
+        surfaceApiError(res, 'Failed to enable patient app access')
         return
       }
       toast.success('App access enabled — SMS sent')
@@ -101,11 +102,11 @@ export function PwaAccessTab({
     void revokeGuard.submit(async () => {
       const res = await revokePatientPwa(patientId, revokeReason.trim() || undefined)
       if (!res.success) {
-        surfaceApiError(res, 'Failed to revoke PWA access')
+        surfaceApiError(res, 'Failed to revoke patient app access')
         return
       }
       toast.success(
-        `PWA revoked` +
+        `Patient app access revoked` +
           (res.data?.killedSessions ? ` (${res.data.killedSessions} session(s) killed)` : '')
       )
       setRevokeOpen(false)
@@ -152,7 +153,7 @@ export function PwaAccessTab({
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <Smartphone className="h-4 w-4" />
-            Patient PWA access
+            Patient app access
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -184,7 +185,7 @@ export function PwaAccessTab({
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <Smartphone className="h-4 w-4 text-emerald-600" />
-            Patient PWA access
+            Patient app access
             <Badge variant="secondary" className="ml-2">
               Active
             </Badge>
@@ -213,7 +214,7 @@ export function PwaAccessTab({
             </Button>
             <Button variant="destructive" size="sm" onClick={() => setRevokeOpen(true)}>
               <ShieldOff className="mr-2 h-3.5 w-3.5" />
-              Revoke PWA access
+              Revoke patient app access
             </Button>
           </div>
 
@@ -278,7 +279,7 @@ export function PwaAccessTab({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <ShieldOff className="h-4 w-4 text-destructive" />
-              Revoke PWA — {patientName}
+              Revoke patient app access — {patientName}
             </DialogTitle>
             <DialogDescription>
               Disables this patient's app access and signs them out everywhere. Clinical data is
@@ -316,7 +317,7 @@ export function PwaAccessTab({
                 </>
               ) : (
                 <>
-                  <ShieldOff className="mr-2 h-4 w-4" /> Revoke PWA
+                  <ShieldOff className="mr-2 h-4 w-4" /> Revoke access
                 </>
               )}
             </Button>

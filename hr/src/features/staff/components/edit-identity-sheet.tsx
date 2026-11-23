@@ -14,11 +14,14 @@ import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { z } from 'zod'
 import { BirthdayPicker } from '@/features/staff/components/birthday-picker'
+import { contactFieldsRule, contactPayload } from '@/features/staff/role-access'
 import { updateStaff } from '@/lib/actions/staff'
+import { useAuth } from '@/lib/auth'
 import { AvatarCropperDialog } from '@/shared/components/avatar-cropper-dialog'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
 import { SheetFormLayout } from '@/shared/components/sheet-form-layout'
 import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
+import { usePermissions } from '@/shared/hooks/use-permissions'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { surfaceApiError } from '@/shared/lib/api-error'
 
@@ -28,6 +31,11 @@ interface StaffRecord {
   fullName: string
   email: string | null
   phone: string | null
+  /** The record's login; null or absent when it has none. */
+  userId?: string | null
+  role?: string | null
+  /** The role the login is judged by when someone acts on it (Better Auth's admin counts). */
+  loginRole?: string | null
   profileImage: string | null
   staffType: string
   deviceUserId: string | null
@@ -77,6 +85,22 @@ export function EditIdentitySheet({
   const [requiresLicense, setRequiresLicense] = useState(false)
   const [isBreakfastLead, setIsBreakfastLead] = useState(false)
   const { isSubmitting, submit } = useSubmitGuard()
+
+  // sec-1 — the phone number and e-mail are how a person with a login signs in and recovers their
+  // password ("Forgot password?" texts a code to the number), so changing them is taking the login
+  // over. They are locked, with the reason beside them, for the people an HR administrator may not
+  // manage; the server refuses a change with the same sentence. Decided once the viewer is known.
+  const { isAdmin, isLoading: permissionsLoading } = usePermissions()
+  const { user } = useAuth()
+  const viewerId = user?.id ?? null
+  const contactRefusal =
+    permissionsLoading || !viewerId
+      ? null
+      : contactFieldsRule(
+          { isAdministrator: isAdmin, userId: viewerId },
+          { userId: staff.userId ?? null, loginRole: staff.loginRole ?? staff.role }
+        )
+  const contactLocked = contactRefusal !== null
 
   useEffect(() => {
     if (!open) return
@@ -132,6 +156,7 @@ export function EditIdentitySheet({
   ])
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty: isDirty && !isSubmitting,
     onClose: () => onOpenChange(false),
   })
@@ -159,22 +184,26 @@ export function EditIdentitySheet({
         toast.error('Full name is required.')
         return
       }
-      const emailTrimmed = email.trim()
-      if (emailTrimmed) {
-        const emailResult = z.string().email().safeParse(emailTrimmed)
-        if (!emailResult.success) {
-          toast.error('Email looks invalid.')
+      // A locked pair is neither checked nor sent: what is stored stays, and cannot stop the rest of
+      // the sheet from being saved.
+      if (!contactLocked) {
+        const emailTrimmed = email.trim()
+        if (emailTrimmed) {
+          const emailResult = z.string().email().safeParse(emailTrimmed)
+          if (!emailResult.success) {
+            toast.error('Email looks invalid.')
+            return
+          }
+        }
+        const phoneTrimmed = phone.trim()
+        if (
+          phoneTrimmed &&
+          !isValidPhoneNumber(phoneTrimmed, 'GH') &&
+          !isValidPhoneNumber(phoneTrimmed)
+        ) {
+          toast.error('Phone number looks invalid.')
           return
         }
-      }
-      const phoneTrimmed = phone.trim()
-      if (
-        phoneTrimmed &&
-        !isValidPhoneNumber(phoneTrimmed, 'GH') &&
-        !isValidPhoneNumber(phoneTrimmed)
-      ) {
-        toast.error('Phone number looks invalid.')
-        return
       }
       if ((birthDay && !birthMonth) || (!birthDay && birthMonth)) {
         toast.error('Pick both day and month for the birthday, or leave both blank.')
@@ -183,8 +212,7 @@ export function EditIdentitySheet({
       try {
         const res = await updateStaff(staff.id, {
           fullName: name.trim(),
-          email: emailTrimmed || null,
-          phone: phoneTrimmed || null,
+          ...contactPayload(contactLocked, { email, phone }),
           profileImage: avatarUrl,
           staffType,
           deviceUserId: deviceUserId.trim() || null,
@@ -266,6 +294,7 @@ export function EditIdentitySheet({
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                disabled={contactLocked}
               />
             </div>
             <div className="space-y-2">
@@ -275,9 +304,15 @@ export function EditIdentitySheet({
                 type="tel"
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
+                disabled={contactLocked}
               />
             </div>
           </div>
+          {contactRefusal && (
+            <p className="-mt-2 text-xs text-muted-foreground" role="note">
+              {contactRefusal}
+            </p>
+          )}
 
           {/* PR-14 — staff type select removed. There are no external
               staff anymore; external/visiting clinical providers live in

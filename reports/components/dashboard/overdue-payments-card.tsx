@@ -23,6 +23,12 @@ interface OverduePayment {
     amount: number
     status: string
   }>
+  /**
+   * What is overdue, in cents, worked out by the server from the posted payments
+   * (GET /api/payment-plans/overdue). It is the figure the reminder text states, so the card shows it
+   * and does not work out one of its own (final review R3b F2).
+   */
+  overdueAmount?: number
 }
 
 interface OverduePaymentsCardProps {
@@ -32,7 +38,11 @@ interface OverduePaymentsCardProps {
 export function OverduePaymentsCard({ overduePayments }: OverduePaymentsCardProps) {
   const displayPayments = overduePayments.slice(0, 5)
 
+  // Server is authoritative; only re-derive client-side if the response is from an older API without
+  // the overdueAmount field. (The old formula subtracts every payment whatever its status, drafts and
+  // reversals included, so it can disagree with the reminder text.)
   const calculateOverdueAmount = (payment: OverduePayment) => {
+    if (typeof payment.overdueAmount === 'number') return payment.overdueAmount
     if (!payment.amountPerInstallment || !payment.paymentFrequency) return 0
 
     const now = new Date()
@@ -118,13 +128,7 @@ export function OverduePaymentsCard({ overduePayments }: OverduePaymentsCardProp
                     Expected: {formatCurrency(overdueAmount)}
                   </p>
                 </div>
-                <SendReminderButton
-                  patientName={payment.patient.name}
-                  patientPhone={payment.patient.phone || ''}
-                  guardianPhone={payment.patient.guardianPhone}
-                  isChild={payment.patient.isChild}
-                  amountDue={overdueAmount}
-                />
+                <SendReminderButton patientId={payment.patient.id} />
               </div>
             )
           })}

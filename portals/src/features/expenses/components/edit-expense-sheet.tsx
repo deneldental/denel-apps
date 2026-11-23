@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { z } from 'zod'
+import { expenseCategoryChoices } from '@/features/expenses/lib/lab-bill-category'
 import type { Expense } from '@/features/expenses/pages/columns'
 import { updateExpense } from '@/lib/actions/expenses'
 import { queryKeys } from '@/lib/query-keys'
@@ -82,7 +83,9 @@ export function EditExpenseSheet({
   const [attachment, setAttachment] = useState<File | null>(null)
 
   // Shared expense-categories lookup — refreshes when Settings edits it, no reload.
-  const { rows: categories } = useLookup('expense-categories', { enabled: open })
+  const { rows: categoryRows } = useLookup('expense-categories', { enabled: open })
+  // `lab_work` is offered only to an expense that already has it (see lab-bill-category.ts).
+  const categories = expenseCategoryChoices(categoryRows, expense.category)
 
   // Fill the form each time the sheet opens for a record — not when a refetch
   // hands the same record back (a private file's link is re-signed every 15 min).
@@ -110,6 +113,7 @@ export function EditExpenseSheet({
   }, [expense, category, paymentMethod, amount, date, paidTo, description, attachment])
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty: isDirty && !isSubmitting,
     onClose: () => onOpenChange(false),
   })
@@ -252,6 +256,7 @@ export function EditExpenseSheet({
             <Label htmlFor="edit-paymentMethod">Payment Method *</Label>
             <PaymentMethodSelect
               id="edit-paymentMethod"
+              purpose="cash_methods"
               value={paymentMethod}
               onValueChange={setPaymentMethod}
             />

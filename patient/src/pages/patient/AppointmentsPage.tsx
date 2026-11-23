@@ -44,6 +44,7 @@ import {
 } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
 import { api } from '@/lib/api'
+import { isUpcomingAppointment } from '@/lib/appointment-status'
 
 interface Appointment {
   id: string
@@ -160,8 +161,9 @@ export default function PatientAppointmentsPage() {
     .filter((a) => CANCELLED_STATUSES.includes(a.status))
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
   const cancelledCount = cancelledAppts.length + cancelledRequests.length
-  const isUpcomingActive = (a: Appointment) =>
-    new Date(a.date).getTime() >= now && ['scheduled', 'confirmed'].includes(a.status)
+  // Still ahead and not arrived for: the server's pre-arrival statuses (`lib/appointment-status.ts`), so a
+  // visit the clinic moved can be rescheduled or cancelled from here too.
+  const isUpcomingActive = (a: Appointment) => isUpcomingAppointment(a, now)
 
   if (loading) {
     return (

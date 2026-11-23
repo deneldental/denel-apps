@@ -1,3 +1,4 @@
+import { APP_SCOPE_OPTIONS, appScopeLabel, BUILT_IN_ROLE_APPS_NOTE } from '@denel/rbac'
 import {
   Button,
   Card,
@@ -36,12 +37,6 @@ import {
 } from '@/lib/actions/roles'
 import { TagBadge } from '@/shared/components/tag-badge'
 
-const SCOPES: Array<{ value: string; label: string }> = [
-  { value: 'portal', label: 'Portal (management)' },
-  { value: 'pwa', label: 'Team app (PWA)' },
-  { value: 'hr', label: 'HR app' },
-]
-
 export default function RolesPage() {
   const [roles, setRoles] = useState<RoleSummary[]>([])
   const [bundles, setBundles] = useState<Bundle[]>([])
@@ -65,7 +60,8 @@ export default function RolesPage() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-sm text-muted-foreground">
-          Roles bundle permissions and interface scopes. System roles are slug-locked.
+          Each role has permission bundles and the apps its people can sign in to. Built-in roles
+          keep their names and cannot be deleted.
         </p>
         <Button size="sm" onClick={() => setCreating(true)}>
           <Plus className="mr-2 h-4 w-4" />
@@ -98,12 +94,12 @@ export default function RolesPage() {
                   <div className="mt-2 flex flex-wrap gap-1">
                     {r.scopes.length ? (
                       r.scopes.map((s) => (
-                        <TagBadge key={s} label={s} className="text-[10px] capitalize">
-                          {s}
+                        <TagBadge key={s} label={s} className="text-[10px]">
+                          {appScopeLabel(s)}
                         </TagBadge>
                       ))
                     ) : (
-                      <span className="text-[11px] text-muted-foreground">no scopes</span>
+                      <span className="text-[11px] text-muted-foreground">No apps</span>
                     )}
                     <span className="text-[11px] text-muted-foreground">
                       · {r.bundleCount} bundle{r.bundleCount === 1 ? '' : 's'}
@@ -190,8 +186,10 @@ function EditRoleSheet({
   async function handleSave() {
     if (!detail) return
     setBusy(true)
+    // A built-in role keeps the apps it comes with: the server refuses to change them, so they are
+    // not sent (the boxes are switched off, with the reason beside them).
     const results = await Promise.all([
-      setRoleScopes(detail.id, [...scopes]),
+      ...(!detail.isSystem ? [setRoleScopes(detail.id, [...scopes])] : []),
       setRoleBundles(detail.id, [...bundleIds]),
       ...(!detail.isSystem ? [updateRole(detail.id, { name, description })] : []),
     ])
@@ -222,7 +220,9 @@ function EditRoleSheet({
       <SheetContent className="w-full overflow-y-auto sm:max-w-md">
         <SheetHeader>
           <SheetTitle>Edit role</SheetTitle>
-          <SheetDescription>Interface scopes and permission bundles.</SheetDescription>
+          <SheetDescription>
+            The apps this role can sign in to, and its permission bundles.
+          </SheetDescription>
         </SheetHeader>
 
         {loading || !detail ? (
@@ -250,16 +250,22 @@ function EditRoleSheet({
             ) : (
               <p className="rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                 <Lock className="mr-1 inline h-3 w-3" />
-                System role — name is locked. You can still adjust its scopes and bundles.
+                System role — its name and apps are locked. You can still adjust its bundles.
               </p>
             )}
 
-            <div className="space-y-2">
-              <Label className="text-xs text-muted-foreground">Interface scopes</Label>
-              {SCOPES.map((s) => (
+            <div className="space-y-2" role="group" aria-labelledby="edit-role-apps-label">
+              <Label id="edit-role-apps-label" className="text-xs text-muted-foreground">
+                Apps this role can sign in to
+              </Label>
+              {detail.isSystem && (
+                <p className="text-xs text-muted-foreground">{BUILT_IN_ROLE_APPS_NOTE}</p>
+              )}
+              {APP_SCOPE_OPTIONS.map((s) => (
                 <label key={s.value} className="flex items-center gap-2 text-sm">
                   <Checkbox
                     checked={scopes.has(s.value)}
+                    disabled={detail.isSystem}
                     onCheckedChange={(v) =>
                       setScopes((prev) => {
                         const next = new Set(prev)
@@ -292,8 +298,8 @@ function EditRoleSheet({
                     />
                     <span>
                       {b.name}
-                      <TagBadge label={b.scope} className="ml-1.5 text-[9px] uppercase">
-                        {b.scope}
+                      <TagBadge label={b.scope} className="ml-1.5 text-[10px]">
+                        {appScopeLabel(b.scope)}
                       </TagBadge>
                     </span>
                   </label>
@@ -373,7 +379,9 @@ function CreateRoleDialog({
       <DialogContent className="max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>New role</DialogTitle>
-          <DialogDescription>Create a custom role with scopes and bundles.</DialogDescription>
+          <DialogDescription>
+            Create a custom role: choose the apps it can sign in to and its permission bundles.
+          </DialogDescription>
         </DialogHeader>
         <div className="space-y-4 py-2">
           <div className="space-y-1.5">
@@ -394,9 +402,11 @@ function CreateRoleDialog({
               onChange={(e) => setDescription(e.target.value)}
             />
           </div>
-          <div className="space-y-2">
-            <Label className="text-xs text-muted-foreground">Interface scopes</Label>
-            {SCOPES.map((s) => (
+          <div className="space-y-2" role="group" aria-labelledby="new-role-apps-label">
+            <Label id="new-role-apps-label" className="text-xs text-muted-foreground">
+              Apps this role can sign in to
+            </Label>
+            {APP_SCOPE_OPTIONS.map((s) => (
               <label key={s.value} className="flex items-center gap-2 text-sm">
                 <Checkbox
                   checked={scopes.has(s.value)}

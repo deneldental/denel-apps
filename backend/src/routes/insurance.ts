@@ -8,8 +8,8 @@
  */
 
 import { and, asc, desc, eq } from 'drizzle-orm'
-import { Hono } from 'hono'
-import { getDb } from '../db'
+import { type Context, Hono } from 'hono'
+import { type DB, getDb } from '../db'
 import {
   insuranceCompanies,
   insuranceReconciliation,
@@ -24,11 +24,43 @@ import {
   reverseInsuranceGL,
 } from '../lib/insurance-gl-service'
 import { logError } from '../lib/logger'
+import { isModuleSwitchedOff } from '../lib/module-visibility'
 import { ACTIONS, MODULES } from '../lib/modules'
-import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { checkPermission, getCurrentUser, isAdminUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
 const insuranceApp = new Hono<HonoEnv>()
+
+/** What a money door of this module answers anyone but an Administrator while Insurance is switched off. */
+const INSURANCE_SWITCHED_OFF = 'Insurance is switched off for the clinic. Ask an administrator.'
+
+/** What the PATCH that records the insurer's payment answers anyone but an Administrator (403 `ADMINISTRATOR_ONLY`). */
+const INSURER_PAYMENT_ADMINISTRATOR_ONLY = 'Only an administrator can record what the insurer paid.'
+
+/**
+ * Insurance is switched off until the clinic uses it (Settings → Module Visibility, migration 0245), but that
+ * switch shaped the SCREENS only. `insurance:*` is held by the receptionist, and the three reconciliation
+ * doors below move money: the POST credits ANY patient's wallet by any amount (a wallet row of source
+ * `insurance`, with DR 1210 / CR 2200), and a wallet credit is refundable cash through `POST
+ * /api/payments/refund`; the PATCH posts the insurer's payment and write-off; the DELETE reverses the books
+ * and takes the wallet credit back. While the module is off they answer 403 `MODULE_SWITCHED_OFF` to anyone
+ * who is not an Administrator, after the permission check and before the body is read, and write nothing
+ * (final review 2, R7-1). An Administrator is never refused, and once the clinic switches Insurance on the
+ * doors are as they were. The reads, the companies routes and the price lists are not gated (other screens
+ * read the companies list), and the claims routes (`insurance-claims.ts`) credit no wallet and post no
+ * money, so they need no gate. Whatever the switch says, the PATCH that records what the insurer paid (a
+ * body with `insurerPaidAmount`: it posts the payment and is what makes the claim's credit refundable) is
+ * Administrator-only, 403 `ADMINISTRATOR_ONLY` (P2-81b).
+ */
+async function refuseWhileSwitchedOff(
+  c: Context<HonoEnv>,
+  user: { roleId?: string | null },
+  db: DB
+): Promise<Response | null> {
+  if (isAdminUser(user)) return null
+  if (!(await isModuleSwitchedOff(db, MODULES.INSURANCE as string))) return null
+  return c.json({ error: INSURANCE_SWITCHED_OFF, code: 'MODULE_SWITCHED_OFF' }, 403)
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Companies
@@ -219,6 +251,9 @@ insuranceApp.post('/reconciliation', async (c) => {
   if (!(await checkPermission(c, user.id, MODULES.INSURANCE as string, ACTIONS.CREATE as string))) {
     return c.json({ error: 'Unauthorized' }, 403)
   }
+  const db = getDb(process.env.DATABASE_URL!)
+  const switchedOff = await refuseWhileSwitchedOff(c, user, db)
+  if (switchedOff) return switchedOff
 
   const body = await c.req.json()
   const required = [
@@ -232,8 +267,6 @@ insuranceApp.post('/reconciliation', async (c) => {
   for (const k of required) {
     if (!body[k] && body[k] !== 0) return c.json({ error: `${k} required` }, 400)
   }
-
-  const db = getDb(process.env.DATABASE_URL!)
 
   // Fetch company for ledger description
   const [company] = await db
@@ -335,17 +368,28 @@ insuranceApp.post('/reconciliation', async (c) => {
   return c.json({ success: true, data: entry })
 })
 
-// PATCH /reconciliation/:id — Mark reconciled (enter insurerPaidAmount)
+// PATCH /reconciliation/:id — Mark reconciled (enter insurerPaidAmount: Administrator only; notes: any holder)
 insuranceApp.patch('/reconciliation/:id', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
   if (!(await checkPermission(c, user.id, MODULES.INSURANCE as string, ACTIONS.UPDATE as string))) {
     return c.json({ error: 'Unauthorized' }, 403)
   }
+  const db = getDb(process.env.DATABASE_URL!)
+  const switchedOff = await refuseWhileSwitchedOff(c, user, db)
+  if (switchedOff) return switchedOff
 
   const id = c.req.param('id')
   const body = await c.req.json()
-  const db = getDb(process.env.DATABASE_URL!)
+
+  // Recording what the insurer paid sets `reconciledAt`, posts the payment and the write-off, and releases
+  // the claim's wallet credit for a refund (`lib/refundable-credit.ts`): only an Administrator does it, so a
+  // receptionist cannot record a payment the insurer never made. Asked before the entry is read or anything
+  // is written, with the key the handler itself records a payment for (anything but `undefined`). A PATCH
+  // that carries only `notes` stays open to every `insurance:update` holder (P2-81b).
+  if (body.insurerPaidAmount !== undefined && !isAdminUser(user)) {
+    return c.json({ error: INSURER_PAYMENT_ADMINISTRATOR_ONLY, code: 'ADMINISTRATOR_ONLY' }, 403)
+  }
 
   // §7.x: validate the insurer payment before recording it.
   if (body.insurerPaidAmount !== undefined) {
@@ -446,9 +490,11 @@ insuranceApp.delete('/reconciliation/:id', async (c) => {
   if (!(await checkPermission(c, user.id, MODULES.INSURANCE as string, ACTIONS.DELETE as string))) {
     return c.json({ error: 'Unauthorized' }, 403)
   }
+  const db = getDb(process.env.DATABASE_URL!)
+  const switchedOff = await refuseWhileSwitchedOff(c, user, db)
+  if (switchedOff) return switchedOff
 
   const id = c.req.param('id')
-  const db = getDb(process.env.DATABASE_URL!)
   const [existing] = await db
     .select()
     .from(insuranceReconciliation)

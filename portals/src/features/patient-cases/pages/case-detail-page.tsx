@@ -47,6 +47,7 @@ import { AddStageSheet } from '../components/add-stage-sheet'
 import type { CaseStage } from '../components/case-detail-sheet'
 import { CasePrintSheet } from '../components/case-print-sheet'
 import { StageDataView } from '../components/stage-detail-sheet'
+import { removeStageText, stageLabel, visitGroupTitle } from '../stage-labels'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -68,22 +69,6 @@ type FullCase = {
     status: string
     sortOrder: number
   }[]
-}
-
-// ─── Stage meta ───────────────────────────────────────────────────────────────
-
-const STAGE_META: Record<string, { label: string }> = {
-  patient_concern: { label: 'Patient Concern' },
-  oral_health: { label: 'Oral Health' },
-  // §2.3 — examination before diagnosis
-  examination: { label: 'Examination' },
-  diagnosis: { label: 'Diagnosis' },
-  treatment_plan: { label: 'Treatment Plan' },
-  prescription: { label: 'Prescription' },
-  // §2.5 — merged Review stage; legacy entries kept readable
-  review: { label: 'Review' },
-  dental_review: { label: 'Dental Review' },
-  ortho_review: { label: 'Ortho Review' },
 }
 
 // ─── Visit grouping ───────────────────────────────────────────────────────────
@@ -358,7 +343,7 @@ export default function CaseDetailPage() {
         prev ? { ...prev, stages: prev.stages.filter((s) => s.id !== deleteStageId) } : prev
       )
     } else {
-      toast.error('Failed to delete stage')
+      toast.error('Failed to remove stage')
     }
     setDeleteStageId(null)
   }
@@ -656,9 +641,7 @@ export default function CaseDetailPage() {
                           {visit && (
                             <div
                               className="flex gap-0.5 mt-auto flex-wrap justify-center px-1"
-                              title={visit.stages
-                                .map((s) => s.stageType.replace(/_/g, ' '))
-                                .join(', ')}
+                              title={visit.stages.map((s) => stageLabel(s.stageType)).join(', ')}
                             >
                               {visit.stages.slice(0, 5).map((s) => (
                                 <div
@@ -704,8 +687,7 @@ export default function CaseDetailPage() {
                       Pending Continuation
                     </h3>
                     <p className="text-amber-700 text-xs mt-1">
-                      "{STAGE_META[pendingCarryOver.stageType]?.label}" is waiting to be added to a
-                      visit.
+                      "{stageLabel(pendingCarryOver.stageType)}" is waiting to be added to a visit.
                     </p>
                   </div>
                   <div className="flex gap-2 shrink-0">
@@ -775,25 +757,32 @@ export default function CaseDetailPage() {
                       stagesByPlanItem.set(pId, arr)
                     }
 
+                    // "Unlinked" = attached to no plan item. A heading over the stages of a visit that
+                    // has only those would split nothing, so it is there only beside a linked group.
+                    const visitHasLinkedGroups = Array.from(stagesByPlanItem.keys()).some(Boolean)
+
                     return Array.from(stagesByPlanItem.entries()).map(
                       ([planItemId, groupStages]) => {
                         const planItem = planItemId
                           ? caseData.planItems?.find((pi) => pi.id === planItemId)
                           : null
-                        const title = planItem ? planItem.procedureName : 'Unlinked Stages'
+                        const title = visitGroupTitle(
+                          { planItemId, title: planItem?.procedureName },
+                          visitHasLinkedGroups
+                        )
 
                         return (
                           <div
                             key={planItemId || 'unlinked'}
                             className="bg-slate-50/50 dark:bg-slate-900/20 border rounded-lg p-4 space-y-4"
                           >
-                            <h3 className="font-medium text-base text-foreground">{title}</h3>
+                            {title && (
+                              <h3 className="font-medium text-base text-foreground">{title}</h3>
+                            )}
 
                             <div className="border-l-2 border-border pl-4 space-y-3 py-1">
                               {groupStages.map((stage) => {
-                                const meta = STAGE_META[stage.stageType] ?? {
-                                  label: stage.stageType,
-                                }
+                                const label = stageLabel(stage.stageType)
                                 const isOpen = expandedIds.has(stage.id)
                                 return (
                                   <div
@@ -811,7 +800,7 @@ export default function CaseDetailPage() {
                                             variant="outline"
                                             className="text-[10px] h-4 px-1.5 shrink-0 text-muted-foreground"
                                           >
-                                            {meta.label}
+                                            {label}
                                           </Badge>
                                           <span className="text-xs text-muted-foreground">
                                             {format(new Date(stage.createdAt), 'h:mm a')}
@@ -973,15 +962,20 @@ export default function CaseDetailPage() {
         />
       )}
 
-      {/* Delete stage confirmation */}
+      {/* Remove stage confirmation. The route is a soft delete (`deletedAt` / `deletedById`, an audit
+          row): the stage is taken off the case and nothing else is undone. The drugs of a
+          prescription stage stay written and the stock taken for them stays taken. */}
       <DeleteConfirmationDialog
         open={!!deleteStageId}
         onOpenChange={(open) => {
           if (!open) setDeleteStageId(null)
         }}
         onConfirm={handleDeleteStage}
-        title="Delete stage"
-        description="This will permanently remove this stage from the case."
+        title="Remove stage"
+        confirmLabel="Remove"
+        description={removeStageText(
+          caseData.stages.find((s) => s.id === deleteStageId)?.stageType
+        )}
       />
 
       {caseData?.plan && (

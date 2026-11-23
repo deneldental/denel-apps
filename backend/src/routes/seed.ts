@@ -13,6 +13,7 @@ import {
 import { logError } from '../lib/logger'
 import { ROLES } from '../lib/modules'
 import { getCurrentUser } from '../lib/rbac'
+import { devTextsRealRecipients } from '../lib/sms'
 import type { HonoEnv } from '../lib/types'
 
 const seedApp = new Hono<HonoEnv>()
@@ -45,6 +46,19 @@ async function checkAdmin(c: Context<HonoEnv>) {
 seedApp.post('/populate', async (c) => {
   const user = await checkAdmin(c)
   if (!user) return c.json({ error: 'Unauthorized. Admin only.' }, 403)
+
+  // The demo patients all get MOCK_PHONE, which is not ours. While this machine
+  // texts real recipients, their automatic reminders would reach that stranger.
+  if (devTextsRealRecipients()) {
+    return c.json(
+      {
+        error:
+          'Demo data cannot be added while this machine sends texts to real numbers: its patients share a phone number that is not ours. Turn SMS_DEV_SEND_TO_REAL_RECIPIENTS off first.',
+        code: 'REAL_TEXTS_ON',
+      },
+      409
+    )
+  }
 
   const db = getDb(process.env.DATABASE_URL!)
   const MOCK_PHONE = '0553424972'

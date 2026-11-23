@@ -27,8 +27,10 @@ export const clinicalModule: Module = {
   ],
   navItems: [
     {
+      // The page this opens is titled "Medical Records" too and starts on its Cases tab (it used to
+      // open the second tab, Estimates & Plans, under the title "Clinical").
       label: 'Medical Records',
-      to: '/clinical/treatments',
+      to: '/clinical/cases',
       icon: Stethoscope,
     },
   ],

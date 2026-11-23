@@ -1,5 +1,5 @@
 ﻿import { Money } from '@denel/utils'
-import { and, count, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, sql } from 'drizzle-orm'
+import { and, count, desc, eq, gte, inArray, isNull, lt, lte, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { env } from '../config/env'
@@ -9,7 +9,6 @@ import {
   dailyRestockDrafts,
   expenses,
   items,
-  labCases,
   reportDayWaivers,
   sales,
 } from '../db/schema'
@@ -27,6 +26,7 @@ import {
   type PeriodTier,
 } from '../lib/period-report-service'
 import { checkPermission, getCurrentUser, isAdmin } from '../lib/rbac'
+import { dayKey, loadDailyPayments } from '../lib/received-payments'
 import { postRetailSaleToGL } from '../lib/retail-service'
 import type { HonoEnv } from '../lib/types'
 
@@ -46,24 +46,34 @@ const productSoldItemSchema = z.object({
 
 // Restock item recorded in this report
 const restockedItemSchema = z.object({
-  inventoryId: z.string().uuid().optional(),
+  // A draft recorded for something that is not in the catalogue carries no inventory item (null).
+  inventoryId: z.string().uuid().nullish(),
   inventoryType: z.string().optional(),
   name: z.string(),
   quantityAdded: z.number().int().positive(),
   location: z.string().nullish(),
 })
 
+// What was counted in the till for one payment method, in pesewas.
+const balanceEntrySchema = z.object({
+  method: z.string().min(1),
+  amount: z.number().int().nonnegative(),
+})
+
 // POST / — create a daily report
 // Excluded (server-owned): id, createdAt, submittedById, isMissedReport,
 // adminNote, adminSubmittedById
-const createDailyReportSchema = z.object({
+export const createDailyReportSchema = z.object({
   reportDate: z.string().optional(),
   checkedInCount: z.number().int().nonnegative(),
   newPatientsCount: z.number().int().nonnegative(),
-  // totalPayments / totalExpenses: numeric(15,2) in DB; coerce to number
+  // totalPayments / totalExpenses: advisory only. The server works the day's payments out itself
+  // (lib/received-payments.ts) and recomputes the expenses from the ones it links.
   totalPayments: z.coerce.number(),
   totalExpenses: z.coerce.number(),
-  balances: z.record(z.string(), z.unknown()),
+  // What the cashier counted per method; empty when the day is overspent. The server checks that it
+  // adds up to what should be in the till (payments - refunds paid out - expenses).
+  balances: z.array(balanceEntrySchema),
   inventoryUsed: z.array(inventoryUsedItemSchema).default([]),
   productsSold: z.array(productSoldItemSchema).optional(),
   restockedItems: z.array(restockedItemSchema).optional(),
@@ -91,6 +101,10 @@ const createRestockDraftSchema = z.object({
 const reportsApp = new Hono<HonoEnv>()
 
 const MODULE = MODULES.REPORTS
+
+/** The answer when the day's figures moved between the form loading them and the report being sent. */
+const FIGURES_MOVED =
+  'A payment was recorded while you were filling the report. Reload the figures.'
 
 // §10.5 — daily-report list pagination + optional date range. Extracted for testing.
 export async function listDailyReports(
@@ -166,26 +180,17 @@ reportsApp.get('/digest', async (c) => {
   }
 })
 
-// §10.4 — count lab cases that became expense-ready on/before `before` but whose
-// expense hasn't been recorded yet (no externalExpenseId). The day-sheet gate.
-export async function countUnclearedLabExpenses(db: DB, before: Date): Promise<number> {
-  const [row] = await db
-    .select({ n: count() })
-    .from(labCases)
-    .where(
-      and(
-        isNotNull(labCases.expenseReadyAt),
-        lt(labCases.expenseReadyAt, before),
-        isNull(labCases.externalExpenseId)
-      )
-    )
-  return row?.n ?? 0
-}
-
 // §10.2 — GL-reconciled day figures. The day-sheet's totalPayments/totalExpenses
 // come from the raw payment/expense tables filtered by day; this surfaces the
-// SAME figures sourced from the GL (the books the P&L / revenue-by-category use)
-// so the two can be reconciled rather than drifting as a second source of truth.
+// figures sourced from the GL (the books the P&L / revenue-by-category use) so the
+// two can be compared rather than drifting as a second source of truth.
+//
+// They are NOT the same figure for a lab's cost (Task 8.7): the books carry it on
+// the day the case is ORDERED (DR the lab_work expense account / CR 2150 Lab Fees
+// Payable), while the day-sheet's expense total carries it on the day the lab is
+// PAID (the `expenses` row that `clear-expense` records). A day on which a lab is
+// ordered or paid therefore differs between the two by that amount; over time they
+// agree once the lab is paid.
 //
 // `revenue` / `expenses` are P&L account activity for the single calendar day
 // (identical to running `generateProfitLoss(db, day, day)`), so a day's digest
@@ -199,7 +204,9 @@ export interface GlDayReconciliation {
 }
 
 export async function glDayReconciliation(db: DB, date: Date): Promise<GlDayReconciliation> {
-  const day = ymd(date)
+  // The server's calendar day, the one helper (lib/received-payments.ts): it avoids the UTC shift
+  // `toISOString().slice(0, 10)` would introduce for a non-UTC server.
+  const day = dayKey(date)
   // Single-day P&L window [day, day]; entry_date is a DATE column so an inclusive
   // BETWEEN on the same date captures exactly that calendar day's postings.
   const pl = await generateProfitLoss(db, day, day)
@@ -209,13 +216,6 @@ export async function glDayReconciliation(db: DB, date: Date): Promise<GlDayReco
     expenses: pl.totalExpenses,
     netIncome: pl.netIncome,
   }
-}
-
-// Local YYYY-MM-DD — matches how the day-sheet keys a calendar day. Avoids the
-// UTC shift `toISOString().slice(0,10)` would introduce for non-UTC servers.
-function ymd(d: Date): string {
-  const pad = (n: number) => `${n}`.padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
 // GET /api/reports/gl-reconciliation?date=YYYY-MM-DD — the GL-sourced revenue /
@@ -240,6 +240,32 @@ reportsApp.get('/gl-reconciliation', async (c) => {
   }
 })
 
+/**
+ * The expenses recorded on the calendar day `date` falls on: their total (pesewas) and how many.
+ * What the daily report's expense panel shows, and what a submitted report is checked against.
+ */
+export async function expenseTotalOn(
+  db: DB,
+  date: Date
+): Promise<{ totalExpenses: number; expenseCount: number }> {
+  const dayStart = new Date(date)
+  dayStart.setHours(0, 0, 0, 0)
+  const dayEnd = new Date(dayStart)
+  dayEnd.setDate(dayEnd.getDate() + 1)
+
+  const rows = await db
+    .select({ amount: expenses.amount })
+    .from(expenses)
+    .where(and(gte(expenses.date, dayStart), lt(expenses.date, dayEnd)))
+
+  // `expenses.amount` is an `integer` CENTS column since migration 0209.
+  // Read it through `Money.fromDb` (which still tolerates the string form a
+  // bigint column would return) and hand back cents, matching every other
+  // money figure on the API.
+  const totalExpenses = Money.sum(rows.map((row) => Money.fromDb(row.amount))).toDbValue()
+  return { totalExpenses, expenseCount: rows.length }
+}
+
 // GET /api/reports/daily-expense-total?date=YYYY-MM-DD — the day's expense
 // TOTAL only, for the daily-report reconciliation panel.
 //
@@ -261,24 +287,52 @@ reportsApp.get('/daily-expense-total', async (c) => {
 
   try {
     const db = getDb(process.env.DATABASE_URL!)
-    const dayStart = new Date(date)
-    dayStart.setHours(0, 0, 0, 0)
-    const dayEnd = new Date(dayStart)
-    dayEnd.setDate(dayEnd.getDate() + 1)
-
-    const rows = await db
-      .select({ amount: expenses.amount })
-      .from(expenses)
-      .where(and(gte(expenses.date, dayStart), lt(expenses.date, dayEnd)))
-
-    // `expenses.amount` is an `integer` CENTS column since migration 0209.
-    // Read it through `Money.fromDb` (which still tolerates the string form a
-    // bigint column would return) and hand back cents, matching every other
-    // money figure on the API.
-    const totalExpenses = Money.sum(rows.map((row) => Money.fromDb(row.amount))).toDbValue()
-    return c.json({ success: true, data: { totalExpenses, expenseCount: rows.length } })
+    return c.json({ success: true, data: await expenseTotalOn(db, date) })
   } catch (_error: unknown) {
     return c.json({ error: 'Failed to compute expense total' }, 500)
+  }
+})
+
+// GET /api/reports/daily-payments?date=YYYY-MM-DD — the day's money received, for the daily report.
+//
+// The form used to add up the first 100 rows of GET /api/payments that fell on the browser's day:
+// reversed rows, drafts, wallet payments and refunds counted as receipts, and an old day was
+// missed. The books' answer comes from one place (lib/received-payments.ts, the same rule as the
+// digest and the dashboards): the totals, the refunds paid out of the till that day (which lower what
+// should be in it), and the rows.
+//
+// Gated on `reports:create` (the submitter needs the figure) or `reports:read` (the report detail
+// page; the doctor role holds it and deliberately no payments access). The TOTALS are for either;
+// the ROWS (who paid what, by which method) only for a caller with `payments:read`. Without it
+// `payments` is [] and `paymentsHidden` is true. Static route, declared before /:id.
+reportsApp.get('/daily-payments', async (c) => {
+  const user = await getCurrentUser(c)
+  if (!user) return c.json({ error: 'Not authenticated' }, 401)
+  const mayTotal =
+    (await checkPermission(c, user.id, MODULE as string, ACTIONS.CREATE as string)) ||
+    (await checkPermission(c, user.id, MODULE as string, ACTIONS.READ as string))
+  if (!mayTotal) return c.json({ error: 'Unauthorized' }, 403)
+
+  const date = c.req.query('date')
+  if (!date || !isIsoDate(date)) return c.json({ error: 'date is required (YYYY-MM-DD)' }, 400)
+
+  try {
+    const db = getDb(env.DATABASE_URL)
+    const mayListRows = await checkPermission(
+      c,
+      user.id,
+      MODULES.PAYMENTS as string,
+      ACTIONS.READ as string
+    )
+    const figures = await loadDailyPayments(db, date, { withRows: mayListRows })
+    // The route holds the line too, not only the loader: no rows leave without `payments:read`.
+    return c.json({
+      success: true,
+      data: mayListRows ? figures : { ...figures, payments: [], paymentsHidden: true },
+    })
+  } catch (error: unknown) {
+    logError(error, { context: '[reports/daily-payments]' })
+    return c.json({ error: 'Failed to compute the payments for this date' }, 500)
   }
 })
 
@@ -312,17 +366,20 @@ reportsApp.post('/', async (c) => {
       .limit(1)
     if (dupe) return c.json({ error: 'A report for this date already exists.' }, 409)
 
-    // §10.4 — server-side lab-expense gate (the client hard-blocks; this enforces it
-    // for direct API calls): reject while a lab case ready on/before this day is
-    // still uncleared, BEFORE any stock deduction / sale finalisation.
-    const pendingLab = await countUnclearedLabExpenses(db, nextDay)
-    if (pendingLab > 0) {
-      return c.json(
-        {
-          error: `${pendingLab} lab expense${pendingLab === 1 ? '' : 's'} must be recorded before submitting this report.`,
-        },
-        409
-      )
+    // No lab check here any more (Task 8.7): the lab's cost is booked when the case is ordered, so no
+    // report waits for a lab bill to be paid. The bills still to pay are listed on the form.
+
+    // The day's money is the books' figure, never the form's (P2-35): the payments total is worked out
+    // here, and what the cashier counted per method has to add up to what should be in the till:
+    // payments received, less refunds paid out of it, less what was spent. A payment recorded while the
+    // form was open makes the two differ; refuse before anything is written and say why. An overspent
+    // day (a deficit) has nothing in the till to count, so its balances are empty.
+    const received = await loadDailyPayments(db, dayKey(submissionDate), { withRows: false })
+    const spent = await expenseTotalOn(db, submissionDate)
+    const expectedBalance = received.totalPayments - received.refundsTotal - spent.totalExpenses
+    const countedBalance = data.balances.reduce((sum, entry) => sum + entry.amount, 0)
+    if (countedBalance !== Math.max(0, expectedBalance)) {
+      return c.json({ error: FIGURES_MOVED }, 409)
     }
 
     // Update inventory stock
@@ -349,7 +406,8 @@ reportsApp.post('/', async (c) => {
         moduleSummaries,
         checkedInCount: data.checkedInCount,
         newPatientsCount: data.newPatientsCount,
-        totalPayments: data.totalPayments,
+        // The server's figure: the one the counted balances were checked against.
+        totalPayments: received.totalPayments,
         totalExpenses: data.totalExpenses,
         balances: data.balances,
         inventoryUsed: data.inventoryUsed,
@@ -499,7 +557,7 @@ reportsApp.post('/', async (c) => {
 
     // Apply restocked items — increment inventory stock for each entry.
     const restockedItems: Array<{
-      inventoryId?: string
+      inventoryId?: string | null
       inventoryType?: string
       name: string
       quantityAdded: number
@@ -545,7 +603,10 @@ reportsApp.post('/', async (c) => {
     }
 
     return c.json({ success: true, data: { ...report, restockedItems } })
-  } catch (_error: unknown) {
+  } catch (error: unknown) {
+    // The answer stays a bare sentence (never the database's text or a stack), but a failed till
+    // check, stock update or insert is not swallowed: it is in the log.
+    logError(error, { context: '[reports/create]' })
     return c.json({ error: 'Failed' }, 500)
   }
 })

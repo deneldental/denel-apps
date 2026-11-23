@@ -215,13 +215,13 @@ export default function PatientAnalyticsPage() {
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Tile
-          label="PWA adoption"
+          label="Patient app adoption"
           value={`${pwaAdoptionPct}%`}
           icon={Smartphone}
           subText={`${data.tiles.pwaEnabled} of ${data.tiles.totalPatients} enabled`}
         />
         <Tile
-          label="PWA active rate"
+          label="Patient app active rate"
           value={`${pwaActiveRate}%`}
           icon={Smartphone}
           subText={`${data.tiles.pwaActive30d} of ${data.tiles.pwaEnabled} logged in 30d`}
@@ -531,7 +531,7 @@ export default function PatientAnalyticsPage() {
         </div>
         <div className="flex items-center gap-2">
           <Smartphone className="h-4 w-4" />
-          PWA active rate is logins/active in the last 30 days vs total enabled accounts.
+          Patient app active rate is logins/active in the last 30 days vs total enabled accounts.
         </div>
       </div>
     </div>

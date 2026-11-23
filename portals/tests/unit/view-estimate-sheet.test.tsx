@@ -164,3 +164,40 @@ describe('ViewEstimateSheet', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })
+
+// Task 8.6 (P2-22): the note a doctor types on an estimate is the estimate's `note`. The sheet had the
+// field in its type and never drew it, so the note was write-only.
+describe('ViewEstimateSheet — the doctor’s note', () => {
+  it("the estimate view and the confirm sheet draw 'Note from the doctor' (the estimate view)", async () => {
+    vi.mocked(api.get).mockResolvedValue(estimate({ note: 'Anxious patient, offer sedation' }))
+    renderSheet()
+
+    expect(await screen.findByText('Note from the doctor')).toBeInTheDocument()
+    expect(screen.getByText('Anxious patient, offer sedation')).toBeInTheDocument()
+    // The lines and the total are still there.
+    expect(screen.getByText('Scale and polish')).toBeInTheDocument()
+    expect(screen.getAllByText(/250\.00/).length).toBeGreaterThan(0)
+  })
+
+  it.each([
+    ['no note', null],
+    ['an empty note', ''],
+    ['a note of spaces', '   '],
+  ])('draws no note box for %s', async (_what, note) => {
+    vi.mocked(api.get).mockResolvedValue(estimate({ note }))
+    renderSheet()
+
+    await screen.findByText('Scale and polish')
+    expect(screen.queryByText('Note from the doctor')).not.toBeInTheDocument()
+  })
+
+  it('keeps a note with several lines as written', async () => {
+    vi.mocked(api.get).mockResolvedValue(
+      estimate({ note: 'Offer sedation.\nPatient prefers mornings.' })
+    )
+    renderSheet()
+
+    const note = await screen.findByText(/Offer sedation\./)
+    expect(note.textContent).toBe('Offer sedation.\nPatient prefers mornings.')
+  })
+})

@@ -64,6 +64,10 @@ export const invoiceLines = pgTable('invoice_lines', {
   providerId: text('provider_id').references(() => user.id, { onDelete: 'set null' }),
   specialistId: uuid('specialist_id').references(() => specialists.id, { onDelete: 'set null' }),
   commissionRate: integer('commission_rate'),
+  // Pesewas the commission rate applies to (0241), held to the line's own amount when worked out.
+  // NULL = the whole line, as every line issued before it; a lab line holds the charge minus the lab
+  // cost, so the doctor is paid on the margin.
+  commissionBase: integer('commission_base'),
   // Phase 9: when true, the line's revenue at invoice issue posts to
   // 2400 Deferred Revenue instead of `revenue_account_id`. Recognised over
   // time via `revenue_recognition_events`.

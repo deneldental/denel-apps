@@ -1646,6 +1646,83 @@
       "when": 1791090000000,
       "tag": "0235_payment_sms_sends",
       "breakpoints": true
+    },
+    {
+      "idx": 236,
+      "version": "7",
+      "when": 1791176400000,
+      "tag": "0236_new_system_defaults",
+      "breakpoints": true
+    },
+    {
+      "idx": 237,
+      "version": "7",
+      "when": 1791262800000,
+      "tag": "0237_session_app_scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1791349200000,
+      "tag": "0238_reminder_stage_unique_session_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 239,
+      "version": "7",
+      "when": 1791435600000,
+      "tag": "0239_plan_flexible_text",
+      "breakpoints": true
+    },
+    {
+      "idx": 240,
+      "version": "7",
+      "when": 1791522000000,
+      "tag": "0240_services_earns_commission",
+      "breakpoints": true
+    },
+    {
+      "idx": 241,
+      "version": "7",
+      "when": 1791608400000,
+      "tag": "0241_invoice_line_commission_base",
+      "breakpoints": true
+    },
+    {
+      "idx": 242,
+      "version": "7",
+      "when": 1791694800000,
+      "tag": "0242_invoice_internal_note",
+      "breakpoints": true
+    },
+    {
+      "idx": 243,
+      "version": "7",
+      "when": 1791781200000,
+      "tag": "0243_lab_cost_accrual",
+      "breakpoints": true
+    },
+    {
+      "idx": 244,
+      "version": "7",
+      "when": 1791867600000,
+      "tag": "0244_child_text_greeting",
+      "breakpoints": true
+    },
+    {
+      "idx": 245,
+      "version": "7",
+      "when": 1791954000000,
+      "tag": "0245_insurance_hidden_by_default",
+      "breakpoints": true
+    },
+    {
+      "idx": 246,
+      "version": "7",
+      "when": 1792040400000,
+      "tag": "0246_specialist_registration_number",
+      "breakpoints": true
     }
   ]
 }

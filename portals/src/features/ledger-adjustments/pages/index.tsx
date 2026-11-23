@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
+import { expenseAmountInPesewas } from '@/features/ledger-adjustments/lib/expense-amount'
 import {
   TreatmentPaymentInput,
   type TreatmentPaymentItem,
@@ -467,8 +468,9 @@ export default function LedgerAdjustmentsPage() {
       toast.error('Category, amount, and date are required.')
       return
     }
-    const parsed = parseFloat(expAmount)
-    if (Number.isNaN(parsed) || parsed < 0.01) {
+    // The API speaks PESEWAS and the box holds cedis: converted once, here (final review R1 F4).
+    const amount = expenseAmountInPesewas(expAmount)
+    if (amount === null) {
       toast.error('Enter a valid amount of at least GHS 0.01.')
       return
     }
@@ -490,7 +492,7 @@ export default function LedgerAdjustmentsPage() {
 
       const res = await createLedgerExpense({
         category: expCategory,
-        amount: parsed,
+        amount,
         date: expDate,
         description: expDescription || undefined,
         paidTo: expPaidTo || undefined,
@@ -1061,6 +1063,7 @@ export default function LedgerAdjustmentsPage() {
                     <Label htmlFor="exp-method">Payment Method</Label>
                     <PaymentMethodSelect
                       id="exp-method"
+                      purpose="cash_methods"
                       value={expMethod}
                       onValueChange={setExpMethod}
                       placeholder="Select method (optional)"
@@ -1142,7 +1145,9 @@ export default function LedgerAdjustmentsPage() {
                 <code className="text-xs bg-muted px-1 rounded">
                   Date, Amount, Category, Description, PaidTo, Method, Attachment
                 </code>
-                . The <strong>Attachment</strong> column should contain relative paths (e.g.{' '}
+                . <strong>Amount</strong> is in cedis (for example{' '}
+                <code className="text-xs bg-muted px-1 rounded">500.00</code>). The{' '}
+                <strong>Attachment</strong> column should contain relative paths (e.g.{' '}
                 <code className="text-xs bg-muted px-1 rounded">/receipt.jpg</code>). Upload the
                 matching files separately below — they will be linked automatically.
               </CardDescription>
@@ -1260,7 +1265,9 @@ export default function LedgerAdjustmentsPage() {
                   </code>
                   .<strong> Type</strong> must be{' '}
                   <code className="text-xs bg-muted px-1 rounded">one-time</code> or{' '}
-                  <code className="text-xs bg-muted px-1 rounded">plan-installment</code>. Add{' '}
+                  <code className="text-xs bg-muted px-1 rounded">plan-installment</code>.{' '}
+                  <strong>Amount</strong> is in cedis (for example{' '}
+                  <code className="text-xs bg-muted px-1 rounded">500.00</code>). Add{' '}
                   <strong>PatientPhone</strong> when two patients share the same name. Legacy export
                   formats (e.g. <code className="text-xs bg-muted px-1 rounded">PATIENT NAME</code>,{' '}
                   <code className="text-xs bg-muted px-1 rounded">AMOUNT PAID</code>) are

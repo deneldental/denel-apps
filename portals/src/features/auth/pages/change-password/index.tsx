@@ -1,3 +1,4 @@
+import { PASSWORD_RULE_HINT } from '@denel/utils'
 import { Loader2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -7,7 +8,7 @@ import { Button } from '@/shared/components/ui/button'
 import { Label } from '@/shared/components/ui/label'
 import { PasswordInput } from '@/shared/components/ui/password-input'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
-import { changePassword, MIN_PASSWORD_LENGTH } from './actions'
+import { changePassword } from './actions'
 
 /**
  * F20 / D8 — where a signed-in person lands when an administrator set their password.
@@ -21,6 +22,8 @@ export default function ChangePasswordPage() {
   const { isSubmitting, submit } = useSubmitGuard()
   const [error, setError] = useState<string | undefined>()
   const [checking, setChecking] = useState(true)
+  // The new password may not contain the account's e-mail address (the one rule, P1-16).
+  const [email, setEmail] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -29,7 +32,10 @@ export default function ChangePasswordPage() {
       .then(({ data }) => {
         if (cancelled) return
         if (!data?.user) navigate('/auth/login', { replace: true })
-        else setChecking(false)
+        else {
+          setEmail(data.user.email ?? null)
+          setChecking(false)
+        }
       })
       .catch(() => {
         if (!cancelled) navigate('/auth/login', { replace: true })
@@ -47,7 +53,7 @@ export default function ChangePasswordPage() {
     const next = data.get('newPassword') as string
     const confirm = data.get('confirmPassword') as string
     await submit(async () => {
-      const result = await changePassword(current, next, confirm)
+      const result = await changePassword(current, next, confirm, email)
       if (result.success) navigate('/dashboard', { replace: true })
       else setError(result.error)
     })
@@ -96,12 +102,13 @@ export default function ChangePasswordPage() {
           <PasswordInput
             id="newPassword"
             name="newPassword"
-            placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
             autoComplete="new-password"
+            aria-describedby="newPassword-rule"
             required
-            minLength={MIN_PASSWORD_LENGTH}
-            maxLength={128}
           />
+          <p id="newPassword-rule" className="text-xs text-muted-foreground">
+            {PASSWORD_RULE_HINT}
+          </p>
         </div>
         <div className="space-y-2">
           <Label htmlFor="confirmPassword">Confirm new password</Label>
@@ -110,12 +117,10 @@ export default function ChangePasswordPage() {
             name="confirmPassword"
             autoComplete="new-password"
             required
-            minLength={MIN_PASSWORD_LENGTH}
-            maxLength={128}
           />
         </div>
         {error && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-sm text-destructive-text">
             {error}
           </p>
         )}

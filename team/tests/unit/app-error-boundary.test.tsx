@@ -42,7 +42,7 @@ function BombComponent({ shouldThrow }: { shouldThrow: boolean }) {
 }
 
 /** Component that always throws. */
-function AlwaysThrows() {
+function AlwaysThrows(): never {
   throw new Error('Always fails')
 }
 

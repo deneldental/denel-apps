@@ -13,6 +13,7 @@ import {
   MODULES,
 } from '../lib/modules'
 import { getCurrentUser, isAdminUser } from '../lib/rbac'
+import { isRecoveryAccount } from '../lib/recovery-account'
 import type { HonoEnv } from '../lib/types'
 import { getRoleBundleNames, resolveUserPermissions } from '../rbac/engine/BundleResolver'
 import { PermissionEngine } from '../rbac/engine/PermissionEngine'
@@ -87,6 +88,11 @@ authApp.get('/permissions', async (c) => {
       where: eq(user.id, sessionUser.id),
     })
 
+    // Is this person the recovery administrator (the account seed-admin.ts re-syncs from
+    // SEED_ADMIN_PASSWORD at every deploy)? My profile says so beside the password form, because a
+    // password set there does not last. Only the yes or no is sent (audit 2, L2-13).
+    const recoveryAccount = isRecoveryAccount(dbUser?.email ?? sessionUser.email)
+
     // `roleId` alone decides this (L11). The old form also let a user through
     // on `dbUser.role === 'admin'` — Better Auth's own column — and then passed
     // `dbUser.roleId!` (null) straight into `resolveUserPermissions`. So the
@@ -105,6 +111,7 @@ authApp.get('/permissions', async (c) => {
           bundles: [],
           menuItems: [],
           accessibleModules: [],
+          recoveryAccount,
         },
       })
     }
@@ -214,6 +221,7 @@ authApp.get('/permissions', async (c) => {
         bundles: bundleNames,
         menuItems,
         accessibleModules,
+        recoveryAccount,
       },
     })
   } catch (error) {

@@ -8,7 +8,7 @@
  *  - Error safety: 500 responses must not expose error.message/details
  */
 import { Hono } from 'hono'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
 
 // ── Module mocks ──────────────────────────────────────────────────────────────
@@ -38,12 +38,21 @@ vi.mock('../../src/lib/sms', () => ({ sendSMS: vi.fn().mockResolvedValue({ succe
 vi.mock('../../src/lib/password', () => ({
   hashPassword: vi.fn().mockResolvedValue('$hashed$'),
 }))
-vi.mock('../../src/lib/constants', () => ({ DEFAULT_SMS_TEMPLATES: {} }))
+// The welcome-text tests below: the new patient's row, and Clinic Info.
+vi.mock('../../src/lib/patient-id', () => ({ insertPatientWithUniqueId: vi.fn() }))
+vi.mock('../../src/lib/branding', () => ({
+  getBranding: vi.fn(async () => ({ name: 'Smile Dental Clinic', shortName: 'Smile Dental' })),
+}))
 
 // ── Imports ───────────────────────────────────────────────────────────────────
 
+import { SMS_TEMPLATE_REGISTRY } from '@denel/utils'
+import { getTableName } from 'drizzle-orm'
+import { getDb } from '../../src/db'
 import { verifyAdminPassword } from '../../src/lib/archive'
-import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
+import { insertPatientWithUniqueId } from '../../src/lib/patient-id'
+import { checkPermission, getCurrentUser, isAdmin } from '../../src/lib/rbac'
+import { sendSMS } from '../../src/lib/sms'
 import { patientsApp } from '../../src/routes/patients'
 
 const mockGetCurrentUser = vi.mocked(getCurrentUser)
@@ -478,5 +487,258 @@ describe('Patients error response safety', () => {
       // Must not contain a raw JS call stack
       expect(body.error).not.toMatch(/at\s+\w+\s+\(/)
     }
+  })
+})
+
+// ── The welcome text (walk problems P1-12 / P1-13 / P1-35) ────────────────────
+
+describe('POST /api/patients — the welcome text', () => {
+  const EXPECTED =
+    'Welcome to Smile Dental, Ama Mensah! Your Patient ID is FD-2610-A7K3. We look forward to providing you with excellent dental care. Thank you!'
+
+  /**
+   * Just enough database for a create: the transaction, the tag sync (no tags), and the template
+   * read, which answers `stored` (`null` = no template stored).
+   */
+  function createDb(stored: string | null) {
+    const answer = (rows: unknown[]) => {
+      const query: Record<string, unknown> = {
+        where: () => query,
+        limit: () => query,
+        orderBy: () => query,
+        innerJoin: () => query,
+        // biome-ignore lint/suspicious/noThenProperty: a fake Drizzle query — awaitable as well as chainable.
+        then: (res: (v: unknown[]) => unknown, rej?: (e: unknown) => unknown) =>
+          Promise.resolve(rows).then(res, rej),
+      }
+      return query
+    }
+    return {
+      transaction: async (fn: (tx: unknown) => unknown) =>
+        fn({ execute: async () => ({ rows: [] }) }),
+      select: () => ({
+        from: (table: unknown) =>
+          answer(
+            getTableName(table as never) === 'reminder_templates' && stored !== null
+              ? [{ messageTemplate: stored }]
+              : []
+          ),
+      }),
+    } as unknown as ReturnType<typeof getDb>
+  }
+
+  async function createPatient(
+    stored: string | null,
+    row: Record<string, unknown> = {}
+  ): Promise<string> {
+    mockGetCurrentUser.mockResolvedValue(receptionistUser)
+    mockCheckPermission.mockResolvedValue(true)
+    vi.mocked(getDb).mockReturnValue(createDb(stored))
+    vi.mocked(insertPatientWithUniqueId).mockResolvedValue({
+      id: 'p-new',
+      patientId: 'FD-2610-A7K3',
+      name: 'Ama Mensah',
+      phone: '+233241234567',
+      isChild: false,
+      guardianPhone: null,
+      ...row,
+    } as never)
+
+    const res = await makeApp().request('/api/patients', {
+      method: 'POST',
+      headers: csrfHeaders(),
+      body: JSON.stringify(validPatientBody),
+    })
+    expect(res.status).toBe(200)
+    expect(sendSMS).toHaveBeenCalledTimes(1)
+    return vi.mocked(sendSMS).mock.calls[0][0][0].message
+  }
+
+  beforeEach(() => vi.stubEnv('WELCOME_SMS', ''))
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.clearAllMocks()
+    vi.mocked(getDb).mockReturnValue({} as never)
+  })
+
+  it('the shipped text, spelled one way, fills every placeholder and names the clinic by its Short name', async () => {
+    expect(await createPatient(SMS_TEMPLATE_REGISTRY['patient:welcome'].defaultText)).toBe(EXPECTED)
+  })
+
+  it('a text stored in the first spelling still fills', async () => {
+    expect(
+      await createPatient(
+        'Welcome to {ClinicName}, {Patientname}! Your Patient ID is {PatientID}. We look forward to providing you with excellent dental care. Thank you!'
+      )
+    ).toBe(EXPECTED)
+  })
+
+  it('with nothing stored it sends the shipped text', async () => {
+    expect(await createPatient(null)).toBe(EXPECTED)
+  })
+
+  // Task 8.9 (P2-25): a child's welcome goes to the guardian's number, so it greets the guardian and
+  // says whose Patient ID it is. It used to say "Welcome to Smile Dental, Kojo Mensah!" to a parent.
+  describe("a child's welcome (Task 8.9)", () => {
+    const CHILD = {
+      name: 'Kojo Mensah',
+      phone: null,
+      isChild: true,
+      guardianName: 'Abena Mensimah',
+      guardianPhone: '0200000002',
+    }
+
+    it('greets the guardian, names the child, and goes to the guardian’s number', async () => {
+      const message = await createPatient(null, CHILD)
+
+      expect(message).toBe(
+        'Welcome to Smile Dental, Abena Mensimah! Your Patient ID for Kojo is FD-2610-A7K3. We look forward to providing you with excellent dental care. Thank you!'
+      )
+      expect(vi.mocked(sendSMS).mock.calls[0][0][0].phone).toBe('0200000002')
+    })
+
+    it("with no guardian name it greets 'Parent/Guardian'", async () => {
+      expect(await createPatient(null, { ...CHILD, guardianName: null })).toBe(
+        'Welcome to Smile Dental, Parent/Guardian! Your Patient ID for Kojo is FD-2610-A7K3. We look forward to providing you with excellent dental care. Thank you!'
+      )
+    })
+
+    it('a child reached on their own phone is welcomed as themselves', async () => {
+      expect(
+        await createPatient(null, { ...CHILD, phone: '+233241234567', guardianPhone: null })
+      ).toBe(
+        'Welcome to Smile Dental, Kojo Mensah! Your Patient ID is FD-2610-A7K3. We look forward to providing you with excellent dental care. Thank you!'
+      )
+    })
+
+    it('a text stored with the old tokens still fills ({patientName} is the patient)', async () => {
+      expect(
+        await createPatient(
+          'Welcome to {clinicName}, {patientName}! Your Patient ID is {patientId}.',
+          CHILD
+        )
+      ).toBe('Welcome to Smile Dental, Kojo Mensah! Your Patient ID is FD-2610-A7K3.')
+    })
+  })
+
+  // Task 8.8 (E1): the toast said "Patient created. Welcome SMS sent." whatever happened to the text
+  // (a number the provider refused, a held text, no number at all). The registration is never undone
+  // by the text, so the answer says what happened to it: `smsSent: true`, or `smsSent: false` with a
+  // plain sentence in `smsError`.
+  describe('the answer says what happened to the text (Task 8.8)', () => {
+    const NO_PHONE = 'This patient has no phone number.'
+    const FAILED = 'The text could not be sent.'
+
+    afterEach(() => vi.mocked(sendSMS).mockResolvedValue({ success: true } as never))
+
+    async function register(row: Record<string, unknown> = {}) {
+      mockGetCurrentUser.mockResolvedValue(receptionistUser)
+      mockCheckPermission.mockResolvedValue(true)
+      vi.mocked(getDb).mockReturnValue(createDb(null))
+      vi.mocked(insertPatientWithUniqueId).mockResolvedValue({
+        id: 'p-new',
+        patientId: 'FD-2610-A7K3',
+        name: 'Ama Mensah',
+        phone: '+233241234567',
+        isChild: false,
+        guardianPhone: null,
+        ...row,
+      } as never)
+      const res = await makeApp().request('/api/patients', {
+        method: 'POST',
+        headers: csrfHeaders(),
+        body: JSON.stringify(validPatientBody),
+      })
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> }
+    }
+
+    it('answers smsSent true when sendSMS succeeds', async () => {
+      vi.mocked(sendSMS).mockResolvedValue({ success: true } as never)
+
+      const { status, body } = await register()
+
+      expect(status).toBe(200)
+      expect(body).toMatchObject({ success: true, smsSent: true })
+      expect(body.smsError).toBeUndefined()
+      expect(sendSMS).toHaveBeenCalledTimes(1)
+    })
+
+    it('answers smsSent false and the sentence when it returns { success:false }', async () => {
+      vi.mocked(sendSMS).mockResolvedValue({ success: false, error: 'Hubtel API error' } as never)
+
+      const { status, body } = await register()
+
+      expect(status).toBe(200)
+      expect(body).toMatchObject({ success: true, smsSent: false, smsError: FAILED })
+      // The patient is there; the provider's own wording stays in the log.
+      expect(body.data).toMatchObject({ id: 'p-new', name: 'Ama Mensah' })
+      expect(JSON.stringify(body)).not.toContain('Hubtel')
+    })
+
+    it('answers smsSent false and the sentence when it throws; the patient is still created', async () => {
+      vi.mocked(sendSMS).mockRejectedValue(new Error('connection reset'))
+
+      const { status, body } = await register()
+
+      expect(status).toBe(200)
+      expect(body).toMatchObject({ success: true, smsSent: false, smsError: FAILED })
+      expect(body.data).toMatchObject({ id: 'p-new' })
+      expect(JSON.stringify(body)).not.toContain('connection reset')
+    })
+
+    it('no usable number → the no-phone sentence, nothing sent', async () => {
+      const { status, body } = await register({ phone: '   ', isChild: false, guardianPhone: null })
+
+      expect(status).toBe(200)
+      expect(body).toMatchObject({ success: true, smsSent: false, smsError: NO_PHONE })
+      expect(body.data).toMatchObject({ id: 'p-new' })
+      expect(sendSMS).not.toHaveBeenCalled()
+    })
+
+    it("a child is texted at the guardian's number, and says so in the same way", async () => {
+      const { body } = await register({ phone: null, isChild: true, guardianPhone: '0200000002' })
+
+      expect(body).toMatchObject({ smsSent: true })
+      expect(vi.mocked(sendSMS).mock.calls[0][0][0].phone).toBe('0200000002')
+    })
+  })
+})
+
+// Fix round 2 (review M4, walk P1-35): the patient-app invitation named the clinic "Denel" in its
+// own words. It now says the name every patient text uses: Clinic Info's Short name.
+describe('POST /api/patients/:id/enable-pwa — the invitation text', () => {
+  beforeEach(() => vi.stubEnv('PATIENT_PORTAL_URL', 'https://app.example.test'))
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.clearAllMocks()
+    vi.mocked(getDb).mockReturnValue({} as never)
+  })
+
+  it('names the clinic by its Short name in Clinic Info', async () => {
+    mockGetCurrentUser.mockResolvedValue(adminUser)
+    vi.mocked(isAdmin).mockResolvedValue(true)
+    const patient = { id: 'p-1', name: 'Ama Mensah', phone: '+233241234567', guardianPhone: null }
+    vi.mocked(getDb).mockReturnValue({
+      query: { patients: { findFirst: async () => patient } },
+      update: () => ({
+        set: () => ({
+          where: () => ({ returning: async () => [{ ...patient, pwaAccessEnabled: true }] }),
+        }),
+      }),
+    } as never)
+
+    const res = await makeApp().request('/api/patients/p-1/enable-pwa', {
+      method: 'POST',
+      headers: csrfHeaders(),
+      body: JSON.stringify({ enabled: true }),
+    })
+
+    expect(res.status).toBe(200)
+    expect(sendSMS).toHaveBeenCalledTimes(1)
+    // GSM-7 characters only, one paragraph (batch B2, 3-22): an em dash and a blank line made it
+    // three messages. The wording is tests/unit/patient-app-invitation.test.ts's.
+    expect(vi.mocked(sendSMS).mock.calls[0][0][0].message).toBe(
+      "Hello Ama Mensah, your Smile Dental patient app access is now active. Open https://app.example.test and sign in with this phone number - we'll text you a one-time code."
+    )
   })
 })

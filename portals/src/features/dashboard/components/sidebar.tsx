@@ -26,6 +26,11 @@ interface SidebarProps {
   toggleCollapse: () => void
   user: { roleId: string | null } | null
   permissions?: { isAdmin: boolean; accessibleModules: string[]; roleId?: string | null } | null
+  /**
+   * True once the session belongs to someone. The hidden-modules read is session-guarded, so a
+   * visit that is not signed in must not make it. Defaults to true: the shell always says.
+   */
+  signedIn?: boolean
 }
 
 function cn(...classes: (string | boolean | undefined)[]) {
@@ -238,9 +243,9 @@ function NavGroup({ item, isCollapsed }: { item: NavItem; isCollapsed: boolean }
 
 // ─── Sidebar ──────────────────────────────────────────────────────────────────
 
-export function Sidebar({ isCollapsed, permissions }: SidebarProps) {
+export function Sidebar({ isCollapsed, permissions, signedIn = true }: SidebarProps) {
   const branding = useBranding()
-  const { hiddenIds } = useModuleVisibility()
+  const { hiddenIds } = useModuleVisibility(signedIn)
 
   // null = admin bypass (show all); [] = permissions not yet loaded (hide filtered items)
   const accessibleModules = !permissions

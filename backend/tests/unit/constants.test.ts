@@ -1,3 +1,4 @@
+import { SMS_TEMPLATE_REGISTRY } from '@denel/utils'
 import { describe, expect, it } from 'vitest'
 import {
   BIRTHDAY_LOOKUP_DAYS,
@@ -66,10 +67,22 @@ describe('Constants', () => {
     })
 
     it('should include placeholder tokens in each template', () => {
-      expect(DEFAULT_SMS_TEMPLATES.appointment).toContain('{Patientname}')
+      // Task 8.9: the patient texts say who they are addressed to (the patient, or a child's guardian).
+      expect(DEFAULT_SMS_TEMPLATES.appointment).toContain('{recipientName}')
       expect(DEFAULT_SMS_TEMPLATES.appointment).toContain('{date}')
       expect(DEFAULT_SMS_TEMPLATES.payment).toContain('{amount}')
       expect(DEFAULT_SMS_TEMPLATES.paymentPlan).toContain('{balance}')
+    })
+
+    // One default per template (Task 4.4): these are the registry's texts, not copies of them.
+    it('are the shipped texts of SMS_TEMPLATE_REGISTRY', () => {
+      expect(DEFAULT_SMS_TEMPLATES).toEqual({
+        appointment: SMS_TEMPLATE_REGISTRY['appointment:scheduled'].defaultText,
+        payment: SMS_TEMPLATE_REGISTRY['payment:confirmation'].defaultText,
+        paymentPlan: SMS_TEMPLATE_REGISTRY['payment:with_balance'].defaultText,
+        paymentPlanCreated: SMS_TEMPLATE_REGISTRY['payment_plan:created'].defaultText,
+        welcome: SMS_TEMPLATE_REGISTRY['patient:welcome'].defaultText,
+      })
     })
   })
 })

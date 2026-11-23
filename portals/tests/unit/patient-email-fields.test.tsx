@@ -15,6 +15,7 @@ vi.mock('sonner', () => ({
   toast: { error: vi.fn(), success: vi.fn() },
 }))
 
+import { toast } from 'sonner'
 import { AddPatientDialog } from '@/features/patients/components/add-patient-dialog'
 import { EditPatientSheet } from '@/features/patients/components/edit-patient-sheet'
 import type { Patient } from '@/features/patients/types/patient'
@@ -169,6 +170,27 @@ describe('Edit Patient', () => {
     const body = bodySentTo(mockPatch, '/api/patients/p-1')
     expect(body.guardianEmail).toBe('efua@example.com')
     expect(body.email).toBeNull()
+  })
+
+  // P2-47: the server now refuses a rename to a name another patient has. The sheet has to say so in
+  // the server's own words and stay open, with what was typed still in the field.
+  it("the edit sheet shows the server's sentence when the name is taken", async () => {
+    const user = userEvent.setup()
+    const onOpenChange = vi.fn()
+    const sentence = 'A patient with the name "Efua Owusu" already exists.'
+    mockPatch.mockResolvedValue({ success: false, error: sentence })
+    renderWithRouter(<EditPatientSheet patient={makePatient()} open onOpenChange={onOpenChange} />)
+
+    const name = await screen.findByLabelText(/^name/i)
+    await user.clear(name)
+    await user.type(name, 'Efua Owusu')
+    await user.click(screen.getByRole('button', { name: /save changes/i }))
+
+    expect(await screen.findByText(sentence)).toBeInTheDocument()
+    expect(toast.error).toHaveBeenCalledWith(sentence)
+    expect(bodySentTo(mockPatch, '/api/patients/p-1').name).toBe('Efua Owusu')
+    expect(onOpenChange).not.toHaveBeenCalled()
+    expect(name).toHaveValue('Efua Owusu')
   })
 
   // [Medium] Math.abs() used to flip a future DOB's negative time-since-epoch

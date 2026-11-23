@@ -22,9 +22,9 @@
  *  - /api/appointment-workflow/public/* — the patient's SMS confirm/cancel link (token-authenticated)
  *  - /api/csrf             — issues the token, must be reachable without it
  *  - /api/staff/attendance/webhook — the Anviz device, authenticated by its password
- *  - /api/internal/cron/*  — called server-to-server (the "Run now" self-call,
- *                            QStash deliveries); every call must carry the cron
- *                            secret or a valid QStash signature, never a cookie
+ *  - /api/internal/cron/*  — called server-to-server (QStash deliveries); every
+ *                            call must carry the cron secret or a valid QStash
+ *                            signature, never a cookie
  *
  * The cookie's SameSite attribute mirrors Better Auth's logic so the same
  * deployment topology (cross-site CF Pages frontends + deneldental.com backend)
@@ -195,7 +195,9 @@ export function csrfMiddleware(): MiddlewareHandler {
     const headerToken = c.req.header(CSRF_HEADER_NAME)
 
     if (!cookieToken || !headerToken || !timingSafeEqual(cookieToken, headerToken)) {
-      return c.json({ error: 'CSRF token mismatch' }, 403)
+      // Plain words: the portal shows a server sentence as it is, and this is what a person reads when
+      // the cookie lapsed (final-fix V-9). No app matches the old text, and the refusal is unchanged.
+      return c.json({ error: 'Your session needs refreshing. Reload the page and try again.' }, 403)
     }
 
     return next()

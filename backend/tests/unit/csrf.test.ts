@@ -96,7 +96,11 @@ describe('csrfMiddleware', () => {
       const res = await app.request('/api/ping', { method: 'POST' })
       expect(res.status).toBe(403)
       const body = (await res.json()) as { error: string }
-      expect(body.error).toBe('CSRF token mismatch')
+      // Plain words for a person: the portal shows a server sentence as it is, so a person whose cookie
+      // lapsed used to read "CSRF token mismatch" in a toast (final-fix V-9). Nothing in any app matches
+      // the old words; the status, and the refusal itself, are unchanged.
+      expect(body.error).toBe('Your session needs refreshing. Reload the page and try again.')
+      expect(body.error).not.toMatch(/csrf|token|mismatch/i)
     })
 
     it('rejects POST with cookie but missing header (403)', async () => {

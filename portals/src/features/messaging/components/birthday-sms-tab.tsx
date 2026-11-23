@@ -1,9 +1,18 @@
+import { bracedList } from '@denel/utils'
 import { format } from 'date-fns'
 import { Loader2, Send } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { DetailChips } from '@/features/messaging/components/detail-chips'
+import { SenderNameField } from '@/features/messaging/components/sender-name-field'
+import {
+  BIRTHDAY_DETAILS,
+  fillTabDetails,
+  unfillableForTab,
+} from '@/features/messaging/lib/message-details'
+import { sendConfirmation } from '@/features/messaging/lib/send-confirmation'
+import { senderForSend } from '@/features/messaging/lib/sender'
 import { getUpcomingBirthdays, sendSMS } from '@/lib/actions/sms'
-import { useBranding } from '@/lib/branding-context'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -14,7 +23,6 @@ import {
   CardHeader,
   CardTitle,
 } from '@/shared/components/ui/card'
-import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import {
   Table,
@@ -25,6 +33,9 @@ import {
   TableRow,
 } from '@/shared/components/ui/table'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
+import { useConfirm } from '@/shared/hooks/use-confirm'
+import { itOrThem, seenAsTyped } from '@/shared/utils/sms-details-copy'
 
 interface BirthdayPatient {
   patientId: string
@@ -38,11 +49,17 @@ interface BirthdayPatient {
 
 const BIRTHDAYS_KEY = ['messaging', 'sms', 'birthdays'] as const
 
+/** What the birthday text may use: its own details and the three the server fills. */
+const DETAIL_LIST = bracedList(BIRTHDAY_DETAILS.map((detail) => detail.token))
+
 export function BirthdaySMSTab() {
-  const branding = useBranding()
-  const [from, setFrom] = useState(branding.smsSenderId)
+  // The clinic's name as every patient text says it: Clinic Info's Short name.
+  const clinicName = useClinicSmsName()
+  const { confirm, confirmDialog } = useConfirm()
+  // Blank means "use the clinic's sender name" (set on the Hubtel page); the box is an override.
+  const [from, setFrom] = useState('')
   const [messageTemplate, setMessageTemplate] = useState(
-    `Happy Birthday {{name}}! Wishing you a wonderful day filled with joy and happiness. - ${branding.name}`
+    `Happy Birthday {{name}}! Wishing you a wonderful day filled with joy and happiness. - ${clinicName}`
   )
   const [sendingTo, setSendingTo] = useState<string | null>(null)
   // Sending doesn't change eligibility server-side, so "remove from list after
@@ -55,21 +72,36 @@ export function BirthdaySMSTab() {
 
   const sendMutation = useApiMutation(
     (vars: {
-      recipients: Array<{ phone: string; message: string; patientId?: string }>
-      from: string
+      recipients: Array<{
+        phone: string
+        message: string
+        patientId?: string
+        patientName?: string
+      }>
+      from?: string
     }) => sendSMS(vars.recipients, vars.from, 'birthday')
   )
   const isLoading = sendMutation.isPending
 
-  const generateMessage = (patient: BirthdayPatient) => {
-    return messageTemplate
-      .replace(/{{name}}/g, patient.patientName)
-      .replace(/{{age}}/g, patient.age.toString())
-  }
+  // What the text uses that this tab cannot fill: the patient would see it typed out as it is, so
+  // nothing is sent until it is removed (as Bulk SMS does).
+  const unfillable = unfillableForTab(messageTemplate, BIRTHDAY_DETAILS)
+  const unfillableNotice = unfillable.length
+    ? `Birthday messages can only use ${DETAIL_LIST}; the patient would see ${seenAsTyped(unfillable)}. Remove ${itOrThem(unfillable)} to send.`
+    : ''
+
+  // The tab fills its own details; the server fills the patient's first name, full name and the
+  // clinic's name (it needs the patient's name sent along, below).
+  const generateMessage = (patient: BirthdayPatient) =>
+    fillTabDetails(messageTemplate, { name: patient.patientName, age: String(patient.age) })
 
   const handleSend = async (patient: BirthdayPatient) => {
     if (!patient.phone) {
       toast.error('Patient does not have a phone number')
+      return
+    }
+    if (unfillableNotice) {
+      toast.error(unfillableNotice)
       return
     }
 
@@ -77,9 +109,14 @@ export function BirthdaySMSTab() {
     try {
       await sendMutation.mutateAsync({
         recipients: [
-          { phone: patient.phone, message: generateMessage(patient), patientId: patient.patientId },
+          {
+            phone: patient.phone,
+            message: generateMessage(patient),
+            patientId: patient.patientId,
+            patientName: patient.patientName,
+          },
         ],
-        from,
+        from: senderForSend(from),
       })
       toast.success(`Birthday SMS sent to ${patient.patientName}`)
       setSentIds((prev) => new Set(prev).add(patient.patientId))
@@ -97,16 +134,26 @@ export function BirthdaySMSTab() {
       toast.error('No patients with phone numbers to send SMS')
       return
     }
+    if (unfillableNotice) {
+      toast.error(unfillableNotice)
+      return
+    }
 
     const recipients = patientsWithPhone.map((patient) => ({
       phone: patient.phone!,
       message: generateMessage(patient),
       patientId: patient.patientId,
+      patientName: patient.patientName,
     }))
 
+    // One button, many real texts that cost credit and cannot be recalled: ask first (UX-7).
+    if (!(await confirm(sendConfirmation(recipients.length)))) return
+
     try {
-      await sendMutation.mutateAsync({ recipients, from })
-      toast.success(`Birthday SMS sent to ${recipients.length} patient(s)`)
+      await sendMutation.mutateAsync({ recipients, from: senderForSend(from) })
+      toast.success(
+        `Birthday SMS sent to ${recipients.length} ${recipients.length === 1 ? 'patient' : 'patients'}`
+      )
       setSentIds((prev) => {
         const next = new Set(prev)
         for (const patient of patientsWithPhone) next.add(patient.patientId)
@@ -127,15 +174,7 @@ export function BirthdaySMSTab() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="from-birthday">From (Sender Name)</Label>
-            <Input
-              id="from-birthday"
-              value={from}
-              onChange={(e) => setFrom(e.target.value)}
-              placeholder={branding.smsSenderId}
-            />
-          </div>
+          <SenderNameField id="from-birthday" value={from} onChange={setFrom} />
 
           <div className="space-y-2">
             <Label htmlFor="message-template">Message Template</Label>
@@ -146,10 +185,15 @@ export function BirthdaySMSTab() {
               placeholder="Happy Birthday {{name}}! ..."
               rows={4}
             />
-            <p className="text-xs text-muted-foreground">
-              Use {'{{name}}'} for patient name and {'{{age}}'} for age. {messageTemplate.length}{' '}
-              characters.
-            </p>
+            <DetailChips details={BIRTHDAY_DETAILS} />
+            <p className="text-xs text-muted-foreground">{messageTemplate.length} characters</p>
+            {/* Always rendered (empty when all is well), so a screen reader is told when the
+                notice changes, not on every keystroke. */}
+            <div id="birthday-sms-unfillable" role="status" aria-live="polite">
+              {unfillableNotice && (
+                <p className="text-sm text-destructive-text">{unfillableNotice}</p>
+              )}
+            </div>
           </div>
 
           {loadingBirthdays ? (
@@ -169,7 +213,10 @@ export function BirthdaySMSTab() {
                 </p>
                 <Button
                   onClick={handleSendAll}
-                  disabled={isLoading || birthdays.filter((b) => b.phone).length === 0}
+                  disabled={
+                    isLoading || birthdays.filter((b) => b.phone).length === 0 || !!unfillableNotice
+                  }
+                  aria-describedby="birthday-sms-unfillable"
                   size="sm"
                 >
                   {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -212,7 +259,10 @@ export function BirthdaySMSTab() {
                             size="sm"
                             onClick={() => handleSend(patient)}
                             disabled={
-                              isLoading || !patient.phone || sendingTo === patient.patientId
+                              isLoading ||
+                              !patient.phone ||
+                              sendingTo === patient.patientId ||
+                              !!unfillableNotice
                             }
                           >
                             {isLoading && sendingTo === patient.patientId ? (
@@ -234,6 +284,7 @@ export function BirthdaySMSTab() {
           )}
         </CardContent>
       </Card>
+      {confirmDialog}
     </div>
   )
 }

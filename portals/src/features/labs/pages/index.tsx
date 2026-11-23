@@ -27,8 +27,9 @@ export default function LabsPage() {
       <div className="px-6 py-4 border-b border-border">
         <h1 className="text-2xl font-bold">Labs</h1>
         <p className="text-xs text-muted-foreground mt-0.5">
-          Lab cases, the base service catalogue, and the vendors who fulfil them. Clinic-facing lab
-          prices live in the Services module and point back at a base service here.
+          Lab cases, the base service catalogue, and the vendors who fulfil them. What a patient is
+          charged for a lab case starts at the “Price to patient per unit” set on the vendor’s page
+          for that service.
         </p>
       </div>
 

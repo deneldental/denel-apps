@@ -106,6 +106,7 @@ export function AddProductSheet({
   }
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty: isDirty && !isSubmitting,
     onClose: () => {
       setOpen(false)

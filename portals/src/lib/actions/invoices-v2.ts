@@ -180,9 +180,11 @@ export type ApplyCreditResult = {
 }
 
 /**
- * Applies the patient's unallocated credit to this invoice (FIFO across the
- * patient's open credit payments). Typed wrapper so the invoice composer no
- * longer reaches for a raw `api.post` with an inline response type (M21).
+ * Applies the patient's wallet credit to this invoice (the payments they made,
+ * oldest first, never more than the wallet holds). `totalApplied` and each
+ * `amount` are PESEWAS. When nothing could be applied the answer is a 400 whose
+ * `error` says why. Typed wrapper so the invoice composer no longer reaches for
+ * a raw `api.post` with an inline response type (M21).
  */
 export async function applyInvoiceCredit(invoiceId: string) {
   return api.post<ApplyCreditResult>(`/api/invoices/${invoiceId}/apply-credit`, {})

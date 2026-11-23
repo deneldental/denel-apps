@@ -45,6 +45,7 @@ import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { hasOrthoTag } from '../lib/patient-tags-query'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { dayKey, paymentDay, receivedBetween, receivedOn } from '../lib/received-payments'
 import { denyUnless } from '../lib/route-access'
 import type { HonoEnv } from '../lib/types'
 
@@ -138,21 +139,19 @@ analyticsApp.get('/', async (c) => {
       ORDER BY month, amount DESC
     `)
 
-    // ── 3. Total revenue per month (including payments with no treatments) ──
+    // ── 3. Money received per month (including payments with no treatments) ──
+    // The one definition (lib/received-payments.ts): incoming, posted, not paid from credit, filed on
+    // its payment day. A refund or a wallet-method payment is not revenue received.
+    const yearFrom = `${year}-01-01`
+    const yearTo = `${year}-12-31`
     const totalRevenueRows = await db
       .select({
-        month: sql<number>`EXTRACT(MONTH FROM "createdAt")::int`,
-        total: sql<number>`COALESCE(SUM(amount), 0)::float`,
+        month: sql<number>`EXTRACT(MONTH FROM ${paymentDay})::int`,
+        total: sql<number>`COALESCE(SUM(${payments.amount}), 0)::float`,
       })
       .from(payments)
-      .where(
-        and(
-          gte(payments.createdAt, new Date(year, 0, 1)),
-          lte(payments.createdAt, new Date(year, 11, 31, 23, 59, 59, 999)),
-          eq(payments.status, 'posted')
-        )
-      )
-      .groupBy(sql`EXTRACT(MONTH FROM "createdAt")`)
+      .where(receivedOn(yearFrom, yearTo))
+      .groupBy(sql`EXTRACT(MONTH FROM ${paymentDay})`)
 
     const revenueByMonth: Record<number, number> = {}
     for (const row of totalRevenueRows) {
@@ -175,23 +174,17 @@ analyticsApp.get('/', async (c) => {
       )
       .groupBy(sql`EXTRACT(MONTH FROM date)`, expenses.category)
 
-    // ── 5. Payment methods per month ─────────────────────────────────────────
+    // ── 5. Payment methods per month (the same money as 3, so the two add up) ──
     const methodRows = await db
       .select({
-        month: sql<number>`EXTRACT(MONTH FROM "createdAt")::int`,
+        month: sql<number>`EXTRACT(MONTH FROM ${paymentDay})::int`,
         method: payments.method,
         count: sql<number>`COUNT(*)::int`,
-        total: sql<number>`COALESCE(SUM(amount), 0)::float`,
+        total: sql<number>`COALESCE(SUM(${payments.amount}), 0)::float`,
       })
       .from(payments)
-      .where(
-        and(
-          gte(payments.createdAt, new Date(year, 0, 1)),
-          lte(payments.createdAt, new Date(year, 11, 31, 23, 59, 59, 999)),
-          eq(payments.status, 'posted')
-        )
-      )
-      .groupBy(sql`EXTRACT(MONTH FROM "createdAt")`, payments.method)
+      .where(receivedOn(yearFrom, yearTo))
+      .groupBy(sql`EXTRACT(MONTH FROM ${paymentDay})`, payments.method)
 
     // ── Build quarter summaries ───────────────────────────────────────────────
     const result: Record<string, any> = {}
@@ -317,13 +310,16 @@ analyticsApp.get('/', async (c) => {
 // + a 60-day revenue trend (stacked by method) + 30-day booked vs completed
 // appointment series.
 //
+// Money received (today, yesterday, month to date, the same days of last month, the trend) is the
+// one definition of lib/received-payments.ts: incoming, posted, not paid from the patient's credit,
+// counted on the payment day. A refund paid out of the till is not revenue.
+//
 // Tile semantics:
-//   todayRevenue           SUM(payments.amount WHERE status='completed' AND
-//                          createdAt = today)  +  yesterday delta
+//   todayRevenue           money received today  +  yesterday delta
 //   patientsSeenToday      COUNT(appointments WHERE status='completed' AND
 //                          date = today)  + 7-day avg
-//   mtdCashPosition        MTD payments − MTD expenses  + same window last
-//                          month delta
+//   mtdCashPosition        MTD money received − MTD expenses  + same window
+//                          last month delta
 //   openAR                 SUM(patientBalances.arBalance) WHERE > 0
 //   openAP                 SUM(supplierBalances.apBalance) WHERE > 0
 //   noShowRate7d           no_show / scheduled-or-completed-or-no_show over
@@ -388,29 +384,17 @@ analyticsApp.get('/executive-overview', async (c) => {
       syncErrors24hRow,
       completenessRow,
     ] = await Promise.all([
-      // Today's revenue
+      // Today's revenue: money received today
       db
         .select({ total: sql<number>`COALESCE(SUM(amount), 0)::float` })
         .from(payments)
-        .where(
-          and(
-            eq(payments.status, 'posted'),
-            gte(payments.createdAt, startOfToday),
-            lte(payments.createdAt, now)
-          )
-        ),
+        .where(receivedOn(dayKey(startOfToday), dayKey(now))),
 
       // Yesterday's revenue (for delta tile)
       db
         .select({ total: sql<number>`COALESCE(SUM(amount), 0)::float` })
         .from(payments)
-        .where(
-          and(
-            eq(payments.status, 'posted'),
-            gte(payments.createdAt, startOfYesterday),
-            sql`${payments.createdAt} < ${startOfToday}`
-          )
-        ),
+        .where(receivedBetween(startOfYesterday, startOfToday)),
 
       // Today's completed appointments
       db
@@ -436,17 +420,11 @@ analyticsApp.get('/executive-overview', async (c) => {
           )
         ),
 
-      // MTD payments
+      // MTD payments: money received since the 1st
       db
         .select({ total: sql<number>`COALESCE(SUM(amount), 0)::float` })
         .from(payments)
-        .where(
-          and(
-            eq(payments.status, 'posted'),
-            gte(payments.createdAt, startOfMonth),
-            lte(payments.createdAt, now)
-          )
-        ),
+        .where(receivedOn(dayKey(startOfMonth), dayKey(now))),
 
       // MTD expenses
       db
@@ -460,11 +438,9 @@ analyticsApp.get('/executive-overview', async (c) => {
         .from(payments)
         .where(
           and(
-            eq(payments.status, 'posted'),
-            gte(payments.createdAt, startOfLastMonth),
-            sql`${payments.createdAt} < ${startOfMonth}`,
-            // Cap at same day-of-month — month-to-date apples-to-apples
-            sql`EXTRACT(DAY FROM ${payments.createdAt}) <= ${now.getDate()}`
+            receivedBetween(startOfLastMonth, startOfMonth),
+            // Cap at same day-of-month — month-to-date apples-to-apples (by payment day, like the rest)
+            sql`EXTRACT(DAY FROM ${paymentDay}) <= ${now.getDate()}`
           )
         ),
 
@@ -525,23 +501,17 @@ analyticsApp.get('/executive-overview', async (c) => {
           and(gt(staffCredentials.expiryDate, now), lte(staffCredentials.expiryDate, expiry30d))
         ),
 
-      // 60-day revenue trend stacked by method
+      // 60-day revenue trend stacked by method: money received, each payment on its payment day
       db
         .select({
-          day: sql<string>`DATE(${payments.createdAt})::text`,
+          day: sql<string>`TO_CHAR(${paymentDay}, 'YYYY-MM-DD')`,
           method: payments.method,
           total: sql<number>`COALESCE(SUM(amount), 0)::float`,
         })
         .from(payments)
-        .where(
-          and(
-            eq(payments.status, 'posted'),
-            gte(payments.createdAt, revTrendStart),
-            sql`${payments.createdAt} < ${revTrendEnd}`
-          )
-        )
-        .groupBy(sql`DATE(${payments.createdAt})`, payments.method)
-        .orderBy(sql`DATE(${payments.createdAt})`),
+        .where(receivedBetween(revTrendStart, revTrendEnd))
+        .groupBy(paymentDay, payments.method)
+        .orderBy(paymentDay),
 
       // Appointment trend booked vs completed
       db

@@ -1,5 +1,6 @@
 import { Loader2, Users } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
+import { noPhoneSentence } from '@/features/messaging/lib/send-confirmation'
 import {
   type AudienceFilters,
   type AudienceRecipient,
@@ -61,7 +62,8 @@ export interface AudienceBuilderPanelProps {
 
 /**
  * §13.4 — audience builder. Pick a fixed segment AND/OR filter by treatment
- * type + patient tags; recipients (opt-out always excluded server-side) are
+ * type + patient tags; recipients (opted-out and archived patients always excluded
+ * server-side, the same condition the send applies, so the count is what is sent) are
  * resolved live via POST /api/crm/audience and surfaced through `onResolved`
  * so the host composer can feed them into the existing send path.
  */
@@ -71,6 +73,8 @@ export function AudienceBuilderPanel({ onResolved }: AudienceBuilderPanelProps) 
   const [tagIds, setTagIds] = useState<string[]>([])
 
   const [count, setCount] = useState<number | null>(null)
+  // Patients who matched but have nobody to text: the server leaves them out; the panel says so.
+  const [leftOutNoPhone, setLeftOutNoPhone] = useState(0)
   const [resolving, setResolving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -107,10 +111,12 @@ export function AudienceBuilderPanel({ onResolved }: AudienceBuilderPanelProps) 
       setResolving(false)
       if (res.success && res.data) {
         setCount(res.data.count)
+        setLeftOutNoPhone(res.data.leftOutNoPhone ?? 0)
         onResolved(res.data.recipients)
       } else {
         setError(res.error ?? 'Failed to resolve audience')
         setCount(null)
+        setLeftOutNoPhone(0)
         onResolved([])
       }
     }, 300)
@@ -222,11 +228,17 @@ export function AudienceBuilderPanel({ onResolved }: AudienceBuilderPanelProps) 
           <span>
             <span className="font-semibold tabular-nums">{count ?? 0}</span>{' '}
             <span className="text-muted-foreground">
-              {count === 1 ? 'recipient' : 'recipients'} match (opt-outs excluded)
+              {count === 1 ? 'recipient' : 'recipients'} match (opt-outs and archived patients
+              excluded)
             </span>
           </span>
         )}
       </div>
+      {!resolving && !error && leftOutNoPhone > 0 && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {noPhoneSentence(leftOutNoPhone)}
+        </p>
+      )}
     </div>
   )
 }

@@ -26,6 +26,7 @@ import { inventoryModule } from './inventory'
 import { labsModule } from './labs'
 import { overviewModule } from './overview'
 import { patientsModule } from './patients'
+import { profileModule } from './profile'
 import { reportsModule } from './reports'
 import { schedulingModule } from './scheduling'
 import { servicesModule } from './services'
@@ -76,6 +77,7 @@ export const modules: Module[] = [
   integrationsModule, // order: 16
   dataInjectModule, // order: 16.5
   settingsModule, // order: 17
+  profileModule, // order: 99 — My profile, from the name menu only (no nav items)
 ]
 
 /**

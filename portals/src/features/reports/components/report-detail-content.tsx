@@ -4,8 +4,8 @@ import { Link, useNavigate } from 'react-router-dom'
 import type { DailyReport } from '@/features/reports/pages/columns'
 import { getExpenses } from '@/lib/actions/expenses'
 import { getInventoryItems } from '@/lib/actions/inventory'
-import { getPayments } from '@/lib/actions/payments'
 import { getProducts } from '@/lib/actions/products'
+import { type DailyPayments, getDailyPayments } from '@/lib/actions/reports'
 import type { items } from '@/lib/db/schema'
 import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
@@ -47,16 +47,6 @@ function isSameDay(dateValue: Date, dateString: string) {
 
 export function ReportDetailContent({ report, onBack }: ReportDetailContentProps) {
   const navigate = useNavigate()
-  interface Payment {
-    id: string
-    amount: number
-    createdAt: Date | string
-    method?: string | null
-    patient?: {
-      name: string
-    } | null
-    [key: string]: unknown
-  }
   interface Expense {
     id: string
     amount: number
@@ -74,25 +64,22 @@ export function ReportDetailContent({ report, onBack }: ReportDetailContentProps
     getInventoryItems()
   )
   const productsQuery = useApiQuery<Product[]>(queryKeys.products.list(), () => getProducts())
-  const paymentsQuery = useApiQuery<Payment[]>(queryKeys.payments.list(), () => getPayments())
   const expensesQuery = useApiQuery<Expense[]>(queryKeys.expenses.list(), () => getExpenses())
+  // The day's money received, from the books (the same endpoint and the same definition as the daily
+  // report form and the digest). The report's own total below is the figure frozen when it was
+  // submitted; this lists the day as it stands now. `null` until it has been read.
+  const dailyPaymentsQuery = useApiQuery<DailyPayments>(
+    ['reports', 'daily-payments', reportDateString],
+    () => getDailyPayments(reportDateString)
+  )
 
   const inventoryItems = inventoryQuery.data ?? []
   const productsList = productsQuery.data ?? []
-  const payments = paymentsQuery.data ?? []
   const expenses = expensesQuery.data ?? []
-  const isLoading =
-    inventoryQuery.isLoading ||
-    productsQuery.isLoading ||
-    paymentsQuery.isLoading ||
-    expensesQuery.isLoading
+  const dailyPayments = dailyPaymentsQuery.data ?? null
+  const isLoading = inventoryQuery.isLoading || productsQuery.isLoading || expensesQuery.isLoading
 
-  // Filter payments and expenses for the report date
-  const dailyPayments = payments.filter((payment) => {
-    const createdAt = new Date(payment.createdAt)
-    return isSameDay(createdAt, reportDateString)
-  })
-
+  // Filter expenses for the report date
   const dailyExpenses = expenses.filter((expense) => {
     const expenseDate = new Date(expense.date || expense.createdAt || new Date())
     return isSameDay(expenseDate, reportDateString)
@@ -213,35 +200,55 @@ export function ReportDetailContent({ report, onBack }: ReportDetailContentProps
             </div>
           </CardHeader>
           <CardContent>
-            {dailyPayments.length === 0 ? (
+            {dailyPayments === null ? (
+              <p className="text-sm text-muted-foreground py-4">
+                {dailyPaymentsQuery.isError
+                  ? 'The payments for this date could not be loaded.'
+                  : 'Loading the payments for this date…'}
+              </p>
+            ) : dailyPayments.paymentsHidden ? (
+              <p className="text-sm text-muted-foreground py-4">
+                The list of payments is not available to you. The total above is included in this
+                report.
+              </p>
+            ) : dailyPayments.payments.length === 0 ? (
               <p className="text-sm text-muted-foreground py-4">
                 No payments recorded for this date.
               </p>
             ) : (
               <div className="grid gap-3 md:grid-cols-2">
-                {dailyPayments.map((payment) => (
+                {dailyPayments.payments.map((payment) => (
                   <Card key={payment.id} className="border">
                     <CardHeader className="pb-2">
                       <CardTitle className="text-sm font-semibold">
-                        {payment.patient?.name || 'Walk-in'}
+                        {payment.patientName || 'Walk-in'}
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="text-sm text-muted-foreground">
                       <div className="flex items-center justify-between">
-                        <span className="capitalize">
-                          {payment.method?.replace('_', ' ') || 'Payment'}
-                        </span>
+                        <span>{payment.methodLabel}</span>
                         <span className="font-semibold text-foreground">
                           {formatCurrency(payment.amount)}
                         </span>
                       </div>
-                      <div className="mt-1 text-xs">
-                        {format(new Date(payment.createdAt), 'h:mm a')}
-                      </div>
+                      <div className="mt-1 text-xs">{format(new Date(payment.at), 'h:mm a')}</div>
                     </CardContent>
                   </Card>
                 ))}
               </div>
+            )}
+            {/* Paid back to patients out of the till that day: it lowers what should be in the till. */}
+            {dailyPayments !== null && dailyPayments.refundsTotal > 0 && (
+              <p className="text-sm text-muted-foreground pt-2">
+                Refunds paid out that day: {formatCurrency(dailyPayments.refundsTotal)}
+              </p>
+            )}
+            {/* The report keeps the total it was submitted with; say so if the day has moved since. */}
+            {dailyPayments !== null && dailyPayments.totalPayments !== report.totalPayments && (
+              <p className="text-xs text-amber-700 dark:text-amber-400 pt-2">
+                The payments recorded for this date have changed since this report was submitted
+                (now {formatCurrency(dailyPayments.totalPayments)}).
+              </p>
             )}
           </CardContent>
         </Card>

@@ -28,3 +28,11 @@ export function surfaceApiError(
 ): void {
   toast.error(apiErrorMessage(res, fallback))
 }
+
+/**
+ * Toast the `warning` of a successful `ApiResponse`, if it has one: the request was saved, with a caveat
+ * the person should read (for a lab case, that a closed accounting month stopped its cost reaching the books).
+ */
+export function surfaceApiWarning(res: Pick<ApiResponse, 'warning'>): void {
+  if (res.warning) toast.warning(res.warning)
+}

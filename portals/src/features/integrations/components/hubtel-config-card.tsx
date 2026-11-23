@@ -48,7 +48,7 @@ export function HubtelConfigCard() {
   const handleSave = async () => {
     try {
       await saveMutation.mutateAsync({ senderId, clientId, clientSecret })
-      toast.success('Hubtel saved — overrides env on next SMS send')
+      toast.success('Hubtel saved. It replaces the server setting from the next text.')
       setTestResult(null)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save')
@@ -74,8 +74,8 @@ export function HubtelConfigCard() {
           Hubtel SMS
         </CardTitle>
         <CardDescription>
-          SMS gateway credentials. When saved, these override the env-var configuration on every
-          outbound SMS. The Sender ID becomes the default <code>From</code>.
+          Your Hubtel account details for sending text messages. Once saved, they replace the server
+          setting for every text sent. The Sender ID is the name patients see the message come from.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -90,7 +90,9 @@ export function HubtelConfigCard() {
               maxLength={11}
               disabled={loading}
             />
-            <p className="text-xs text-muted-foreground">Max 11 chars. Shown to recipients.</p>
+            <p className="text-xs text-muted-foreground">
+              At most 11 characters. Patients see it as the sender.
+            </p>
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="hubtel-cid">Client ID</Label>
@@ -167,7 +169,7 @@ export function HubtelConfigCard() {
 
 function TestResultLine({ result }: { result: HubtelTestResult }) {
   if (!result.ok) {
-    return <p className="text-sm font-medium text-destructive">✗ {result.error}</p>
+    return <p className="text-sm font-medium text-destructive-text">✗ {result.error}</p>
   }
   if (result.simulated) {
     return (
@@ -177,5 +179,9 @@ function TestResultLine({ result }: { result: HubtelTestResult }) {
       </p>
     )
   }
-  return <p className="text-sm font-medium text-emerald-600">✓ Test SMS sent — check the phone.</p>
+  return (
+    <p className="text-sm font-medium text-emerald-700 dark:text-emerald-400">
+      ✓ Test SMS sent — check the phone.
+    </p>
+  )
 }

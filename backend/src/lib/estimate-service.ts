@@ -14,17 +14,12 @@
 import { computeGhanaTax, Money } from '@denel/utils'
 import { and, eq, inArray } from 'drizzle-orm'
 import type { DB } from '../db'
-import {
-  accounts,
-  appointments,
-  invoiceLines,
-  invoices,
-  serviceDoctors,
-  services,
-} from '../db/schema'
+import { accounts, appointments, invoiceLines, invoices, services } from '../db/schema'
+import { resolveSpecialistIdForDoctor, resolveSpecialistIdForUser } from './doctor-identity'
 import { FINANCE_ACCOUNTS } from './finance-accounts'
 import { computeLine } from './invoice-service'
 import { generateInvoiceNumber } from './ledger-service'
+import { LineDoctorError, resolveLineCommission } from './line-commission'
 import { resolveServicePrice } from './service-pricing'
 import { loadTaxRateMap, serviceTaxRatePct } from './service-tax'
 import { getTaxRates } from './tax-config'
@@ -37,6 +32,11 @@ export type EstimateLineInput = {
   quantity?: number
   variantName?: string | null
   toothClassId?: string | null
+  /**
+   * The doctor credited for the line (`specialists.id`). Leave it out for the visit's doctor (the
+   * author's own, for an estimate with no visit); `null` is no doctor. The rate is the server's to
+   * decide (`resolveLineCommission`): the browser sends none.
+   */
   specialistId?: string | null
   // No reason/eligibility gate, unlike discount — see invoice-lines.ts (0215).
   surcharge?: { type: 'percent' | 'amount'; value: number } | null
@@ -48,8 +48,16 @@ export type CreateEstimateInput = {
   appointmentId?: string
   planId?: string
   lines: EstimateLineInput[]
+  /** The doctor's note: kept as the invoice's `internalNote`, for the clinic; never its description. */
   note?: string | null
   visitFrequency?: 'single' | 'multiple'
+  /**
+   * The specialist behind the visit's doctor, when the caller already knows it (an invoice for a visit
+   * names the patient, not the visit, so it cannot leave this to the appointment). `null` is no one: a
+   * visit whose doctor has no specialist, or a payment for services with no visit. Left out: the
+   * appointment's doctor, else the author's own specialist (a doctor's own estimate for a patient).
+   */
+  visitSpecialistId?: string | null
 }
 
 export type CreateEstimateResult = {
@@ -111,6 +119,17 @@ export async function createEstimateDraft(
       throw new EstimateValidationError('patientId or appointmentId is required')
     }
 
+    // The visit's doctor, once: every line that names no doctor of its own takes it. An estimate for a
+    // visit takes the appointment's doctor; one for a patient with no visit, the author's own specialist.
+    // A visit's doctor that has no specialist (a doctor who comes from a login nobody gave one) leaves the
+    // lines without a doctor, and so without commission.
+    const visitSpecialistId =
+      input.visitSpecialistId !== undefined
+        ? input.visitSpecialistId
+        : appt
+          ? await resolveSpecialistIdForDoctor(tx, appt.doctorId)
+          : await resolveSpecialistIdForUser(tx, userId)
+
     // Load referenced services (+ treatment type for ADA→revenue routing).
     const serviceIds = [...new Set(input.lines.map((l) => l.serviceId))]
     const svcRows = await tx.query.services.findMany({
@@ -154,7 +173,11 @@ export async function createEstimateDraft(
         total: 0,
         balance: 0,
         currency: 'GHS',
-        description: input.note?.trim() || null,
+        // The doctor's note is for the clinic. It had been stored as the invoice's description, which a
+        // statement printed and the patient app was sent (P2-22): it has a column of its own now (0242),
+        // and the description stays empty, so what the invoice was for is read from its lines.
+        description: null,
+        internalNote: input.note?.trim() || null,
         visitFrequency: input.visitFrequency || 'single',
         createdBy: userId,
         createdAt: now,
@@ -217,15 +240,18 @@ export async function createEstimateDraft(
         throw new Error(`revenue account ${revenueCode} is not seeded — run the CoA migration`)
       }
 
-      let commissionRate: number | null = null
-      if (line.specialistId) {
-        const sd = await tx.query.serviceDoctors.findFirst({
-          where: and(
-            eq(serviceDoctors.serviceId, line.serviceId),
-            eq(serviceDoctors.doctorId, line.specialistId)
-          ),
+      // The doctor and the rate of the line: one rule for every line the server prices.
+      let doctor: Awaited<ReturnType<typeof resolveLineCommission>>
+      try {
+        doctor = await resolveLineCommission(tx, {
+          service: svc,
+          chosenSpecialistId: line.specialistId,
+          visitSpecialistId,
         })
-        if (sd) commissionRate = sd.noCommission ? 0 : (sd.commissionRate ?? null)
+      } catch (err) {
+        // A doctor that does not exist is the caller's to fix: a 400 with its sentence.
+        if (err instanceof LineDoctorError) throw new EstimateValidationError(err.message)
+        throw err
       }
 
       lineNumber++
@@ -256,8 +282,8 @@ export async function createEstimateDraft(
         lineTotal: computed.lineTotal,
         revenueAccountId,
         taxStatus: svc.taxStatus,
-        specialistId: line.specialistId ?? null,
-        commissionRate,
+        specialistId: doctor.specialistId,
+        commissionRate: doctor.commissionRate,
       })
     }
 

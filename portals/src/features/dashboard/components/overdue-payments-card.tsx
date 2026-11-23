@@ -109,13 +109,7 @@ export function OverduePaymentsCard({ overduePayments }: OverduePaymentsCardProp
                     Expected: {formatCurrency(overdueAmount)}
                   </p>
                 </div>
-                <SendReminderButton
-                  patientName={payment.patient.name}
-                  patientPhone={payment.patient.phone || ''}
-                  guardianPhone={payment.patient.guardianPhone}
-                  isChild={payment.patient.isChild}
-                  amountDue={overdueAmount}
-                />
+                <SendReminderButton patientId={payment.patient.id} />
               </div>
             )
           })}

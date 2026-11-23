@@ -175,3 +175,47 @@ describe('a reversed payment', () => {
     expect(screen.getByText('Cash:')).toBeInTheDocument()
   })
 })
+
+// Task 8.5 (P2-05): the slip writes the payment's own moment (ISO from the server) the one way every
+// money document does, and the visit's date, when the payment is linked to one, is its own row.
+describe('the dates on the slip (P2-05)', () => {
+  it('the header says Date: 10 Nov 2026, 18:05, and there is no second date row without a visit', () => {
+    show({ generatedAt: '2026-11-10T18:05:00.000Z' })
+
+    expect(screen.getByText('Date: 10 Nov 2026, 18:05')).toBeInTheDocument()
+    expect(screen.queryByText('Appointment:')).not.toBeInTheDocument()
+    expect(screen.queryByText('Date:')).not.toBeInTheDocument()
+  })
+
+  it('with an appointmentDate there is a row Appointment:, written the same way', () => {
+    show({ generatedAt: '2026-11-10T18:05:00.000Z', appointmentDate: '2026-11-12T09:00:00.000Z' })
+
+    expect(screen.getByText('Date: 10 Nov 2026, 18:05')).toBeInTheDocument()
+    expect(screen.getByText('Appointment:').nextElementSibling).toHaveTextContent(
+      '12 Nov 2026, 09:00'
+    )
+    expect(screen.queryByText('Date:')).not.toBeInTheDocument()
+  })
+
+  it('a payment on the 3rd and on the 13th prints the right date', () => {
+    const { unmount } = render(
+      <ReceiptViewDialog
+        open
+        onOpenChange={() => {}}
+        receiptData={{ ...base, generatedAt: '2026-11-03T10:00:00.000Z' }}
+      />
+    )
+    expect(screen.getByText('Date: 3 Nov 2026, 10:00')).toBeInTheDocument()
+    unmount()
+
+    show({ generatedAt: '2026-11-13T10:00:00.000Z' })
+    expect(screen.getByText('Date: 13 Nov 2026, 10:00')).toBeInTheDocument()
+  })
+
+  it('a date that is not a date is shown as typed, never as invented', () => {
+    show({ generatedAt: 'last Tuesday', appointmentDate: 'soon' })
+
+    expect(screen.getByText('Date: last Tuesday')).toBeInTheDocument()
+    expect(screen.getByText('Appointment:').nextElementSibling).toHaveTextContent('soon')
+  })
+})

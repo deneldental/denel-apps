@@ -20,6 +20,8 @@ const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputProps>(
           ref={ref}
           {...props}
         />
+        {/* A toggle button: its name stays "Show password" and `aria-pressed` says whether the
+            password is showing (a name that changed too would be read as "Hide password, pressed"). */}
         <Button
           type="button"
           variant="ghost"
@@ -27,13 +29,14 @@ const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputProps>(
           className="absolute right-0 top-0 h-full px-3 py-2 hover:bg-transparent"
           onClick={() => setShowPassword((prev) => !prev)}
           disabled={props.disabled}
+          aria-pressed={showPassword}
         >
           {showPassword ? (
             <EyeOff className="h-4 w-4 text-muted-foreground" />
           ) : (
             <Eye className="h-4 w-4 text-muted-foreground" />
           )}
-          <span className="sr-only">{showPassword ? 'Hide password' : 'Show password'}</span>
+          <span className="sr-only">Show password</span>
         </Button>
       </div>
     )

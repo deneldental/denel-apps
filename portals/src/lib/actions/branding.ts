@@ -6,7 +6,10 @@ export type BrandingConfig = {
   logoUrl: string | null
   faviconUrl: string | null
   logoIconUrl: string | null
+  /** Wide logo for light backgrounds — the sidebar. */
   logoHorizontalUrl: string | null
+  /** Wide logo for dark backgrounds — the sign-in panel and the kiosk. Empty = the built-in gold logo. */
+  logoHorizontalDarkUrl: string | null
   portalLoginImageUrl: string | null
   /** Login panel photos in order; the panel cross-fades through them. */
   portalLoginImageUrls: string[]
@@ -14,6 +17,7 @@ export type BrandingConfig = {
   pwaLoginImageUrl: string | null
   pwaLoginImagePosition: string
   accentColor: string
+  /** Legacy: the sender name is set on the Hubtel page now; no screen reads this. */
   smsSenderId: string
   emailFromName: string
   emailFromAddress: string
@@ -34,13 +38,19 @@ export type BrandingConfig = {
 }
 
 /**
- * Branding for the whole app.
- *
- * The full config is session-guarded, which the auth screens cannot satisfy —
- * they render signed out. Fall back to the public subset there so the login
- * panel still gets the clinic's own photos, logo and colours instead of the
- * built-in defaults. `suppressSessionExpired` keeps that expected 401 from
- * firing the global session-expired handler on the login page itself.
+ * The branding a signed-out visitor may read: the clinic's name, logos, login
+ * photos, colours and public contact details. Pages that render before anyone
+ * has signed in (the sign-in screens, the public confirmation and X-ray links)
+ * ask only for this, so they never make a request that is refused with a 401.
+ */
+export const getPublicBranding = () => api.get<BrandingConfig>('/api/integrations/branding/public')
+
+/**
+ * The full branding config, for signed-in callers (the app shell, the branding
+ * form, invoice printing). It is session-guarded: a caller whose session has
+ * just ended gets the public subset instead of an error, and
+ * `suppressSessionExpired` keeps that 401 from firing the global
+ * session-expired handler.
  */
 export async function getBranding() {
   const full = await api.get<BrandingConfig>('/api/integrations/branding', {
@@ -58,6 +68,7 @@ export type BrandingUploadKind =
   | 'favicon'
   | 'logo-icon'
   | 'logo-horizontal'
+  | 'logo-horizontal-dark'
   | 'portal-login-image'
   | 'pwa-login-image'
 

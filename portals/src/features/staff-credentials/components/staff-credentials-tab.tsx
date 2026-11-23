@@ -414,6 +414,7 @@ function CredentialFormDialog({
     documentUrl !== (credential?.documentUrl ?? '')
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })

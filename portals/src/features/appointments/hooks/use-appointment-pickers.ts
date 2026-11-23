@@ -4,7 +4,12 @@ import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { useLookup } from '@/shared/hooks/use-lookup'
 
-type Doctor = { id: string; user?: { name: string; email?: string | null } | null }
+type Doctor = {
+  id: string
+  /** The specialist behind the doctor row: what an invoice line is credited to (Task 8.3). */
+  specialistId?: string | null
+  user?: { name: string; email?: string | null } | null
+}
 
 // 60s staleTime: long enough that repeated opens in a sitting are instant
 // (one fetch shared across every <AddAppointmentSheet />/<AddWalkInSheet />),

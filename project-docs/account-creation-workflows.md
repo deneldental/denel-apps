@@ -46,8 +46,9 @@ Who can do it: an **administrator** or an **HR administrator**.
 2. Steps 1–4: name, **e-mail** (required), **phone**, employment type (required), pay details. Enter the
    phone for a Staff or Lab Technician: it is how they sign in, and the wizard does not insist on it
    (F53). Everything else is optional.
-3. Step 5 **Access**: an **initial password** (at least 10 characters) and the **System role**
-   (required). An HR administrator is offered *Staff*, *Receptionist* and *Lab Technician*.
+3. Step 5 **Access**: an **initial password** (the password rule: at least 12 characters, no word
+   that is easy to guess such as the clinic's name, and not the account's e-mail address) and the
+   **System role** (required). An HR administrator is offered *Staff*, *Receptionist* and *Lab Technician*.
 4. Save. Two requests run: the account is created, then the role is assigned. The first is all-or-nothing (login, password, second-factor row, staff record, Team-app access): if it fails nothing is kept, and the same name, e-mail and phone can be entered again straight away.
 
 | Role | Signs in to |
@@ -71,14 +72,19 @@ administrator sees such a role read-only).
 Who can do it: an **administrator** (by default nobody else holds the permission).
 
 1. Clinic portal → **Specialists** → **Add specialist**.
-2. Name; **Type: Internal**; specialty; e-mail; phone; commission % and withholding % (0–100); TIN.
-3. Switch on **Create a portal login** and set a **temporary password** (at least 10 characters).
+2. Name; **Type: Internal**; specialty; e-mail; phone; commission % (required — the clinic's usual
+   rate; 0 must be typed) and withholding % (0–100); TIN.
+3. Switch on **Create a portal login** and set a **temporary password** (the same password rule:
+   at least 12 characters, nothing easy to guess, not the account's e-mail address).
 4. **Create specialist.** It is one all-or-nothing write: if anything fails nothing is kept.
 
 What you get: a login with role `doctor` that signs in to the **clinic portal only**, a specialist
 record, and — the first time anyone opens the scheduler — a doctor row, so the doctor appears in the
 appointment dropdown with their own specialty. **No staff record is created**: a doctor made here is
-not an HR employee. The doctor chooses their own password at first sign-in.
+not an HR employee. The doctor chooses their own password at first sign-in. Like every specialist,
+internal or external, they earn commission on the services they perform (a service's rate for them,
+else their default commission %): *internal* says only that they work for the clinic and may hold a
+login.
 
 The e-mail you set is the **sign-in address and cannot be changed from the Specialists screens**
 (the Edit specialist sheet shows it read-only). The specialty can be edited and the scheduler follows.
@@ -88,7 +94,10 @@ The e-mail you set is the **sign-in address and cannot be changed from the Speci
 1. Same screen, **Type: External**, no login. They are a billing record only; their contact e-mail
    stays editable.
 2. Later: open the specialist → **Access** tab → **Grant portal login** (e-mail + temporary
-   password). This makes them internal and creates the same login as in C.
+   password). This makes them internal and creates the same login as in C (no staff record).
+
+A visiting doctor earns commission on the services they perform exactly as an internal one does:
+*external* says only that they visit and have no login until one is granted.
 
 ### E. Staff who register themselves
 
@@ -117,15 +126,41 @@ What approval needs depends on the role:
 | Assign Admin / HR Administrator / External Trainer | yes | **no** |
 | Change someone who holds Admin / HR Administrator / Doctor / External Trainer | yes | **no** |
 | Approve a self-registration | any role | Staff, Receptionist, Lab Technician only; no extra portal/HR grants |
-| Reset a staff member's password | yes | yes, **not** an Administrator's |
+| Reset a staff member's password | yes | only for Staff, Receptionist, Lab Technician or no role — **not** a Doctor's, another HR Administrator's, an External Trainer's or an Administrator's |
+| Deactivate or reactivate a staff member who has a login (deactivating suspends their login) | yes, except their own account | the same people only, never their own account |
+| Delete a staff record that has a login | yes, except their own account | the same people only, never their own account (the HR app's Delete for someone with a login offboards them, which needs an Administrator; the HR app says so beside the disabled control) |
+| Sign someone out (staff page → Sessions) | yes | the same people only |
+| Change the phone number or email on a staff record that has a login | yes | the same people only (it is how the person signs in and recovers their password), and always on their own record; linking an existing login to a staff record follows the same rule |
 | Per-person scopes and bundle grants (Edit access) | yes | no |
 | Add or edit specialists / doctors | yes | no |
 | Sign in to | portal, HR app | HR app only |
+
+Resetting a password, deactivating or reactivating, deleting the record and signing out all take over
+or cut off a person's **login**, so they follow one rule (`canManageLoginOf` in `@denel/rbac`, the
+owner's answer OQ-5a, 2026-10-29): an HR Administrator may do them only to the people whose role they
+may already manage — Staff, Receptionist, Lab Technician, or no role. A login that Better Auth's own
+role column makes an administrator counts as an Administrator. The server refuses anyone else with
+`403 ADMINISTRATOR_ONLY` before it changes anything, and the HR screens disable those buttons with the
+reason written beside them. A staff record with no login, and profile edits, are not affected. (Until
+then an HR Administrator could reset the password of anyone but an Administrator — and so take over
+another HR Administrator's account — and deactivate or delete anyone's record.)
+
+Changing the phone number or email on a record that has a login is taking the login over (the text-code "Forgot password?" sends its code to the number on the record), so it follows the same rule (fix batch S1, 2026-10-30, audit finding sec-1: before it an HR Administrator could change a number and recover any login). A login with no role that an Administrator gave access of its own (a bundle, or the portal or HR app as an exception) counts as an Administrator-only login (`ELEVATED_NO_ROLE`), and HR cannot give such a login a role either. Offboarding someone who is also a specialist takes them off the booking list as well (B2).
+
+Deactivating, suspending or deleting a staff record also suspends the person's login, like a
+deactivated specialist (Task 4.8, `lib/staff-status.ts`): they are signed out everywhere, their phones
+stop being trusted, and they cannot sign in to the portal, the HR app or the Team app until they are
+reactivated. (Until then a deactivated Receptionist, HR Administrator or trainer was signed out but
+could sign straight back in with their password.) Reactivating lets them back in — unless their login
+is also suspended for another reason, which it never lifts: offboarding, an administrator's decision,
+their specialist record still deactivated, or another staff record of theirs still inactive or
+deleted; the HR app then says which. Nobody can deactivate or delete their own account
+(`400 OWN_ACCOUNT`), so the only Administrator cannot lock themself out.
 
 ## 5. Known gaps
 
 | # | What | State |
 |---|---|---|
 | F53 | The Add Staff wizard does not require a phone number, but a *Staff* or *Lab Technician* signs in with their phone number — without one they cannot sign in anywhere. The initial password the wizard asks for is never used by them either. | Observed, not changed (Team app left as it is, D18) |
-| F45 | The portal's reset-password page says 8 characters where the server needs 12; a self-chosen password skips the weak-password list | Open |
+| F45 | The portal's reset-password page says 8 characters where the server needs 12; a self-chosen password skipped the weak-password list | Server side fixed (2026-10-29, Task 4.2): the e-mailed reset, the change-password page and Better Auth's admin set-password now apply the same rule as every route (P1-16). The pages' wording was fixed in the same task's second part |
 | D14 | `errMessage()` returns SQL to the browser | Open (owner) |

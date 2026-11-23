@@ -6,10 +6,12 @@ import { user } from './auth'
 // completes the bidirectional 1:1.
 
 // ── Specialists ───────────────────────────────────────────────────────────────
-// The canonical "doctor" entity. `specialistType` distinguishes internal
-// employees (with a linked user account for login + per-user GCal OAuth)
-// from external/visiting specialists who only earn a commission and have no
-// portal account.
+// The canonical "doctor" entity. Every specialist, internal or external, earns
+// commission on the services they perform (the invoice line's rate, else
+// `defaultCommissionRate` — lib/commission-service.ts never reads the type).
+// `specialistType` says only whether they work for the clinic and may hold a
+// linked user account (login + per-user GCal OAuth); external/visiting
+// specialists have no portal account unless one is granted.
 
 export const specialists = pgTable('specialists', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -22,6 +24,9 @@ export const specialists = pgTable('specialists', {
   contactEmail: text('contact_email'),
   contactPhone: text('contact_phone'),
   tin: text('tin'),
+  /** The regulator's registration number, printed on this doctor's prescriptions (migration 0246,
+   *  Task 8.16). Typed by an administrator on the Specialists page; NULL = not entered yet. */
+  registrationNumber: text('registration_number'),
   /** 'internal' (clinic employee, usually has userId) or 'external' (visiting). */
   specialistType: text('specialist_type').notNull().default('external'),
   /** Optional link to a `user` row. Only meaningful for internal specialists. */

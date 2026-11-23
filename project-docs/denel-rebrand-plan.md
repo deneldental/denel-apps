@@ -245,6 +245,9 @@ which resolves `integration_branding` KV → env (`CLINIC_NAME`, `HUBTEL_SENDER_
 frontend's own defaults in `portals/src/lib/branding-context.tsx` only show for
 the first paint before the fetch resolves.
 
+(Changed 2026-10-29: the built-in Short name is now `'Denel Dental'` — patient texts use it
+through `clinicNameForSms()`; production walk Task 4.4, owner's answer OQ-4b.)
+
 Fixed 2026-09-18 — backend literal defaults are now Denel (`shortName: 'Denel'`,
 `name`/`copyrightHolder` `'Denel Dental Clinic'`, `smsSenderId: 'Denel'`,
 `emailFromName: 'Denel Dental'`), plus `accentColor` `#8b5cf6`→`#B8873A` and
@@ -387,12 +390,13 @@ which is all localhost):
 - **Sentry org/project slugs** (`framada-dental`/`framada-pwa`/`framada-patient` in
   team + patient `vite.config.ts`) — set when the Sentry projects are created.
 - **`website/`** full pass (its own domain is the apex) — untouched.
-- **Name (not domain) leftovers**: `framada-statement.pdf` filename
-  (`patient-portal.ts:723`), `@framada.local` kiosk pseudo-email (`kiosk.ts:855`),
+- **Name (not domain) leftovers**: `@framada.local` kiosk pseudo-email (`kiosk.ts:855`),
   `seed-staging.ts` demo data, `backend-openapi.json` orphaned dump, test fixtures
   (`@test.framada.app`; `access-management.test` deliberately relies on "framada"
   containing "ama"), `/opt/framada` VPS path, Neon DB names (`framada-dev`), Doppler
-  `framada-projects` (this clone uses `denel`).
+  `framada-projects` (this clone uses `denel`). (The server's `framada-statement.pdf`
+  download name for the patient app's statement became `denel-statement.pdf` with the
+  statement fix, Task 8.6, 2026-11-12.)
 
 ## Website rebrand DONE 2026-09-28
 

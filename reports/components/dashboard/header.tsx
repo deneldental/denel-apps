@@ -43,7 +43,7 @@ export function Header({ user, toggleSidebar }: { user: User | null; toggleSideb
   const handleLogout = async () => {
     try {
       setIsLoggingOut(true)
-      toast.loading('Logging out...', { id: 'logout' })
+      toast.loading('Signing out...', { id: 'logout' })
 
       await authClient.signOut({
         fetchOptions: {
@@ -158,12 +158,12 @@ export function Header({ user, toggleSidebar }: { user: User | null; toggleSideb
             {isLoggingOut ? (
               <>
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                Logging out...
+                Signing out...
               </>
             ) : (
               <>
                 <LogOut className="mr-2 h-4 w-4" />
-                Logout
+                Sign out
               </>
             )}
           </DropdownMenuItem>

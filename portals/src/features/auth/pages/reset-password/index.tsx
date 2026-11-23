@@ -1,3 +1,4 @@
+import { PASSWORD_RULE_HINT } from '@denel/utils'
 import { Loader2 } from 'lucide-react'
 import { Suspense, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -58,7 +59,7 @@ function ResetPasswordContent() {
   return (
     <AuthLayout
       title="Choose a new password"
-      description="Use at least 8 characters."
+      description={PASSWORD_RULE_HINT}
       footer={
         <Link
           to="/auth/login"
@@ -75,11 +76,8 @@ function ResetPasswordContent() {
           <PasswordInput
             id="newPassword"
             name="newPassword"
-            placeholder="At least 8 characters"
             autoComplete="new-password"
             required
-            minLength={8}
-            maxLength={128}
             autoFocus
           />
         </div>
@@ -90,12 +88,10 @@ function ResetPasswordContent() {
             name="confirmPassword"
             autoComplete="new-password"
             required
-            minLength={8}
-            maxLength={128}
           />
         </div>
         {state?.error && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-sm text-destructive-text">
             {state.error}
           </p>
         )}

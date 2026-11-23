@@ -21,6 +21,7 @@ import {
   signedConsentForms,
   specialists,
 } from '../../src/db/schema'
+import { LIVE_APPOINTMENT_STATUSES } from '../../src/lib/appointment-status'
 import { countPendingConsents, getPendingConsents } from '../../src/lib/pending-consents-service'
 import { anyUserId, makePatient } from './_fixtures'
 import { noDb, withRollback } from './_setup'
@@ -188,6 +189,49 @@ describe.skipIf(noDb)('admin-v1 §18.2 — pending consents', () => {
       const total = await countPendingConsents(tx, { upcomingOnly: true })
       const expected = rows.reduce((s, r) => s + r.pending.length, 0)
       expect(total).toBe(expected)
+    })
+  })
+
+  // Final-fix V-12: the "upcoming" list was `scheduled, confirmed, checked_in, in_chair`, so the patient of
+  // a MOVED visit (the portal gives every moved visit the status `rescheduled`) and of a legacy `booked` /
+  // `unconfirmed` row was missing from "consent due". It is the shared vocabulary now: every visit still to
+  // be seen or being seen (`LIVE_APPOINTMENT_STATUSES`).
+  it('a moved (rescheduled) visit and the legacy statuses count as upcoming; a completed, cancelled or no-show one does not', async () => {
+    await withRollback(async (tx) => {
+      const doctorId = await makeDoctor(tx)
+      await makeRequiredTemplate(tx)
+      const patientOf = new Map<string, string>()
+      for (const status of [...LIVE_APPOINTMENT_STATUSES, 'completed', 'cancelled', 'no_show']) {
+        const patientId = await makePatient(tx, `IT Upcoming ${status} ${randomUUID().slice(0, 6)}`)
+        await makeUpcomingAppointment(tx, { patientId, doctorId, status })
+        patientOf.set(status, patientId)
+      }
+      // The members this is about, so the shared set cannot lose one unnoticed.
+      expect([...LIVE_APPOINTMENT_STATUSES]).toEqual(
+        expect.arrayContaining([
+          'scheduled',
+          'confirmed',
+          'rescheduled',
+          'booked',
+          'unconfirmed',
+          'checked_in',
+          'in_chair',
+        ])
+      )
+
+      const rows = await getPendingConsents(tx, { upcomingOnly: true })
+
+      const listed = new Set(rows.map((r) => r.patientId))
+      for (const status of LIVE_APPOINTMENT_STATUSES) {
+        expect(listed.has(patientOf.get(status) ?? ''), status).toBe(true)
+      }
+      for (const status of ['completed', 'cancelled', 'no_show']) {
+        expect(listed.has(patientOf.get(status) ?? ''), status).toBe(false)
+      }
+      // The digest's count follows the same rows.
+      expect(await countPendingConsents(tx, { upcomingOnly: true })).toBe(
+        rows.reduce((sum, r) => sum + r.pending.length, 0)
+      )
     })
   })
 

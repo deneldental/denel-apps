@@ -12,7 +12,8 @@
  *     deletable, and must surface as the registry's 409 ("deactivate instead")
  *     rather than a raw constraint error.
  *
- * Gated on DATABASE_URL like every other integration test.
+ * Gated on a database on this machine whose name is `denel` or
+ * `denel_*` (`isLocalDb`: these tests COMMIT rows).
  */
 
 import { randomUUID } from 'node:crypto'
@@ -20,7 +21,7 @@ import { eq, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
-import { noDb } from './_setup'
+import { isLocalDb } from './_session'
 
 // Keep the real module — S1.4 routes the admin decision through its
 // `isAdmin`, which reads the seeded admin's roleId from the same DB this
@@ -64,7 +65,7 @@ const post = (path: string, body: unknown) =>
     body: JSON.stringify(body),
   })
 
-describe.skipIf(noDb)('employment-type + department lookups', () => {
+describe.skipIf(!isLocalDb)('employment-type + department lookups', () => {
   beforeAll(async () => {
     const db = getDb(process.env.DATABASE_URL!)
     // The route gates on the DB user's roleId being admin, so a real one is

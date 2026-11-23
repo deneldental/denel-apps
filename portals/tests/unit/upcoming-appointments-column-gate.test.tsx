@@ -41,10 +41,10 @@ import { useCan } from '@/lib/permissions-context'
 
 const mockUseCan = vi.mocked(useCan)
 
-// The Today tab drops any item whose time has already passed today. Pin the
-// appointment to 23:59 today (real system clock, no fake timers — those
-// break RTL's findBy* polling) so it's always still upcoming, without
-// depending on how much of today has already elapsed when the test runs.
+// The Today tab no longer drops a visit because its time has passed (Task 8.8: a visit that has
+// arrived stays until it is done). The appointment is still pinned to 23:59 today (real system
+// clock, no fake timers — those break RTL's findBy* polling) so it reads as "later today"
+// without depending on how much of today has already elapsed when the test runs.
 function todayAt2359(): Date {
   const d = new Date()
   d.setHours(23, 59, 0, 0)
@@ -100,5 +100,36 @@ describe('UpcomingAppointmentsColumn — permission gates [H5]', () => {
     const blockedTab = await findByText(/Blocked|Unavailable/)
     fireEvent.click(blockedTab)
     expect(await screen.findByText('Block Time trigger')).toBeInTheDocument()
+  })
+})
+
+// Task 8.10 (OBS-12): the empty Blocked list told a doctor to "Use Block Time above", a button he does not
+// have (it needs appointments:create). The hint now follows the button, not the kind of user.
+describe('UpcomingAppointmentsColumn — the Block Time hint [OBS-12]', () => {
+  const hint = () =>
+    screen.getByText(/No upcoming blocked periods\./).querySelector('p')?.textContent ?? ''
+
+  it("both Block-Time sentences, and the doctor text does not say 'Block Time above'", async () => {
+    // Reception and the administrator hold appointments:create: the button is there, and the hint names it.
+    mockUseCan.mockReturnValue(true)
+    const reception = renderWithRouter(
+      <UpcomingAppointmentsColumn appointments={[]} unavailability={[]} />
+    )
+    fireEvent.click(await reception.findByText(/Blocked|Unavailable/))
+    expect(await screen.findByText('Block Time trigger')).toBeInTheDocument()
+    expect(hint()).toBe("Use Block Time above to mark a doctor's time unavailable.")
+    reception.unmount()
+
+    // A doctor lacks it: there is no button, so the hint must not point at one.
+    mockUseCan.mockReturnValue(false)
+    const doctor = renderWithRouter(
+      <UpcomingAppointmentsColumn appointments={[]} unavailability={[]} isClinicalUser />
+    )
+    fireEvent.click(await doctor.findByText(/Blocked|Unavailable/))
+    expect(screen.queryByText('Block Time trigger')).not.toBeInTheDocument()
+    expect(hint()).toBe(
+      'Times when you are marked unavailable appear here. Ask reception to block your time.'
+    )
+    expect(document.body.textContent).not.toContain('Block Time above')
   })
 })

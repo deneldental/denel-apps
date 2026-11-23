@@ -6,6 +6,21 @@ export interface XrayType {
   active: boolean
 }
 
+/**
+ * What `POST /api/xrays` answers beside the saved record (`charge`): the charge made for the X-ray, or why
+ * none was made. Amounts are pesewas. The answer carries `null` instead when the charge itself failed.
+ */
+export interface XrayCharge {
+  charged: boolean
+  /** 'invoice' for a registered patient, 'direct' for an X-ray from another clinic (a counter receipt). */
+  kind: 'invoice' | 'direct' | 'skipped'
+  invoiceId?: string
+  invoiceNumber?: string
+  journalPosted?: boolean
+  amount?: number
+  reason?: 'skipped' | 'zero_amount' | 'no_price' | 'no_revenue_account' | 'closed_period'
+}
+
 export interface XrayRecord {
   id: string
   patientId: string

@@ -19,7 +19,6 @@ import { runAuditRetention } from './jobs/audit-retention'
 import { runBackup } from './jobs/backup'
 import { runComplianceRenewalReminders } from './jobs/compliance-renewal-reminders'
 import { runCrmAutoQueueJob } from './jobs/crm-autoqueue'
-import { runLabTwoWeekFallback } from './jobs/lab-fallback'
 import { runLatenessPolicy } from './jobs/lateness-policy'
 import { runNoShowAutoMark } from './jobs/no-show-auto-mark'
 import { runOtpSessionCleanup } from './jobs/otp-session-cleanup'
@@ -50,14 +49,6 @@ export const CRON_JOBS: readonly CronJob[] = [
     cron: '0 18 * * *',
     handler: (ctx: JobContext) => runBackup(ctx),
     timeoutMs: 30 * 60 * 1000,
-  }),
-  defineJob({
-    id: 'lab-fallback-daily',
-    description:
-      'Marks lab cases as expense-ready after 14 days even if no patient payment arrived. Prevents external lab bills from being silently skipped.',
-    cron: '0 1 * * *',
-    handler: (ctx: JobContext) => runLabTwoWeekFallback(ctx),
-    timeoutMs: 5 * 60 * 1000,
   }),
   defineJob({
     id: 'otp-session-cleanup',
@@ -102,7 +93,7 @@ export const CRON_JOBS: readonly CronJob[] = [
   defineJob({
     id: 'recare-batch-nightly',
     description:
-      'Scans recare_plans due in the next 3 days and queues SMS via scheduled_reminders (the 15-min tick dispatches at the right time). Idempotent on (patient, day).',
+      'Scans recare_plans due in the next 3 days and queues SMS via scheduled_reminders (the 15-min tick dispatches at the right time). Idempotent on (patient, day). A plan of a patient who opted out or is archived is not queued and stays pending, so a restored patient is queued by the next run.',
     cron: '0 23 * * *',
     handler: (ctx: JobContext) => runRecareBatch(ctx),
     timeoutMs: 5 * 60 * 1000,

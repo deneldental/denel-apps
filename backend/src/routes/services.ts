@@ -1,3 +1,4 @@
+import { computeGhanaTax } from '@denel/utils'
 import { and, asc, count, desc, eq, ilike, inArray, isNull } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
@@ -20,13 +21,16 @@ import {
 } from '../lib/catalog-deletion'
 import { parseBool, parseCsv, parseNum, toCsv } from '../lib/csv'
 import { resolveInsurerPrice } from '../lib/insurance-pricing-service'
+import { NO_COMMISSION_CATEGORIES } from '../lib/line-commission'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { type AccessRule, denyUnless } from '../lib/route-access'
 import { getServiceMatrix, nextServiceCode, resolveServicePrice } from '../lib/service-pricing'
-import { SALES_TAX_TYPES } from '../lib/service-tax'
+import { loadTaxRateMap, SALES_TAX_TYPES, serviceTaxRatePct } from '../lib/service-tax'
+import { getTaxRates } from '../lib/tax-config'
 import type { HonoEnv } from '../lib/types'
+import { findServicePricingXrayType } from '../lib/xray-charge-service'
 
 export const servicesApp = new Hono<HonoEnv>()
 
@@ -687,9 +691,22 @@ servicesApp.get('/', async (c) => {
       total = row?.n ?? data.length
     }
 
+    // The tax rate each service is billed at, in percent, worked out HERE with the same rule the
+    // invoice uses (`serviceTaxRatePct`: the sum of its stacked taxes, else the blended standard rate
+    // for a standard-rated service, else 0). A payment for services must equal the invoice's total,
+    // tax included, so the pickers that preview that total need this figure, and the portal holds no
+    // tax configuration of its own.
+    const standardRatePct =
+      computeGhanaTax(100, { rates: await getTaxRates(db) }).effectiveRate * 100
+    const taxRateMap = await loadTaxRateMap(db)
+    const withTax = data.map((service) => ({
+      ...service,
+      taxRatePct: serviceTaxRatePct(service, taxRateMap, standardRatePct),
+    }))
+
     // `data` stays a bare array — every existing caller reads it as one.
     // `count`/`truncated` are additive so the UI can warn when rows are hidden.
-    return c.json({ success: true, data, count: total, truncated: total > data.length })
+    return c.json({ success: true, data: withTax, count: total, truncated: total > data.length })
   } catch (error: unknown) {
     logError(error, { context: 'Services GET error' })
     return c.json({ error: 'Failed to fetch services' }, 500)
@@ -902,6 +919,62 @@ servicesApp.get('/:id', async (c) => {
   }
 })
 
+// ── One price per X-ray type (Task 8.4, P2-13) ───────────────────────────────
+// An X-ray is charged the price of the one active X-ray service linked to its type
+// (`resolveXrayPrice`). Two such services would make the price ambiguous, so a save that would
+// make a second one is refused with a sentence. Only the switched-on, approved ones count: a
+// service that is off, retired or waiting for review prices nothing, and neither does a pending
+// change request. The database has no constraint for it, so two administrators acting in the same
+// moment can still get past this; the price lookup then takes the oldest, so it stays steady.
+
+interface XrayLinkState {
+  category: string
+  xrayTypeId: string | null | undefined
+  isActive: boolean
+  status: string
+}
+
+/** The X-ray type a service prices in this state: only an X-ray service that is on and approved prices one. */
+function xrayTypePriced(s: XrayLinkState): string | null {
+  return s.category === 'xray' &&
+    typeof s.xrayTypeId === 'string' &&
+    s.xrayTypeId &&
+    s.isActive &&
+    s.status === 'active'
+    ? s.xrayTypeId
+    : null
+}
+
+type XrayTypeTaken = { id: string; name: string; typeName: string | null }
+
+function xrayTypeTakenSentence(taken: XrayTypeTaken): string {
+  const type = taken.typeName ? `The X-ray type "${taken.typeName}"` : 'This X-ray type'
+  return `${type} is already priced by the service "${taken.name}". An X-ray type has one price: switch that service off first, or choose another type.`
+}
+
+function xrayTypeTakenOnRestoreSentence(ownName: string, taken: XrayTypeTaken): string {
+  const type = taken.typeName ? `the X-ray type "${taken.typeName}"` : 'this X-ray type'
+  return `"${ownName}" cannot be restored yet: the service "${taken.name}" already prices ${type}, and an X-ray type has one price. Switch that service off first, then restore this one.`
+}
+
+/**
+ * The sentence for a 409 when saving `after` (the row as it will be stored) would make a second service
+ * price an X-ray type, else null. `before` is the row as stored now (null for a new one): a service
+ * that already prices the type and is saved again with it (the form sends every field) changes nothing,
+ * so it is never refused, even where older data already holds two.
+ */
+async function xrayTypeConflict(
+  db: ReturnType<typeof getDb>,
+  before: XrayLinkState | null,
+  after: XrayLinkState
+): Promise<string | null> {
+  const typeId = xrayTypePriced(after)
+  if (!typeId) return null
+  if (before && xrayTypePriced(before) === typeId) return null
+  const taken = await findServicePricingXrayType(db, typeId)
+  return taken ? xrayTypeTakenSentence(taken) : null
+}
+
 // ── POST /api/services — create service ───────────────────────────────────────
 servicesApp.post('/', async (c) => {
   const user = await getCurrentUser(c)
@@ -918,6 +991,7 @@ servicesApp.post('/', async (c) => {
     currency,
     isActive,
     discountEligible,
+    earnsCommission,
     taxStatus,
     icd10Code,
     cdtCode,
@@ -943,6 +1017,9 @@ servicesApp.post('/', async (c) => {
   if (!category || !name || amount == null) {
     return c.json({ error: 'category, name, and amount are required' }, 400)
   }
+  if (earnsCommission !== undefined && typeof earnsCommission !== 'boolean') {
+    return c.json({ error: '"Pays doctor commission" must be on or off (true or false)' }, 400)
+  }
   if (
     additionalUnitPrice != null &&
     !(Number.isInteger(additionalUnitPrice) && additionalUnitPrice >= 0)
@@ -956,6 +1033,16 @@ servicesApp.post('/', async (c) => {
   const isAdmin = user.roleId === 'admin'
 
   try {
+    // One price per X-ray type: a new service that would be the second to price one is refused. A
+    // non-admin's service waits for review (pending), so it is checked when an administrator approves it.
+    const xrayConflict = await xrayTypeConflict(db, null, {
+      category,
+      xrayTypeId,
+      isActive: isActive ?? true,
+      status: isAdmin ? 'active' : 'pending',
+    })
+    if (xrayConflict) return c.json({ error: xrayConflict }, 409)
+
     const now = new Date()
     // Internal service code (NOT CDT): use the supplied one or auto-generate.
     const code = (serviceCode?.trim() || (await nextServiceCode(db))) as string
@@ -968,6 +1055,10 @@ servicesApp.post('/', async (c) => {
         currency: currency ?? 'GHS',
         isActive: isActive ?? true,
         discountEligible: discountEligible ?? true,
+        // On for a new service, except in the X-ray and lab catalogues, which earn nothing; what the form
+        // sends is stored (the commission rule treats those two catalogues as earning nothing either way).
+        earnsCommission:
+          earnsCommission ?? !(NO_COMMISSION_CATEGORIES as readonly string[]).includes(category),
         taxStatus: taxStatus ?? 'exempt',
         icd10Code: icd10Code ?? null,
         cdtCode: cdtCode ?? null,
@@ -1035,6 +1126,8 @@ const updateServiceSchema = z
     currency: z.string().trim().min(1).optional(),
     isActive: z.boolean().optional(),
     discountEligible: z.boolean().optional(),
+    // Whether a line for the service pays its doctor commission (0240, "Pays doctor commission").
+    earnsCommission: z.boolean().optional(),
     taxStatus: z.string().trim().min(1).optional(),
     taxIds: z.array(z.string()).optional(),
     icd10Code: z.string().nullish(),
@@ -1090,6 +1183,7 @@ const CHANGE_REQUEST_FIELDS = [
   'currency',
   'isActive',
   'discountEligible',
+  'earnsCommission',
   'taxStatus',
   'taxIds',
   'icd10Code',
@@ -1124,6 +1218,16 @@ servicesApp.patch('/:id', async (c) => {
     if (!existing) return c.json({ error: 'Service not found' }, 404)
 
     if (user.roleId === 'admin') {
+      // One price per X-ray type: refuse a save that makes this the second service pricing one (linking
+      // a type, switching the service on, approving it, or turning it into an X-ray service).
+      const xrayConflict = await xrayTypeConflict(db, existing, {
+        category: body.category ?? existing.category,
+        xrayTypeId: body.xrayTypeId !== undefined ? body.xrayTypeId : existing.xrayTypeId,
+        isActive: body.isActive ?? existing.isActive,
+        status: body.status ?? existing.status,
+      })
+      if (xrayConflict) return c.json({ error: xrayConflict }, 409)
+
       const [updated] = await db
         .update(services)
         .set({ ...body, updatedAt: new Date() })
@@ -1223,6 +1327,22 @@ servicesApp.patch('/requests/:id/approve', async (c) => {
       const patch: Record<string, unknown> = {}
       for (const field of CHANGE_REQUEST_FIELDS) {
         if (requested[field] !== undefined) patch[field] = requested[field]
+      }
+
+      // One price per X-ray type: approving makes the service live, so refuse when another service has
+      // taken its X-ray type since the request was made (the request stays pending).
+      const [current] = await db.select().from(services).where(eq(services.id, request.serviceId))
+      if (current) {
+        const xrayConflict = await xrayTypeConflict(db, current, {
+          category: typeof patch.category === 'string' ? patch.category : current.category,
+          xrayTypeId:
+            patch.xrayTypeId !== undefined
+              ? (patch.xrayTypeId as string | null)
+              : current.xrayTypeId,
+          isActive: typeof patch.isActive === 'boolean' ? patch.isActive : current.isActive,
+          status: 'active',
+        })
+        if (xrayConflict) return c.json({ error: xrayConflict }, 409)
       }
 
       await db
@@ -1451,6 +1571,15 @@ servicesApp.post('/:id/restore', async (c) => {
     const [existing] = await db.select().from(services).where(eq(services.id, id))
     if (!existing) return c.json({ error: 'Service not found' }, 404)
     if (!existing.deletedAt) return c.json({ error: 'Service is not deleted' }, 409)
+
+    // One price per X-ray type: a retired X-ray service does not come back while another one prices its
+    // type (it returns switched off, but the type is taken, so say so now rather than at the switch-on).
+    if (existing.category === 'xray' && existing.xrayTypeId) {
+      const taken = await findServicePricingXrayType(db, existing.xrayTypeId, existing.id)
+      if (taken) {
+        return c.json({ error: xrayTypeTakenOnRestoreSentence(existing.name, taken) }, 409)
+      }
+    }
 
     const [updated] = await db
       .update(services)

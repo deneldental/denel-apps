@@ -1,6 +1,7 @@
 import { Plus } from 'lucide-react'
 import { useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { expenseCategoryChoices } from '@/features/expenses/lib/lab-bill-category'
 import { createExpense } from '@/lib/actions/expenses'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
 import { PaymentMethodSelect } from '@/shared/components/payment-method-select'
@@ -55,9 +56,14 @@ export function AddExpenseSheet({ buttonText = 'Add Expense', onSuccess }: AddEx
 
   // Shared expense-categories lookup — refreshes when Settings edits it, no reload.
   const { rows } = useLookup('expense-categories', { enabled: open })
-  const categories = rows as Array<
-    LookupRow & { isPettyCash?: boolean; pettyRefType?: PettyRefType }
-  >
+  // `lab_work` is not offered: a lab bill is paid from the daily report (see lab-bill-category.ts).
+  const categories = useMemo(
+    () =>
+      expenseCategoryChoices(
+        rows as Array<LookupRow & { isPettyCash?: boolean; pettyRefType?: PettyRefType }>
+      ),
+    [rows]
+  )
 
   // Petty cash: the selected category's required recipient reference (drives the
   // morphed "Paid To" control). Non-petty categories keep the free-text field.
@@ -92,6 +98,7 @@ export function AddExpenseSheet({ buttonText = 'Add Expense', onSuccess }: AddEx
   }
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty: isDirty && !isSubmitting,
     onClose: () => {
       setOpen(false)
@@ -303,6 +310,7 @@ export function AddExpenseSheet({ buttonText = 'Add Expense', onSuccess }: AddEx
             <Label htmlFor="paymentMethod">Payment Method *</Label>
             <PaymentMethodSelect
               id="paymentMethod"
+              purpose="cash_methods"
               value={paymentMethod}
               onValueChange={(v) => {
                 setPaymentMethod(v)

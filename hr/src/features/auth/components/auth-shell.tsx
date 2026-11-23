@@ -17,10 +17,17 @@ export const BRAND_BUTTON_CLASS = 'bg-primary text-primary-foreground hover:bg-p
  * own form/actions as `children`.
  */
 export function AuthShell({
+  title,
   description,
   headerExtra,
   children,
 }: {
+  /**
+   * The page's name ("Sign in", "Choose a new password"), read as the page's h1 by a screen reader
+   * (UX-9: these pages had no heading). Visually hidden: the logo, the pill and the description
+   * already say it to someone who can see the card.
+   */
+  title: string
   /** Guidance line under the pill — changes per screen/step. */
   description: ReactNode
   /** Optional element between the pill and the description (e.g. a status icon). */
@@ -58,6 +65,7 @@ export function AuthShell({
             </Badge>
           </div>
           {headerExtra}
+          <h1 className="sr-only">{title}</h1>
           <CardDescription>{description}</CardDescription>
         </CardHeader>
         <CardContent>{children}</CardContent>

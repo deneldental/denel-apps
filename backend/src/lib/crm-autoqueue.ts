@@ -10,17 +10,21 @@
  * These are marketing-type sends, so each row is queued with
  * `requiresConfirmation = true`: it sits in the queue until a staff member
  * confirms it (the scheduler holds unconfirmed rows — see `scheduler.ts`).
- * Opted-out patients (`doNotContact`) are excluded (§13.3), and the populator is
- * idempotent per (patient, kind, day) so re-running a day doesn't double-queue.
+ * Opted-out patients (`doNotContact`, §13.3) and archived patients are excluded
+ * (`contactablePatientsWhere()`; Task 8.12), and the populator is idempotent per
+ * (patient, kind, day) so re-running a day doesn't double-queue.
  */
 
 import { atClockTime, type CrmAutomationPolicies } from '@denel/utils'
-import { and, eq, gte, inArray, lte, ne, sql } from 'drizzle-orm'
+import { and, eq, gte, inArray, lte, ne } from 'drizzle-orm'
 import type { DB } from '../db'
 import { appointments } from '../db/schema/clinical'
 import { scheduledReminders } from '../db/schema/comms'
 import { patients } from '../db/schema/patients'
+import { contactablePatientsWhere } from './comms-consent'
 import { logger } from './logger'
+import { birthdayOnWhere } from './patient-birthday'
+import { contactPhoneOf, type PatientContact } from './patient-contact'
 import { getCrmPolicies } from './settings-store'
 
 export type AutoQueueKind = 'birthday' | 'followup'
@@ -37,10 +41,14 @@ const KIND_LABEL: Record<AutoQueueKind, string> = {
   followup: 'Follow-up',
 }
 
+// The follow-up greets `{recipientFirstName}`: a child's number is the guardian's (`contactPhoneOf`), so
+// the person who reads the text is the guardian, and `{firstName}` would greet the child on their phone
+// (final-fix V-3; the scheduler fills it for a queued row through `freeFormSmsVars`). The birthday text
+// celebrates the child, so it keeps `{firstName}`. A row queued before this keeps the text it was queued with.
 const KIND_MESSAGE: Record<AutoQueueKind, string> = {
   birthday: 'Happy Birthday {firstName}! Warm wishes from all of us at {clinicName}.',
   followup:
-    'Hi {firstName}, thank you for visiting {clinicName}. How are you feeling after your recent treatment? Reply if you have any concerns.',
+    'Hi {recipientFirstName}, thank you for visiting {clinicName}. How are you feeling after your recent treatment? Reply if you have any concerns.',
 }
 
 /** The display name a queued row gets — also the (patient, kind) dedupe anchor. */
@@ -50,7 +58,7 @@ function rowName(c: AutoQueueCandidate): string {
 
 /**
  * The birthday + follow-up patients eligible for an auto-queued send as of
- * `now`, opted-out patients excluded. Pure read — queues nothing.
+ * `now`, opted-out and archived patients excluded. Pure read — queues nothing.
  */
 export async function selectCrmAutoQueueCandidates(
   db: DB,
@@ -59,23 +67,27 @@ export async function selectCrmAutoQueueCandidates(
   const month = now.getMonth() + 1
   const day = now.getDate()
 
-  // Birthdays today.
+  // The columns contactPhoneOf reads: a child is reached through the guardian (batch B1, 3-5).
+  const person = {
+    id: patients.id,
+    name: patients.name,
+    phone: patients.phone,
+    isChild: patients.isChild,
+    guardianPhone: patients.guardianPhone,
+  }
+
+  // Birthdays today. A placeholder date of birth (1900-01-01, the one an online booking's patient is
+  // stored with) is no birthday: `birthdayOnWhere` leaves it out (V-10).
   const bdayRows = await db
-    .select({ id: patients.id, name: patients.name, phone: patients.phone })
+    .select(person)
     .from(patients)
-    .where(
-      and(
-        sql`EXTRACT(MONTH FROM ${patients.dob}) = ${month}`,
-        sql`EXTRACT(DAY FROM ${patients.dob}) = ${day}`,
-        eq(patients.doNotContact, false)
-      )
-    )
+    .where(and(birthdayOnWhere(month, day), contactablePatientsWhere()))
 
   // Follow-ups: appointment completed 48–72h ago.
   const ago48h = new Date(now.getTime() - 48 * 60 * 60 * 1000)
   const ago72h = new Date(now.getTime() - 72 * 60 * 60 * 1000)
   const fuRows = await db
-    .select({ id: patients.id, name: patients.name, phone: patients.phone })
+    .select(person)
     .from(appointments)
     .innerJoin(patients, eq(appointments.patientId, patients.id))
     .where(
@@ -83,22 +95,22 @@ export async function selectCrmAutoQueueCandidates(
         eq(appointments.status, 'completed'),
         gte(appointments.completedAt, ago72h),
         lte(appointments.completedAt, ago48h),
-        eq(patients.doNotContact, false)
+        contactablePatientsWhere()
       )
     )
 
   const out: AutoQueueCandidate[] = []
   const seen = new Set<string>()
-  const push = (id: string, name: string, phone: string | null, kind: AutoQueueKind) => {
-    const p = (phone ?? '').trim()
-    if (!p) return // no phone → nothing to send
-    const key = `${id}::${kind}`
+  const push = (row: PatientContact & { id: string; name: string }, kind: AutoQueueKind) => {
+    const p = contactPhoneOf(row)
+    if (!p) return // nobody to text → nothing to send
+    const key = `${row.id}::${kind}`
     if (seen.has(key)) return // a patient with two completed appts → one follow-up
     seen.add(key)
-    out.push({ patientId: id, patientName: name, phone: p, kind })
+    out.push({ patientId: row.id, patientName: row.name, phone: p, kind })
   }
-  for (const r of bdayRows) push(r.id, r.name, r.phone, 'birthday')
-  for (const r of fuRows) push(r.id, r.name, r.phone, 'followup')
+  for (const r of bdayRows) push(r, 'birthday')
+  for (const r of fuRows) push(r, 'followup')
   return out
 }
 

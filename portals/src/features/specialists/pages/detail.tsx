@@ -4,9 +4,12 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { CalendarLinkTab } from '@/features/specialists/components/calendar-link-tab'
+import { CommissionStep } from '@/features/specialists/components/commission-step'
 import { EditSpecialistSheet } from '@/features/specialists/components/edit-specialist-sheet'
+import { Field } from '@/features/specialists/components/field'
 import { SpecialistAccessStep } from '@/features/specialists/components/specialist-access-step'
 import { SpecialistStatusButton } from '@/features/specialists/components/specialist-status-button'
+import { useSpecialtyLabel } from '@/features/specialists/specialty-label'
 import {
   type Commission,
   type CommissionStatus,
@@ -344,6 +347,7 @@ export default function SpecialistDetailPage() {
             <div>
               <Label>Payment method</Label>
               <PaymentMethodSelect
+                purpose="cash_methods"
                 value={payoutMethod}
                 onValueChange={setPayoutMethod}
                 placeholder="Select method"
@@ -371,6 +375,7 @@ export default function SpecialistDetailPage() {
 // ── Bio pane ──────────────────────────────────────────────────────────────
 
 function SpecialistBioPane({ specialist }: { specialist: Specialist }) {
+  const specialtyName = useSpecialtyLabel()
   const isExternal = specialist.specialistType === 'external'
   return (
     <div className="hidden w-[340px] shrink-0 overflow-y-auto border-l bg-muted/10 lg:block">
@@ -392,7 +397,9 @@ function SpecialistBioPane({ specialist }: { specialist: Specialist }) {
           <div>
             <h2 className="text-base font-bold leading-snug">{specialist.name}</h2>
             {specialist.specialty && (
-              <p className="mt-0.5 text-xs italic text-muted-foreground">{specialist.specialty}</p>
+              <p className="mt-0.5 text-xs italic text-muted-foreground">
+                {specialtyName(specialist.specialty)}
+              </p>
             )}
             <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
               <Badge
@@ -483,6 +490,7 @@ function IdentityStep({
   canEdit: boolean
   onEdit: () => void
 }) {
+  const specialtyName = useSpecialtyLabel()
   return (
     <Card>
       <CardHeader className="flex flex-row items-start justify-between gap-4 pb-3">
@@ -505,9 +513,10 @@ function IdentityStep({
       <CardContent>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field label="Full name" value={specialist.name} />
-          <Field label="Specialisation" value={specialist.specialty} />
+          <Field label="Specialisation" value={specialtyName(specialist.specialty)} />
           <Field label="Email" value={specialist.contactEmail} />
           <Field label="Phone" value={specialist.contactPhone} />
+          <Field label="Registration number" value={specialist.registrationNumber} />
           <Field
             label="Type"
             value={specialist.specialistType === 'internal' ? 'Internal' : 'External'}
@@ -515,81 +524,6 @@ function IdentityStep({
         </div>
       </CardContent>
     </Card>
-  )
-}
-
-function CommissionStep({
-  specialist,
-  canEdit,
-  onEdit,
-}: {
-  specialist: Specialist
-  canEdit: boolean
-  onEdit: () => void
-}) {
-  const receivesCommission = specialist.defaultCommissionRate > 0
-  return (
-    <Card>
-      <CardHeader className="flex flex-row items-start justify-between gap-4 pb-3">
-        <div>
-          <CardTitle className="text-base flex items-center gap-2">
-            <Banknote className="h-4 w-4" />
-            Commission
-          </CardTitle>
-          <CardDescription>
-            Whether this specialist earns commission, the rate, and how they get paid.
-          </CardDescription>
-        </div>
-        {canEdit && (
-          <Button variant="outline" size="sm" onClick={onEdit}>
-            <Pencil className="mr-2 h-3.5 w-3.5" />
-            Edit
-          </Button>
-        )}
-      </CardHeader>
-      <CardContent>
-        {receivesCommission ? (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Field label="Commission rate" value={`${specialist.defaultCommissionRate}%`} />
-            <Field
-              label="Payout method"
-              value={specialist.payoutMethod?.replace(/_/g, ' ') ?? null}
-              capitalize
-            />
-          </div>
-        ) : (
-          <p className="text-sm italic text-muted-foreground">
-            This specialist does not receive commission. (Internal specialists are typically paid
-            via payroll, not commission.)
-          </p>
-        )}
-      </CardContent>
-    </Card>
-  )
-}
-
-function Field({
-  label,
-  value,
-  capitalize,
-}: {
-  label: string
-  value: string | null | undefined
-  capitalize?: boolean
-}) {
-  return (
-    <div>
-      <h4 className="text-sm font-medium text-muted-foreground">{label}</h4>
-      <p
-        className={cn(
-          'text-sm',
-          capitalize && 'capitalize',
-          !value && 'italic text-muted-foreground'
-        )}
-      >
-        {value || '—'}
-      </p>
-    </div>
   )
 }
 

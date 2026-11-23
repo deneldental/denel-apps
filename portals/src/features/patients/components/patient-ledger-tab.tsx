@@ -30,6 +30,7 @@ import { WalletTopUpDialog } from '@/features/payments/components/wallet-topup-d
 import { archiveInvoice, listInvoiceLines } from '@/lib/actions/invoices-v2'
 import { archivePaymentPlan, deletePaymentPlan } from '@/lib/actions/payment-plans'
 import { api } from '@/lib/api-client'
+import { useCan } from '@/lib/permissions-context'
 import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { Badge } from '@/shared/components/ui/badge'
@@ -448,11 +449,13 @@ function WalletModal({
 
 // Friendly labels for wallet credit source types. The raw values come from
 // `wallet_transactions.sourceType` ('payment' | 'adjustment' | 'refund' | ...).
+// `payment_reversal` is the credit a reversed wallet-method payment gives back.
 const WALLET_SOURCE_LABEL: Record<string, string> = {
   payment: 'Top-up',
   adjustment: 'Adjustment',
   refund: 'Refund',
   invoice_charge: 'Charge',
+  payment_reversal: 'Payment reversed',
 }
 
 function OutstandingModal({
@@ -565,6 +568,9 @@ function InvoicesTab({
    *  View opens the dialog only, Print opens it AND triggers print. */
   const [viewing, setViewing] = useState<{ id: string; autoPrint: boolean } | null>(null)
   const [archiveTarget, setArchiveTarget] = useState<OutstandingInvoice | null>(null)
+  // Archiving an invoice needs payments:delete on the server (`POST /api/invoices/:id/archive`); the
+  // `isAdmin` this tab is handed is not what the server asks, so the item follows the permission.
+  const canArchiveInvoice = useCan('payments', 'delete')
 
   async function handleArchiveInvoice() {
     if (!archiveTarget) return
@@ -658,12 +664,14 @@ function InvoicesTab({
                       >
                         <Printer className="mr-2 h-4 w-4" /> Print invoice
                       </DropdownMenuItem>
-                      <DropdownMenuItem
-                        className="text-destructive focus:text-destructive"
-                        onSelect={() => setArchiveTarget(inv)}
-                      >
-                        <Archive className="mr-2 h-4 w-4" /> Archive invoice…
-                      </DropdownMenuItem>
+                      {canArchiveInvoice && (
+                        <DropdownMenuItem
+                          className="text-destructive focus:text-destructive"
+                          onSelect={() => setArchiveTarget(inv)}
+                        >
+                          <Archive className="mr-2 h-4 w-4" /> Archive invoice…
+                        </DropdownMenuItem>
+                      )}
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </TableCell>
@@ -880,9 +888,12 @@ function TransactionsTab({ payments }: { payments: CompletedPayment[] }) {
                         )}
                       </div>
                     )}
-                    {(p.unallocatedAmount ?? 0) > 0 && (
+                    {/* What this payment ADDED to the wallet: history, not what is left now (later
+                        payments from the wallet and refunds lower the wallet without touching it).
+                        A refund carries the same figure in `unallocatedAmount` and added nothing. */}
+                    {!p.isRefund && (p.unallocatedAmount ?? 0) > 0 && (
                       <div className="text-[10px] text-emerald-700">
-                        → Credit: {formatCurrencyCompact(p.unallocatedAmount)}
+                        Added to wallet {formatCurrencyCompact(p.unallocatedAmount)}
                       </div>
                     )}
                     {p.isRefund && (
@@ -891,11 +902,15 @@ function TransactionsTab({ payments }: { payments: CompletedPayment[] }) {
                       </Badge>
                     )}
                   </TableCell>
+                  {/* A refund is money going out: minus and red, not a payment received. */}
                   <TableCell
-                    className="text-right text-sm font-medium tabular-nums text-emerald-600"
+                    className={`text-right text-sm font-medium tabular-nums ${
+                      p.isRefund ? 'text-red-500' : 'text-emerald-600'
+                    }`}
                     title={formatCurrency(p.amount)}
                   >
-                    +{formatCurrencyCompact(p.amount)}
+                    {p.isRefund ? '−' : '+'}
+                    {formatCurrencyCompact(p.isRefund ? Math.abs(p.amount) : p.amount)}
                   </TableCell>
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     <DropdownMenu>
@@ -961,6 +976,8 @@ function PaymentPlansTab({
   const [receiveFor, setReceiveFor] = useState<{ planId: string } | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; label: string } | null>(null)
   const [archiveTarget, setArchiveTarget] = useState<{ id: string; label: string } | null>(null)
+  // Archiving and deleting a plan both need payments:delete on the server (`payment-plans.ts`).
+  const canDeletePlans = useCan('payments', 'delete')
   /** Plan whose detail card is open in the row-click dialog. */
   const [detailPlan, setDetailPlan] = useState<any | null>(null)
 
@@ -1155,28 +1172,32 @@ function PaymentPlansTab({
                               Cancel plan
                             </DropdownMenuItem>
                           )}
-                          <DropdownMenuItem
-                            className="text-destructive focus:text-destructive"
-                            onSelect={() =>
-                              setArchiveTarget({
-                                id: plan.id,
-                                label: plan.planNumber ?? `${plan.type} plan`,
-                              })
-                            }
-                          >
-                            <Archive className="mr-2 h-4 w-4" /> Archive plan…
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            className="text-destructive focus:text-destructive"
-                            onSelect={() =>
-                              setDeleteTarget({
-                                id: plan.id,
-                                label: plan.planNumber ?? `${plan.type} plan`,
-                              })
-                            }
-                          >
-                            Delete plan…
-                          </DropdownMenuItem>
+                          {canDeletePlans && (
+                            <>
+                              <DropdownMenuItem
+                                className="text-destructive focus:text-destructive"
+                                onSelect={() =>
+                                  setArchiveTarget({
+                                    id: plan.id,
+                                    label: plan.planNumber ?? `${plan.type} plan`,
+                                  })
+                                }
+                              >
+                                <Archive className="mr-2 h-4 w-4" /> Archive plan…
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                className="text-destructive focus:text-destructive"
+                                onSelect={() =>
+                                  setDeleteTarget({
+                                    id: plan.id,
+                                    label: plan.planNumber ?? `${plan.type} plan`,
+                                  })
+                                }
+                              >
+                                Delete plan…
+                              </DropdownMenuItem>
+                            </>
+                          )}
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </TableCell>

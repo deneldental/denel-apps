@@ -18,6 +18,13 @@ vi.mock('@/lib/actions/worklist', () => ({
 }))
 vi.mock('@/lib/actions/appointments', () => ({ updateAppointment: vi.fn() }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+// The appointment types the clinic has set up (the lens writes a visit's type as the clinic did).
+const lookup = vi.hoisted(() => ({
+  rows: [] as Array<{ name: string; displayName: string | null }>,
+}))
+vi.mock('@/shared/hooks/use-lookup', () => ({
+  useLookup: () => ({ rows: lookup.rows, isLoading: false, error: null }),
+}))
 // Neighbouring sheets are not under test.
 vi.mock('@/features/activity/components/create-estimate-sheet', () => ({
   CreateEstimateSheet: () => null,
@@ -148,5 +155,153 @@ describe('Doctor day-sheet → View Treatment Plan (D4)', () => {
     await waitFor(() =>
       expect(vi.mocked(getDoctorWorklist).mock.calls.length).toBeGreaterThan(before)
     )
+  })
+})
+
+// Task 8.8 (P2-24): a completed visit stays on the doctor's day-sheet, in a read-only Done section after
+// the visits still to do. Done rows can be looked at (the estimate, the plan) but nothing on them changes
+// the visit: no Cancel, no Create estimate, no Skip, no "Note pending" (that badge never clears for a
+// finished visit until P2-28 is fixed).
+describe('Doctor day-sheet → the Done section (P2-24)', () => {
+  afterEach(() => {
+    lookup.rows = []
+  })
+
+  const todo = {
+    ...visit,
+    appointmentId: 'a-todo',
+    patientId: 'p-todo',
+    patientName: 'Kofi Todo',
+    status: 'checked_in',
+    estimateStatus: 'awaiting_estimate',
+    estimateInvoiceId: null,
+    estimateTotal: null,
+    estimateInvoiceStatus: null,
+    treatmentPlanId: null,
+    hasPendingNote: true,
+  }
+  const done = {
+    ...todo,
+    appointmentId: 'a-done',
+    patientId: 'p-done',
+    patientName: 'Ama Done',
+    status: 'completed',
+  }
+  /** A finished visit that was estimated and has a plan: the two read-only views stay. */
+  const doneWithPlan = {
+    ...visit,
+    appointmentId: 'a-plan',
+    patientId: 'p-plan',
+    patientName: 'Esi Planned',
+    status: 'completed',
+    hasPendingNote: true,
+  }
+
+  async function renderVisits(visits: Array<Record<string, unknown>>) {
+    vi.mocked(getDoctorWorklist).mockResolvedValue({
+      success: true,
+      data: { date: '2026-10-26', visits, unlinked: false },
+    } as never)
+    renderWithRouter(<DoctorLens date="2026-10-26" />)
+    await screen.findByText(visits[0].patientName as string)
+  }
+  const rowOf = (name: string) =>
+    screen.getByRole('link', { name }).closest('.shadow-sm') as HTMLElement
+
+  it('a completed visit is under Done with no Cancel or Create estimate', async () => {
+    await renderVisits([done, todo])
+
+    expect(screen.getByText('Done (1)')).toBeInTheDocument()
+    const doneRow = rowOf('Ama Done')
+    for (const name of [/^cancel$/i, /create estimate/i, /^skip$/i, /create treatment plan/i]) {
+      expect(within(doneRow).queryByRole('button', { name }), String(name)).not.toBeInTheDocument()
+    }
+    expect(within(doneRow).queryByText('Note pending')).not.toBeInTheDocument()
+    expect(within(doneRow).getByText('Completed')).toBeInTheDocument()
+    // The visit still to do keeps all of them.
+    const todoRow = rowOf('Kofi Todo')
+    expect(within(todoRow).getByRole('button', { name: /^cancel$/i })).toBeInTheDocument()
+    expect(within(todoRow).getByRole('button', { name: /create estimate/i })).toBeInTheDocument()
+    expect(within(todoRow).getByRole('button', { name: /^skip$/i })).toBeInTheDocument()
+    expect(within(todoRow).getByText('Note pending')).toBeInTheDocument()
+  })
+
+  it('lists the visits to do first and Done after them, and the header counts them apart', async () => {
+    await renderVisits([done, todo])
+
+    expect(screen.getByText(/1 visit · 1 done/)).toBeInTheDocument()
+    // Only the visit still to do is "awaiting an estimate".
+    expect(screen.getByText('1 awaiting estimate')).toBeInTheDocument()
+    const heading = screen.getByText('Done (1)')
+    expect(
+      screen.getByText('Kofi Todo').compareDocumentPosition(heading) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+    expect(
+      heading.compareDocumentPosition(screen.getByText('Ama Done')) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+  })
+
+  it('a Done visit never counts as awaiting an estimate, even if it was never made', async () => {
+    await renderVisits([done])
+
+    expect(screen.getByText(/0 visits · 1 done/)).toBeInTheDocument()
+    expect(screen.queryByText(/awaiting estimate/)).not.toBeInTheDocument()
+  })
+
+  it('a Done row keeps the read-only views of its estimate and its plan', async () => {
+    await renderVisits([doneWithPlan])
+
+    const row = rowOf('Esi Planned')
+    expect(within(row).getByRole('button', { name: /view estimate/i })).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: /view treatment plan/i })).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: /^cancel$/i })).not.toBeInTheDocument()
+  })
+
+  it('a Done row with an issued estimate and no plan yet offers no Create treatment plan', async () => {
+    // The same estimate on a visit still to do offers it; on a finished visit nothing changes the visit.
+    const noPlan = { ...visit, treatmentPlanId: null, hasPendingNote: false }
+    await renderVisits([
+      { ...noPlan, appointmentId: 'a-active', patientId: 'p-active', patientName: 'Kojo Active' },
+      {
+        ...noPlan,
+        appointmentId: 'a-unplanned',
+        patientId: 'p-unplanned',
+        patientName: 'Yaw Unplanned',
+        status: 'completed',
+      },
+    ])
+
+    expect(
+      within(rowOf('Kojo Active')).getByRole('button', { name: /create treatment plan/i })
+    ).toBeInTheDocument()
+    const doneRow = rowOf('Yaw Unplanned')
+    expect(
+      within(doneRow).queryByRole('button', { name: /create treatment plan/i })
+    ).not.toBeInTheDocument()
+    expect(within(doneRow).getByRole('button', { name: /view estimate/i })).toBeInTheDocument()
+  })
+
+  it('says only the count when nothing is done', async () => {
+    await renderVisits([todo])
+
+    expect(screen.getByText(/1 visit\b/)).toBeInTheDocument()
+    expect(screen.queryByText(/done/i)).not.toBeInTheDocument()
+  })
+
+  it("shows a visit's type as the clinic wrote it, not the stored name", async () => {
+    lookup.rows = [{ name: 'check_up', displayName: 'Check-up' }]
+    await renderVisits([{ ...todo, type: 'check_up' }])
+
+    expect(rowOf('Kofi Todo')).toHaveTextContent('Check-up')
+    expect(rowOf('Kofi Todo')).not.toHaveTextContent('check_up')
+  })
+
+  it('a type the clinic has no row for is still made readable', async () => {
+    await renderVisits([{ ...todo, type: 'teeth_whitening' }])
+
+    expect(rowOf('Kofi Todo')).toHaveTextContent('Teeth whitening')
+    expect(rowOf('Kofi Todo')).not.toHaveTextContent('teeth_whitening')
   })
 })

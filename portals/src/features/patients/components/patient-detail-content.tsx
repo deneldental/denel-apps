@@ -207,7 +207,7 @@ export function PatientDetailContent({
                 <>
                   <TabsTrigger value="ledger">Ledger</TabsTrigger>
                   <TabsTrigger value="statements">Statements</TabsTrigger>
-                  {isAdmin && <TabsTrigger value="pwa">PWA Access</TabsTrigger>}
+                  {isAdmin && <TabsTrigger value="pwa">Patient app</TabsTrigger>}
                 </>
               )}
             </TabsList>

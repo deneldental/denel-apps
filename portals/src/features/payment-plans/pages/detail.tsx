@@ -4,6 +4,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { PaymentPlanDetailsContent } from '@/features/payment-plans/components/payment-plan-details-content'
 import { ScheduleItemsTable } from '@/features/payment-plans/components/schedule-items-table'
 import { getPaymentPlanDetails } from '@/lib/actions/payment-plans'
+import { isForbiddenError } from '@/lib/api-client'
 import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { EmptyState } from '@/shared/components/empty-state'
@@ -11,7 +12,6 @@ import { Skeleton } from '@/shared/components/ui/skeleton'
 
 /** What the API says for a plan that is not there (404) or an id that is not one (400). */
 const NOT_FOUND = /not found|invalid payment plan id|\(404\)/i
-const FORBIDDEN = /^unauthorized$/i
 
 export default function PaymentPlanPage() {
   const { id } = useParams<{ id: string }>()
@@ -53,7 +53,9 @@ export default function PaymentPlanPage() {
   if (planQuery.isError || !plan) {
     const message = planQuery.error?.message ?? ''
     const backToPayments = { label: 'Back to payments', onClick: () => navigate('/payments') }
-    if (FORBIDDEN.test(message)) {
+    // A plain refusal (403): the client's permission sentence, or a bare word shaped the old way. The query
+    // keeps only the message, so this is the one place the page may ask the text what it is.
+    if (isForbiddenError(message)) {
       return (
         <EmptyState
           icon={Lock}

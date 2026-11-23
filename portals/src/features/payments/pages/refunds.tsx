@@ -79,7 +79,7 @@ export default function RefundsPage() {
   )
 }
 
-// ── Tab 1: Deposit refunds (cash back from unallocated credit) ───────────────
+// ── Tab 1: Deposit refunds (money back from the patient's wallet credit) ──────
 
 function DepositRefundsTab() {
   const { data, loading, error, refresh } =
@@ -100,8 +100,8 @@ function DepositRefundsTab() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
-        Patients with unallocated credit (2200 Patient Deposits) who can receive a cash refund.
-        Refunds post DR Patient Deposits / CR cash and reduce the patient&apos;s wallet.
+        Patients with credit that can be refunded. A refund pays the money back to the patient and
+        lowers their wallet by the same amount.
       </p>
 
       <Input
@@ -130,7 +130,7 @@ function DepositRefundsTab() {
             <TableRow>
               <TableHead>Patient</TableHead>
               <TableHead>Code</TableHead>
-              <TableHead className="text-right">Credit balance</TableHead>
+              <TableHead className="text-right">Refundable credit</TableHead>
               <TableHead className="w-32" />
             </TableRow>
           </TableHeader>
@@ -143,6 +143,12 @@ function DepositRefundsTab() {
                 </TableCell>
                 <TableCell className="text-right font-mono">
                   <Badge variant="secondary">{formatCurrency(r.depositBalance)}</Badge>
+                  {(r.heldBack ?? 0) > 0 && (
+                    <p className="mt-1 font-sans text-xs text-muted-foreground">
+                      {formatCurrency(r.heldBack ?? 0)} held back: an insurance claim the insurer
+                      has not paid yet
+                    </p>
+                  )}
                 </TableCell>
                 <TableCell>
                   <Button size="sm" onClick={() => setTarget(r)}>
@@ -204,9 +210,10 @@ function PaymentReversalsTab() {
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
         Posted patient payments. Reversing one posts a reversing journal entry, rolls back the
-        invoice balance(s) it settled and any wallet credit it created, and flips the payment to{' '}
-        <strong>reversed</strong>. Use this when a payment was recorded in error — not to reduce
-        what a patient owes (issue a credit note for that).
+        invoice balance(s) it settled, and flips the payment to <strong>reversed</strong>. A payment
+        made from the patient’s credit gives that credit back; any other payment also takes back the
+        credit it created. Use this when a payment was recorded in error — not to reduce what a
+        patient owes (issue a credit note for that).
       </p>
 
       <Input

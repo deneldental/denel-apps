@@ -1,7 +1,13 @@
-import { desc, eq } from 'drizzle-orm'
+import { and, count, desc, inArray, isNotNull, ne } from 'drizzle-orm'
 import { Hono } from 'hono'
+import { env } from '../config/env'
 import { getDb } from '../db'
 import { emailMessages, patients } from '../db/schema'
+import {
+  contactablePatientsWhere,
+  EVERYONE_LEFT_OUT_MESSAGE,
+  filterContactable,
+} from '../lib/comms-consent'
 import { recordCommsCost } from '../lib/comms-cost'
 import { sendEmail } from '../lib/email'
 import { logError } from '../lib/logger'
@@ -84,18 +90,30 @@ emailApp.post('/send', async (c) => {
     }
   }
 
+  // The same rule as the text door (Task 8.12): a patient who asked not to be contacted, or is
+  // archived, is left out of an e-mail the caller addressed to them, whatever the caller sends. A
+  // recipient with no patientId (an ad-hoc address) is kept, and an address is not matched against
+  // phone numbers. This comes AFTER every check above, so the gateway probe the portal posts
+  // (`{ recipients: [] }`) answers as it always did; when the read fails nothing is sent.
+  const db = getDb(env.DATABASE_URL)
+  const recipients = await filterContactable(db, body.recipients)
+  const skippedDoNotContact = body.recipients.length - recipients.length
+  if (recipients.length === 0) {
+    return c.json({ success: false, error: EVERYONE_LEFT_OUT_MESSAGE, skippedDoNotContact }, 400)
+  }
+
   const result = await sendEmail(
     { RESEND_API_KEY: process.env.RESEND_API_KEY, DATABASE_URL: process.env.DATABASE_URL! },
-    body.recipients,
+    recipients,
     body.from,
     body.type ?? 'custom',
     user.id
   )
 
   // §13.5 — book the send cost (best-effort, on accepted emails only).
-  await bookEmailCost(getDb(process.env.DATABASE_URL!), result.sent, user.id)
+  await bookEmailCost(db, result.sent, user.id)
 
-  return c.json(result, result.success ? 200 : 207)
+  return c.json({ ...result, skippedDoNotContact }, result.success ? 200 : 207)
 })
 
 // ── POST /api/email/send-bulk ─────────────────────────────────────────────────
@@ -123,23 +141,14 @@ emailApp.post('/send-bulk', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
 
-  let targetPatients
-  if (patientIds?.length) {
-    targetPatients = await db
-      .select({ id: patients.id, email: patients.email, name: patients.name })
-      .from(patients)
-      .where(eq(patients.id, patientIds[0])) // drizzle inArray workaround below
-    // Use inArray for full list
-    const { inArray } = await import('drizzle-orm')
-    targetPatients = await db
-      .select({ id: patients.id, email: patients.email, name: patients.name })
-      .from(patients)
-      .where(inArray(patients.id, patientIds))
-  } else {
-    targetPatients = await db
-      .select({ id: patients.id, email: patients.email, name: patients.name })
-      .from(patients)
-  }
+  // Every patient with an address, or the ids the caller listed, who may be e-mailed at all: not
+  // opted out and not archived (Task 8.12: the one condition `contactablePatientsWhere()`), asked
+  // of the database, not worked out over every patient in code.
+  const listed = patientIds?.length ? inArray(patients.id, patientIds) : undefined
+  const targetPatients = await db
+    .select({ id: patients.id, email: patients.email, name: patients.name })
+    .from(patients)
+    .where(and(listed, contactablePatientsWhere()))
 
   const recipients = targetPatients
     .filter((p) => !!p.email)
@@ -150,8 +159,22 @@ emailApp.post('/send-bulk', async (c) => {
       patientId: p.id,
     }))
 
+  // How many patients with an address the condition left out: all of them in the same scope, less
+  // the ones being e-mailed (a patient with no address was never in the audience).
+  const [withAddress] = await db
+    .select({ total: count() })
+    .from(patients)
+    .where(and(listed, isNotNull(patients.email), ne(patients.email, '')))
+  const skippedDoNotContact = Math.max(0, (withAddress?.total ?? 0) - recipients.length)
+
   if (!recipients.length) {
-    return c.json({ success: false, error: 'No patients with email addresses found' }, 400)
+    // Nobody to e-mail: either no patient has an address, or every one who has one is left out.
+    return skippedDoNotContact > 0
+      ? c.json({ success: false, error: EVERYONE_LEFT_OUT_MESSAGE, skippedDoNotContact }, 400)
+      : c.json(
+          { success: false, error: 'No patients with email addresses found', skippedDoNotContact },
+          400
+        )
   }
 
   const result = await sendEmail(
@@ -165,7 +188,10 @@ emailApp.post('/send-bulk', async (c) => {
   // §13.5 — book the send cost (best-effort, on accepted emails only).
   await bookEmailCost(db, result.sent, user.id)
 
-  return c.json({ ...result, total: recipients.length }, result.success ? 200 : 207)
+  return c.json(
+    { ...result, total: recipients.length, skippedDoNotContact },
+    result.success ? 200 : 207
+  )
 })
 
 export { emailApp }

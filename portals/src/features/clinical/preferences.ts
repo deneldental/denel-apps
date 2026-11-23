@@ -8,6 +8,17 @@ import { isToothNotation, type ToothNotation } from '@denel/utils'
 export const CHARTING_KEY = 'clinical:charting_preferences'
 export const PERIO_KEY = 'clinical:perio_thresholds'
 
+/**
+ * The spelling the `react-odontogram` library takes (its `notation` prop) for each notation the
+ * clinic can choose. The library labels its teeth with it; what its `onChange` reports (`notations.fdi`)
+ * and the ids it colours (`teeth-46`) are FDI whatever it is given.
+ */
+export const ODONTOGRAM_NOTATION: Record<ToothNotation, 'FDI' | 'Universal' | 'Palmer'> = {
+  fdi: 'FDI',
+  universal: 'Universal',
+  palmer: 'Palmer',
+}
+
 export interface ChartingPreferences {
   notationSystem: ToothNotation
   /** Stored for when primary dentition charting exists; nothing reads it yet. */

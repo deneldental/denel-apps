@@ -6,6 +6,7 @@
  * - Secure share links (WhatsApp-delivered, 6-digit code verification)
  */
 
+import { clinicDate } from '@denel/utils'
 import { and, asc, count, desc, eq, gte, ilike, inArray, lte } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { env } from '../config/env'
@@ -380,7 +381,7 @@ xraysApp.post('/share', async (c) => {
       shareUrl,
       accessCode,
       expiresAt: link.expiresAt,
-      preformattedMessage: `Dr. ${body.recipientName}, Denel Dental Clinic has shared X-ray images with you.\nLink: ${shareUrl}\nAccess code: ${accessCode}\nLink expires: ${expiresAt.toLocaleDateString()}\nIf you did not expect this, please contact the clinic.`,
+      preformattedMessage: `Dr. ${body.recipientName}, Denel Dental Clinic has shared X-ray images with you.\nLink: ${shareUrl}\nAccess code: ${accessCode}\nLink expires: ${clinicDate(expiresAt)}\nIf you did not expect this, please contact the clinic.`,
     },
   })
 })
@@ -427,6 +428,9 @@ xraysApp.patch('/share-links/:id/revoke', async (c) => {
 // ═════════════════════════════════════════════════════════════════════════════
 
 xraysApp.get('/public/share/:token', async (c) => {
+  // The answer belongs to whoever holds the link (the patient's first name, whose X-rays are shared): no
+  // browser or proxy keeps a copy, on any answer below (final-fix V-17).
+  c.header('Cache-Control', 'no-store')
   const token = c.req.param('token')
   const db = getDb(env.DATABASE_URL)
 

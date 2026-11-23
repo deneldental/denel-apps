@@ -66,7 +66,7 @@ export default function LoginPage() {
 
         {/* role=alert so a failed sign-in is announced, not just shown. */}
         {error && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-sm text-destructive-text">
             {error}
           </p>
         )}

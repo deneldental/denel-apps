@@ -100,13 +100,18 @@ export function PlanPaymentSheet({
   const resolvingPlan = !!patientId && planQuery.isLoading
 
   const isDirty = !presetPatientId && !!patientId
+  // Patient (and plan) resolved: Receive Payment takes the place of this sheet (below) and guards the
+  // payment itself, receipt included. A picked patient is unsaved work only while the picker is what
+  // is on screen; counted after the hand-over, it made the browser ask about a payment already taken.
+  const handedOver = !!patientId && !!plan
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open: open && !handedOver,
     isDirty,
     onClose: () => onOpenChange(false),
   })
 
   // Patient (and plan) resolved — hand off to the real payment form.
-  if (patientId && plan) {
+  if (handedOver) {
     return (
       <ReceivePaymentDialog
         open={open}

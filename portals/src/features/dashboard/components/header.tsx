@@ -16,9 +16,12 @@ import { UserMenu, type UserMenuUser } from '@/shared/components/user-menu'
 export function Header({
   user,
   toggleSidebar,
+  signedIn = true,
 }: {
   user: UserMenuUser | null
   toggleSidebar: () => void
+  /** Passed on to the mobile drawer; see `MobileNav`. */
+  signedIn?: boolean
 }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   // sessionStorage is synchronous, so this reads correctly on first render —
@@ -53,7 +56,7 @@ export function Header({
           <SheetHeader>
             <SheetTitle className="sr-only">Navigation Menu</SheetTitle>
           </SheetHeader>
-          <MobileNav onNavigate={() => setMobileNavOpen(false)} />
+          <MobileNav signedIn={signedIn} onNavigate={() => setMobileNavOpen(false)} />
         </SheetContent>
       </Sheet>
       <div className="w-full flex-1 flex items-center gap-4">

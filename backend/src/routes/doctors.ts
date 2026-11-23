@@ -3,6 +3,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { getDb } from '../db'
 import { doctors, doctorUnavailability, specialists } from '../db/schema'
+import { withDoctorTitle } from '../lib/doctor-name'
 import { doctorRowSpecialty, specialtyLabels } from '../lib/doctor-specialty'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
@@ -87,8 +88,7 @@ doctorsApp.get('/', async (c) => {
     for (const s of allSpecialists) {
       const d = bySpecialistId.get(s.id)
       if (!d) continue
-      const name = s.name || 'Unknown Doctor'
-      const prefixedName = name.startsWith('Dr. ') || name.startsWith('Dr ') ? name : `Dr. ${name}`
+      const prefixedName = withDoctorTitle(s.name || 'Unknown Doctor')
       // Prefer the linked user's contact info when present (always fresh,
       // edited via HR > Doctors). Fall back to the specialist's own fields.
       const userObj = s.user

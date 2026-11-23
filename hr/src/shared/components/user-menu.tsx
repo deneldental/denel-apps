@@ -9,22 +9,13 @@ import {
   DropdownMenuTrigger,
 } from '@denel/ui'
 import { cn } from '@denel/utils'
-import { ChevronDown, Loader2, LogOut } from 'lucide-react'
+import { ChevronDown, Loader2, LogOut, UserRound } from 'lucide-react'
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import type { User } from '@/lib/auth'
 import { useAuth } from '@/lib/auth'
 import { resetHrScopeAccess } from '@/lib/hr-scope-check'
-
-/** "external_trainer" → "External Trainer" */
-function formatRoleLabel(raw: string | null | undefined): string {
-  if (!raw) return 'No role'
-  return raw
-    .split(/[_\-\s]+/)
-    .filter(Boolean)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
-    .join(' ')
-}
+import { roleLabel } from '@/lib/modules'
 
 function initialsOf(name: string): string {
   return name
@@ -44,19 +35,20 @@ function initialsOf(name: string): string {
 export function UserMenu({ user, className }: { user: User | null; className?: string }) {
   const { signOut } = useAuth()
   const navigate = useNavigate()
-  const [isLoggingOut, setIsLoggingOut] = useState(false)
+  const [isSigningOut, setIsSigningOut] = useState(false)
 
   const fullName = user?.name || 'User'
-  const roleName = formatRoleLabel(user?.roleId || user?.role)
+  const roleName = roleLabel(user?.roleId || user?.role)
 
-  const handleLogout = async () => {
-    setIsLoggingOut(true)
+  // One word for it everywhere (UX-20): the menu item, My profile and the Sessions tab all say "sign out".
+  const handleSignOut = async () => {
+    setIsSigningOut(true)
     try {
       resetHrScopeAccess()
       await signOut()
       navigate('/auth/login', { replace: true })
     } finally {
-      setIsLoggingOut(false)
+      setIsSigningOut(false)
     }
   }
 
@@ -122,16 +114,27 @@ export function UserMenu({ user, className }: { user: User | null; className?: s
           </div>
         </div>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={handleLogout} disabled={isLoggingOut} className="cursor-pointer">
-          {isLoggingOut ? (
+        {/* P1-04 — every HR-app role's own page. */}
+        <DropdownMenuItem asChild className="cursor-pointer">
+          <Link to="/profile">
+            <UserRound className="mr-2 h-4 w-4" />
+            My profile
+          </Link>
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onClick={handleSignOut}
+          disabled={isSigningOut}
+          className="cursor-pointer"
+        >
+          {isSigningOut ? (
             <>
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              Logging out...
+              Signing out…
             </>
           ) : (
             <>
               <LogOut className="mr-2 h-4 w-4" />
-              Logout
+              Sign out
             </>
           )}
         </DropdownMenuItem>

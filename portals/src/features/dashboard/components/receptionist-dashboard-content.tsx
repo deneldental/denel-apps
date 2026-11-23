@@ -18,7 +18,9 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { AddAppointmentSheet } from '@/features/appointments/components/add-appointment-sheet'
 import { ActionItemsCard } from '@/features/dashboard/components/action-items-card'
+import { NotAvailable } from '@/features/dashboard/components/not-available'
 import { ReportDetailSheet } from '@/features/dashboard/components/report-detail-sheet'
+import { UpcomingAppointmentsCard } from '@/features/dashboard/components/upcoming-appointments-card'
 import type {
   ActionItemsData,
   AlertsPayload,
@@ -47,7 +49,8 @@ import { formatCompactCurrency, formatCurrency } from '@/shared/utils/currency'
 const SHOW_MONEY_STORAGE_KEY = 'denel.receptionist_dashboard.showMoney'
 
 interface ReceptionistDashboardContentProps {
-  stats: ReceptionistStats
+  /** `null` when the figures could not be read: the four cards say so instead of showing zeros. */
+  stats: ReceptionistStats | null
   upcomingAppointments: AppointmentRow[]
   lowStockItems: LowStockItem[]
   birthdaysAndFollowups: AlertsPayload
@@ -153,7 +156,7 @@ export function ReceptionistDashboardContent({
             <div className="space-y-2">
               <p className="text-sm font-medium text-blue-700 dark:text-blue-400">Total Patients</p>
               <p className="text-3xl font-bold text-blue-900 dark:text-blue-100">
-                {stats.totalPatients}
+                {stats ? stats.totalPatients : <NotAvailable />}
               </p>
               <p className="text-xs font-medium text-blue-800 dark:text-blue-300">
                 All registered patients
@@ -173,7 +176,13 @@ export function ReceptionistDashboardContent({
                 Today&apos;s Expenses
               </p>
               <p className="text-3xl font-bold text-orange-900 dark:text-orange-100">
-                {showMoney ? formatCompactCurrency(stats.todayExpenses) : '••••'}
+                {!stats ? (
+                  <NotAvailable />
+                ) : showMoney ? (
+                  formatCompactCurrency(stats.todayExpenses)
+                ) : (
+                  '••••'
+                )}
               </p>
               <p className="text-xs font-medium text-orange-800 dark:text-orange-300">Today</p>
             </div>
@@ -189,7 +198,13 @@ export function ReceptionistDashboardContent({
                 Today&apos;s Payments
               </p>
               <p className="text-3xl font-bold text-green-900 dark:text-green-100">
-                {showMoney ? formatCompactCurrency(stats.todayPayments) : '••••'}
+                {!stats ? (
+                  <NotAvailable />
+                ) : showMoney ? (
+                  formatCompactCurrency(stats.todayPayments)
+                ) : (
+                  '••••'
+                )}
               </p>
               <p className="text-xs font-medium text-green-800 dark:text-green-300">Today</p>
             </div>
@@ -205,8 +220,14 @@ export function ReceptionistDashboardContent({
                 Today&apos;s Appointments
               </p>
               <p className="text-3xl font-bold text-purple-900 dark:text-purple-100">
-                {stats.todayCheckedIn}{' '}
-                <span className="text-xl text-purple-500">/ {stats.todayBooked}</span>
+                {stats ? (
+                  <>
+                    {stats.todayCheckedIn}{' '}
+                    <span className="text-xl text-purple-500">/ {stats.todayBooked}</span>
+                  </>
+                ) : (
+                  <NotAvailable />
+                )}
               </p>
               <p className="text-xs font-medium text-purple-800 dark:text-purple-300">Today</p>
             </div>
@@ -300,6 +321,16 @@ export function ReceptionistDashboardContent({
 
       {/* Content Sections */}
       <div className="grid gap-4 md:grid-cols-2">
+        {/* Upcoming appointments: the next five visits of every doctor, the doctor's own card (P2-104) */}
+        <UpcomingAppointmentsCard
+          className="md:col-span-2"
+          appointments={upcomingAppointments}
+          title="Upcoming appointments"
+          description="The next five visits, for every doctor"
+          emptyText="No upcoming appointments."
+          showDoctor
+        />
+
         {/* Recent Reports */}
         <Card>
           <CardHeader>

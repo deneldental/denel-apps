@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm'
+import { and, desc, eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { getDb } from '../db'
@@ -7,6 +7,7 @@ import {
   accounts,
   expenseCategories,
   expenses,
+  labCases,
   serviceProviders,
   staff,
 } from '../db/schema'
@@ -16,6 +17,10 @@ import {
   ensureExpensePosted,
   expenseIsPosted,
   getUnpostedExpenses,
+  isLabWorkCategory,
+  labBillRefusal,
+  payOutMethodRefusal,
+  payOutMethodSlug,
   resolveExpenseAccountId,
   reverseExpenseGL,
 } from '../lib/expense-service'
@@ -452,6 +457,79 @@ async function applyPettyCashFields(db: ReturnType<typeof getDb>, data: any) {
   }
 }
 
+/** A request an expense route refuses before it writes anything: the sentence and a code a screen can decide on. */
+type ExpenseRefusal = { error: string; code: 'NOT_A_PAY_OUT_METHOD' | 'LAB_BILL_USE_DAILY_REPORT' }
+
+/**
+ * What a request may not put on an expense (Task 8.11), or null when it is fine.
+ *
+ *  - A method money cannot leave by (`wallet`, `insurance`): `normalizeMethod` files an unknown method
+ *    under Cash, so the expense would post as cash that never left the till (P2-42).
+ *  - The `lab_work` category: a lab bill is paid from the daily report, which books it once and clears
+ *    the case; typed here it would expense the cost a second time (P2-65, the controller's ruling).
+ *
+ * `before` is the stored expense of an UPDATE. Only what the request CHANGES is judged: the edit form
+ * sends back what it loaded, so an old row that already says `wallet`, or the expense the Record
+ * button made in `lab_work`, stays editable for everything else. A value in other capitals or spaces
+ * is the same value (`payOutMethodSlug`, `isLabWorkCategory`).
+ */
+function expenseRefusal(
+  next: { paymentMethod?: unknown; category?: unknown },
+  before?: { paymentMethod: string | null; category: string | null }
+): ExpenseRefusal | null {
+  if (typeof next.paymentMethod === 'string') {
+    const refusal = payOutMethodRefusal(next.paymentMethod)
+    const unchanged =
+      before !== undefined &&
+      payOutMethodSlug(next.paymentMethod) === payOutMethodSlug(before.paymentMethod)
+    if (refusal && !unchanged) return { error: refusal, code: 'NOT_A_PAY_OUT_METHOD' }
+  }
+  if (typeof next.category === 'string') {
+    const refusal = labBillRefusal(next.category)
+    const unchanged = before !== undefined && isLabWorkCategory(before.category)
+    if (refusal && !unchanged) return { error: refusal, code: 'LAB_BILL_USE_DAILY_REPORT' }
+  }
+  return null
+}
+
+/**
+ * The keys a caller may put on a NEW expense (final review R4-1). The row is built from these, never from
+ * the raw body: a caller holding `expenses:create` (the receptionist) could otherwise set the columns that
+ * belong to the server — `dailyReportId` (the M5.6 lock and the report's frozen total are keyed on it),
+ * `createdById`, `confirmedById` / `confirmedAt` / `confirmationNote` / `confirmationProofUrl`, `paidAt`,
+ * `deferred*`, `linkedEntity*`, `createdAt`, `id` — and the audit row stored the forged body.
+ *
+ * They are the keys the Add expense sheet and its CSV import send (the fields of `updateExpenseSchema`
+ * below, less `status`) plus `pettyRefId`, the recipient a petty-cash category asks for (the server
+ * snapshots the name and contact from it). Anything else is dropped without a word: a tab that is a
+ * release behind may send one.
+ */
+const NEW_EXPENSE_FIELDS = [
+  'category',
+  'amount',
+  'date',
+  'description',
+  'paidTo',
+  'paymentMethod',
+  'attachmentUrl',
+  'pettyRefId',
+] as const
+
+// biome-ignore lint/suspicious/noExplicitAny: expense insert payload is a loose object
+function newExpenseFrom(body: any, userId: string): any {
+  const data: Record<string, unknown> = {}
+  if (body && typeof body === 'object') {
+    for (const key of NEW_EXPENSE_FIELDS) {
+      if (body[key] !== undefined) data[key] = body[key]
+    }
+  }
+  // The author is the caller, whatever the body says. A new expense is `paid` (no screen sends another
+  // status): any other would hide it from both posting and the unposted list.
+  data.createdById = userId
+  data.status = 'paid'
+  return data
+}
+
 expensesApp.post('/', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -460,8 +538,16 @@ expensesApp.post('/', async (c) => {
     return c.json({ error: 'Unauthorized' }, 403)
 
   try {
-    const data = await c.req.json()
+    const body = await c.req.json()
+    // The body is read raw (no schema), so the rule is asked here, before anything is written. The
+    // Expenses page's CSV import posts its rows one at a time through this route: a refused row is
+    // left out and the screen is told why.
+    const refusal = expenseRefusal({ paymentMethod: body?.paymentMethod, category: body?.category })
+    if (refusal) return c.json(refusal, 400)
     const db = getDb(process.env.DATABASE_URL!)
+
+    // What is stored is built from an allow-list, not from the body (see `NEW_EXPENSE_FIELDS`).
+    const data = newExpenseFrom(body, user.id)
 
     if (data.amount != null && Number(data.amount) < 0) {
       return c.json({ error: 'Amount cannot be negative.' }, 400)
@@ -472,9 +558,6 @@ expensesApp.post('/', async (c) => {
     if (data.amount != null && !Number.isInteger(Number(data.amount))) {
       return c.json({ error: 'Amount must be a whole number of pesewas (cents).' }, 400)
     }
-    // Never let a NULL status slip past the 'paid' default (it would hide the
-    // expense from both posting and the unposted list).
-    if (data.status == null) data.status = 'paid'
 
     // Ensure date is a Date object for Drizzle. The POST body is still read raw,
     // so unlike the PATCH it has had no z.coerce.date() applied.
@@ -603,6 +686,10 @@ expensesApp.patch('/:id', async (c) => {
       })
       return c.json({ error: 'Expense is locked — attached to a submitted daily report' }, 403)
     }
+
+    // Only what this request changes is judged (see `expenseRefusal`).
+    const refusal = expenseRefusal(data, existing)
+    if (refusal) return c.json(refusal, 400)
 
     // Phase 4: a posted expense's money fields are immutable (standard accounting).
     // Non-money edits (description, attachment, paidTo) stay allowed.
@@ -741,7 +828,21 @@ expensesApp.delete('/:id', async (c) => {
       }
     }
 
-    await db.delete(expenses).where(eq(expenses.id, id))
+    // The row and a lab case's link to it go together. A lab payment deleted here must give the case
+    // back: `lab_cases.externalExpenseId` is the case's only "paid" signal (no foreign key), and left
+    // pointing at nothing it hides the case from the lab bills to pay and refuses it as "already
+    // cleared" while 2150 shows the debt again. The booking (costBookedAt / costBookedAmount) stays, so
+    // the next payment trues it up as usual. No separate lock call: the `UPDATE` takes the case's row
+    // lock itself, and the delete follows it in the same transaction.
+    await db.transaction(async (tx) => {
+      if (expense.linkedEntityType === 'lab_case' && expense.linkedEntityId) {
+        await tx
+          .update(labCases)
+          .set({ externalExpenseId: null, updatedAt: new Date() })
+          .where(and(eq(labCases.id, expense.linkedEntityId), eq(labCases.externalExpenseId, id)))
+      }
+      await tx.delete(expenses).where(eq(expenses.id, id))
+    })
 
     // Keep the daily report's cached total in sync (parity with edit).
     if (expense.dailyReportId) {

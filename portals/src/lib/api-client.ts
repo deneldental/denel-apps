@@ -55,6 +55,15 @@ export type ApiResponse<T = unknown> = {
   success: boolean
   smsError?: string
   smsSent?: boolean
+  /** A booking's text is still being sent when the server stopped waiting: not a failure. */
+  smsPending?: boolean
+  /**
+   * A sentence about something the server could not do while still saving the request. It is shown
+   * as a warning (`surfaceApiWarning`), not as a failure.
+   */
+  warning?: string
+  /** `POST /api/patient-cases` handed back the patient's empty case of today instead of opening a new one. */
+  reused?: boolean
   details?: unknown
   status?: string
   count?: number
@@ -70,6 +79,51 @@ export type ApiResponse<T = unknown> = {
 let onSessionExpired: (() => void) | null = null
 export function setOnSessionExpired(handler: (() => void) | null) {
   onSessionExpired = handler
+}
+
+/** What a person is told when the server refuses them and has nothing more specific to say. */
+export const FORBIDDEN_MESSAGE = 'You do not have permission to do that. Ask an administrator.'
+
+/**
+ * The bare words that tell a person nothing: the client's own old answer to every 403 and the one the
+ * server's permission checks send. "Unauthorized" does not even mean what happened (that is a 401).
+ */
+const BARE_REFUSAL = /^(unauthorized|forbidden)\.?$/i
+
+/**
+ * Is this error text a plain refusal: the permission sentence the client answers to a bare 403, or one of
+ * the bare words an older answer carried? True for both, so a screen that has to know asks one place and
+ * keeps working whichever shape arrives. It is the one text check a screen may make: wherever a screen
+ * can, it decides on `res.code` or the status, never on the words of an error (a server sentence is
+ * kept as it is, and the client rewrites the bare ones).
+ */
+export function isForbiddenError(message: string | null | undefined): boolean {
+  if (!message) return false
+  const text = message.trim()
+  return text === FORBIDDEN_MESSAGE || BARE_REFUSAL.test(text)
+}
+
+/**
+ * A 403, read. A sentence the server wrote for the person is kept, with the `code` that came with it
+ * (and anything else it sent); only a bare "Unauthorized" / "Forbidden", or no sentence at all (an empty
+ * answer, a page that is not JSON), becomes the permission sentence.
+ */
+function forbiddenAnswer<T>(raw: string): ApiResponse<T> {
+  let body: Record<string, unknown> = {}
+  try {
+    const parsed: unknown = raw.trim() ? JSON.parse(raw) : null
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      body = parsed as Record<string, unknown>
+    }
+  } catch {
+    // Not JSON (a proxy's page): there is no server sentence to keep.
+  }
+  const sentence = typeof body.error === 'string' ? body.error.trim() : ''
+  return {
+    ...(body as ApiResponse<T>),
+    success: false,
+    error: sentence && !BARE_REFUSAL.test(sentence) ? sentence : FORBIDDEN_MESSAGE,
+  }
 }
 
 /** Default request timeout. Overridable per call via `options.timeout`. */
@@ -170,7 +224,7 @@ export async function apiClient<T>(
     }
 
     if (response.status === 403) {
-      return { error: 'Unauthorized', success: false }
+      return forbiddenAnswer<T>(await response.text().catch(() => ''))
     }
 
     // Some failures (404 HTML pages, Cloudflare 5xx, proxy errors) return

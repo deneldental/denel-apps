@@ -23,6 +23,11 @@ export type PermissionsData = {
    */
   permissions: Record<string, string[]>
   menuItems: DynamicMenuItem[]
+  /**
+   * The signed-in person is the recovery administrator, the seeded account whose password is set
+   * again at every update (audit 2, L2-13): My profile says so beside the password form.
+   */
+  recoveryAccount?: boolean
 }
 
 export const AUTH_PERMISSIONS_QUERY_KEY = ['auth', 'permissions'] as const

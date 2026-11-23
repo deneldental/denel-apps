@@ -1,5 +1,4 @@
 import type { ColumnDef } from '@tanstack/react-table'
-import { format } from 'date-fns'
 import { Eye, MoreHorizontal, Printer, RotateCcw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
@@ -258,20 +257,8 @@ function PaymentActions({ payment, onReload }: { payment: Payment; onReload: () 
       paymentPlanBalance = resolved.balance
     }
 
-    let formattedAppointmentDate: string | undefined
-    if (payment.createdAt) {
-      try {
-        const date =
-          typeof payment.createdAt === 'string' ? new Date(payment.createdAt) : payment.createdAt
-        formattedAppointmentDate = format(date, 'MMMM d, yyyy h:mm a')
-      } catch {
-        formattedAppointmentDate = undefined
-      }
-    }
-
     return {
       patientName: payment.patient.name,
-      appointmentDate: formattedAppointmentDate,
       amountPaid: payment.amount,
       totalAmount: paymentPlanTotal,
       balance: paymentPlanBalance,
@@ -282,7 +269,8 @@ function PaymentActions({ payment, onReload }: { payment: Payment; onReload: () 
       clinicPhone: branding.phones[0] ?? null,
       clinicAddress: branding.address,
       clinicWebsite: branding.website ?? null,
-      generatedAt: new Date().toLocaleString(),
+      // The payment's own moment, as ISO text (the same as the server sends on a reprint).
+      generatedAt: new Date(payment.createdAt).toISOString(),
     }
   }
 

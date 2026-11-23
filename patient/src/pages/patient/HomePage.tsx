@@ -14,6 +14,7 @@ import {
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '@/lib/api'
+import { nextUpcomingAppointment } from '@/lib/appointment-status'
 import { usePatientAuth } from '@/lib/patient-auth'
 
 /** Friendly "how soon" label for the next appointment. */
@@ -51,9 +52,9 @@ export default function PatientHomePage() {
       .then(([apptRes, payRes]) => {
         // biome-ignore lint/suspicious/noExplicitAny: loose payload
         const appointments: any[] = apptRes.data ?? []
-        const upcoming = appointments
-          .filter((a) => new Date(a.date) >= new Date() && a.status === 'scheduled')
-          .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())[0]
+        // The soonest visit the patient has not arrived for: the server's pre-arrival statuses, so a visit
+        // they confirmed (`confirmed`) or the clinic moved (`rescheduled`) is still "next".
+        const upcoming = nextUpcomingAppointment(appointments)
 
         // biome-ignore lint/suspicious/noExplicitAny: loose payload
         // Backend returns active patient invoices only; outstanding is the sum

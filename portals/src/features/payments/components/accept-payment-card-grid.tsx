@@ -1,8 +1,18 @@
-import { Banknote, Calendar, CircleSlash, ShieldCheck } from 'lucide-react'
+import { Banknote, Calendar, CircleSlash, FileText, ShieldCheck } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Card } from '@/shared/components/ui/card'
+import { useInsuranceEnabled } from '@/shared/hooks/use-insurance-enabled'
+import { formatCurrency } from '@/shared/utils/currency'
 
-export type AcceptPaymentType = 'one-time' | 'plan' | 'insurance' | 'no-payment'
+export type AcceptPaymentType = 'one-time' | 'plan' | 'insurance' | 'no-payment' | 'invoice'
+
+/** An invoice that already exists for the visit being paid (a walk-in's own), and what is owed on it. */
+export interface PayableInvoice {
+  id: string
+  invoiceNumber: string
+  /** Pesewas still owed. */
+  balance: number
+}
 
 interface AcceptPaymentCardGridProps {
   /** Called with the selected payment type. */
@@ -12,6 +22,12 @@ interface AcceptPaymentCardGridProps {
    *  receptionist checking the patient in without taking any money (with a
    *  short reason captured for the record). */
   includeNoPayment?: boolean
+  /**
+   * The visit already has this invoice. "Pay invoice INV-… (GH₵X due)" then REPLACES the One-time
+   * card: a one-time payment would raise a second invoice for the same services and leave this one
+   * open.
+   */
+  invoice?: PayableInvoice
 }
 
 interface CardDef {
@@ -22,11 +38,27 @@ interface CardDef {
 }
 
 /**
+ * The column count for the number of cards (a literal class each, so Tailwind finds them): the cards
+ * sit in one row from md up, and a count that leaves an empty column looks unfinished.
+ */
+const COLUMNS: Record<number, string> = {
+  2: 'md:grid-cols-2',
+  3: 'md:grid-cols-3',
+  4: 'md:grid-cols-4',
+}
+
+/**
  * Card grid for the Accept Payment dialog (M5.3 — Phase B).
  *
- * Every option sits in ONE row on md+ screens — three columns normally, four
- * when the "No payment" card is included — and collapses to a single column
- * below md, where a row of cards would be too narrow to read.
+ * Every option sits in ONE row on md+ screens — one column per card: two, three
+ * or four, depending on whether the Insurance card and the "No payment" card
+ * are included — and collapses to a single column below md, where a row of
+ * cards would be too narrow to read.
+ *
+ * The Insurance card is offered only while Insurance is switched on at the
+ * clinic (Settings → Module Visibility; off until the clinic uses it) and
+ * fails closed until that has been read. `AcceptPaymentSheet` still handles
+ * the choice, so switching Insurance on again brings the whole flow back.
  *
  * The host panel must be wide enough for the row: Tailwind's `md:` breakpoint
  * is viewport-based, not container-based, so a desktop viewport fires it
@@ -36,26 +68,39 @@ interface CardDef {
 export function AcceptPaymentCardGrid({
   onSelect,
   includeNoPayment = false,
+  invoice,
 }: AcceptPaymentCardGridProps) {
+  const insuranceOn = useInsuranceEnabled()
   const cards: CardDef[] = [
-    {
-      type: 'one-time',
-      title: 'One-time payment',
-      description: 'Record a one-off payment for treatments',
-      Icon: Banknote,
-    },
+    invoice
+      ? {
+          type: 'invoice',
+          title: `Pay invoice ${invoice.invoiceNumber}`,
+          description: `${formatCurrency(invoice.balance)} due`,
+          Icon: FileText,
+        }
+      : {
+          type: 'one-time',
+          title: 'One-time payment',
+          description: 'Record a one-off payment for treatments',
+          Icon: Banknote,
+        },
     {
       type: 'plan',
       title: 'Payment plan',
       description: "Record an installment on a patient's plan",
       Icon: Calendar,
     },
-    {
-      type: 'insurance',
-      title: 'Insurance',
-      description: 'Covered by an insurance company',
-      Icon: ShieldCheck,
-    },
+    ...(insuranceOn
+      ? ([
+          {
+            type: 'insurance',
+            title: 'Insurance',
+            description: 'Covered by an insurance company',
+            Icon: ShieldCheck,
+          },
+        ] as CardDef[])
+      : []),
     ...(includeNoPayment
       ? ([
           {
@@ -69,12 +114,7 @@ export function AcceptPaymentCardGrid({
   ]
 
   return (
-    <div
-      className={cn(
-        'grid grid-cols-1 gap-3',
-        cards.length === 4 ? 'md:grid-cols-4' : 'md:grid-cols-3'
-      )}
-    >
+    <div className={cn('grid grid-cols-1 gap-3', COLUMNS[cards.length])}>
       {cards.map(({ type, title, description, Icon }) => (
         <Card
           key={type}

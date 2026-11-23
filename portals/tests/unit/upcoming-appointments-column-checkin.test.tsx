@@ -6,12 +6,14 @@
  *    checked in or in the chair. Clicking it reopened the payment sheet and allowed a
  *    second payment for the same visit.
  *  - The list dropped any visit whose slot time had passed, so a patient who arrived
- *    late vanished from the actionable list. Only visits that have NOT arrived stay.
+ *    late vanished from the actionable list. Task 8.8 (P2-24, E2) widened the fix: every
+ *    visit of the day stays (arrived ones too, and a walk-in recorded "now"), except the
+ *    ones that never happened; completed visits are listed under Done.
  *  - Check In runs the shared flow for that visit; a finished check-in reloads the list.
  *
  * The column is real; payment sheets and network calls are stubbed.
  */
-import { screen, waitFor } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
@@ -162,13 +164,25 @@ describe('who is offered Check In', () => {
     expect(screen.queryByRole('button', { name: 'More options' })).not.toBeInTheDocument()
   })
 
-  it('a scheduled visit still offers the whole menu', async () => {
-    mount([visit('Ama Mensah', 'scheduled', laterToday())])
+  it('a scheduled visit that has started still offers the whole menu', async () => {
+    mount([visit('Ama Mensah', 'scheduled', earlierToday())])
     await userEvent.click(screen.getByRole('button', { name: 'More options' }))
 
     for (const label of ['Reschedule', 'Send reminder', 'Mark no-show', 'Cancel appointment']) {
       expect(await screen.findByText(label)).toBeInTheDocument()
     }
+  })
+
+  // Task 8.8 (P2-45): the server refuses a no-show for a visit that has not started, so the menu does
+  // not offer it (hidden, not disabled).
+  it('a scheduled visit that has not started offers no no-show; the rest of the menu stays', async () => {
+    mount([visit('Ama Mensah', 'scheduled', laterToday())])
+    await userEvent.click(screen.getByRole('button', { name: 'More options' }))
+
+    for (const label of ['Reschedule', 'Send reminder', 'Cancel appointment']) {
+      expect(await screen.findByText(label)).toBeInTheDocument()
+    }
+    expect(screen.queryByText('Mark no-show')).not.toBeInTheDocument()
   })
 })
 
@@ -184,20 +198,153 @@ describe('a late arrival does not vanish from the list', () => {
     expect(screen.getByText('Late Patient')).toBeInTheDocument()
   })
 
-  it('a visit that has arrived and whose time has passed is still dropped (it is in the clinic flow)', () => {
+  // Task 8.8 (P2-24, E2): a visit that had arrived and whose slot time had passed was dropped, so a
+  // walk-in (created checked_in with date = now) vanished the moment it was recorded, and so did anyone
+  // checked in a little after their slot. Every visit of the day is listed; only the ones that never
+  // happened are not.
+  it('a checked_in visit whose time has passed is listed', () => {
     mount([visit('Seen Already', 'checked_in', earlierToday())])
-    expect(screen.queryByText('Seen Already')).not.toBeInTheDocument()
+    expect(screen.getByText('Seen Already')).toBeInTheDocument()
   })
 
-  it('a finished or cancelled visit is still dropped', () => {
+  it('a walk-in (checked_in, date = now) is listed', () => {
+    mount([visit('Walk In', 'checked_in', new Date())])
+    expect(screen.getByText('Walk In')).toBeInTheDocument()
+  })
+
+  it('an in-chair visit whose time has passed is listed too', () => {
+    mount([visit('In The Chair', 'in_chair', earlierToday())])
+    expect(screen.getByText('In The Chair')).toBeInTheDocument()
+  })
+
+  it('cancelled and no_show are still hidden', () => {
     mount([
-      visit('Done Patient', 'completed', laterToday()),
       visit('Gone Patient', 'cancelled', laterToday()),
       visit('Absent Patient', 'no_show', laterToday()),
+      visit('Absent Dash', 'no-show', laterToday()),
+      visit('Here Patient', 'scheduled', laterToday()),
     ])
-    for (const name of ['Done Patient', 'Gone Patient', 'Absent Patient']) {
+    for (const name of ['Gone Patient', 'Absent Patient', 'Absent Dash']) {
       expect(screen.queryByText(name)).not.toBeInTheDocument()
     }
+    expect(screen.getByText('Here Patient')).toBeInTheDocument()
+  })
+})
+
+/**
+ * Task 8.8 (P2-24): a completed visit stays on the day's list, in its own "Done" section after the visits
+ * still to do. Done cards are read-only (no Check In, no menu), a click still opens the details, and the
+ * header counts what is left to do apart from what is done.
+ */
+describe('the Done section (P2-24)', () => {
+  /** The card of a visit: the root div that holds the visit's button and, if it has any, its actions. */
+  const cardOf = (name: string) =>
+    screen.getByText(name).closest('button')?.parentElement as HTMLElement
+
+  it('a completed visit is listed under Done with no menu', () => {
+    mount([
+      visit('Ama Mensah', 'scheduled', laterToday()),
+      visit('Done Patient', 'completed', earlierToday()),
+    ])
+
+    expect(screen.getByText('Done (1)')).toBeInTheDocument()
+    const card = cardOf('Done Patient')
+    expect(within(card).queryByText('Check In')).not.toBeInTheDocument()
+    expect(within(card).queryByRole('button', { name: 'More options' })).not.toBeInTheDocument()
+    // The only thing on a Done card is the visit itself.
+    expect(within(card).getAllByRole('button')).toHaveLength(1)
+    // …and the visit still to do keeps its own.
+    expect(within(cardOf('Ama Mensah')).getByText('Check In')).toBeInTheDocument()
+  })
+
+  it('lists the visits to do first, in time order, then Done', () => {
+    mount([
+      visit('Done Patient', 'completed', earlierToday()),
+      visit('Late Pat', 'scheduled', laterToday()),
+      visit('Early Pat', 'scheduled', earlierToday()),
+    ])
+
+    const order = ['Early Pat', 'Late Pat', 'Done (1)', 'Done Patient'].map((text) =>
+      screen.getByText(text)
+    )
+    for (let i = 1; i < order.length; i++) {
+      expect(
+        order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING,
+        `${order[i - 1].textContent} comes before ${order[i].textContent}`
+      ).toBeTruthy()
+    }
+  })
+
+  it("the header reads 'N appointments · M done'", () => {
+    mount([
+      visit('One', 'scheduled', laterToday()),
+      visit('Two', 'checked_in', earlierToday()),
+      visit('Three', 'completed', earlierToday()),
+      visit('Four', 'completed', earlierToday()),
+      visit('Five', 'cancelled', earlierToday()),
+    ])
+
+    // Done visits never count as "appointments to do"; hidden ones count for nothing.
+    expect(screen.getByText(/2 appointments · 2 done/)).toBeInTheDocument()
+    expect(screen.getByText('Done (2)')).toBeInTheDocument()
+  })
+
+  it('says only the count when nothing is done, and speaks of one appointment in the singular', () => {
+    mount([visit('One', 'scheduled', laterToday())])
+
+    expect(screen.getByText(/1 appointment\b/)).toBeInTheDocument()
+    expect(screen.queryByText(/done/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Done \(/)).not.toBeInTheDocument()
+  })
+
+  it('a day with only done visits lists them under Done and does not claim there are no appointments', () => {
+    mount([visit('Done Patient', 'completed', earlierToday())])
+
+    expect(screen.getByText(/0 appointments · 1 done/)).toBeInTheDocument()
+    expect(screen.getByText('Done Patient')).toBeInTheDocument()
+    expect(screen.queryByText(/No appointments on/)).not.toBeInTheDocument()
+  })
+
+  it('a day with nothing at all says so', () => {
+    mount([visit('Gone', 'cancelled', laterToday())])
+
+    expect(screen.getByText(/No appointments on/)).toBeInTheDocument()
+  })
+
+  it('a Done card opens read-only details with no action buttons', async () => {
+    const onAppointmentClick = vi.fn()
+    const a = visit('Done Patient', 'completed', earlierToday())
+    renderWithRouter(
+      <UpcomingAppointmentsColumn
+        appointments={[a]}
+        unavailability={[]}
+        onReload={vi.fn()}
+        onAppointmentClick={onAppointmentClick}
+      />
+    )
+
+    await userEvent.click(screen.getByText('Done Patient'))
+
+    expect(onAppointmentClick).toHaveBeenCalledTimes(1)
+    expect(onAppointmentClick).toHaveBeenCalledWith(a)
+    const card = cardOf('Done Patient')
+    for (const name of ['Check In', 'More options', 'Cancel appointment', 'Mark no-show']) {
+      expect(within(card).queryByRole('button', { name })).not.toBeInTheDocument()
+    }
+  })
+
+  it('a clinical user (a doctor) sees Done cards the same way', () => {
+    renderWithRouter(
+      <UpcomingAppointmentsColumn
+        appointments={[visit('Done Patient', 'completed', earlierToday())]}
+        unavailability={[]}
+        onReload={vi.fn()}
+        isClinicalUser
+      />
+    )
+
+    expect(screen.getByText('Done (1)')).toBeInTheDocument()
+    expect(screen.getByText('Done Patient')).toBeInTheDocument()
   })
 })
 

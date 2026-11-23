@@ -23,9 +23,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { getDb } from '../../src/db'
 import { account, user as userTable } from '../../src/db/schema'
 import { hashPassword } from '../../src/lib/password'
+import { isLocalDatabaseUrl } from '../_local-db'
 
 const RAW_DB_URL = process.env.DATABASE_URL ?? ''
-const IS_LOCAL = /@(localhost|127\.0\.0\.1|host\.docker\.internal)([:/]|$)/.test(RAW_DB_URL)
+const IS_LOCAL = isLocalDatabaseUrl(RAW_DB_URL)
 const HAS_SECRETS = Boolean(process.env.BETTER_AUTH_SECRET && process.env.BETTER_AUTH_URL)
 const skip = !(IS_LOCAL && HAS_SECRETS)
 
@@ -322,12 +323,15 @@ describe.skipIf(skip)('F15 — update-user cannot change identity or RBAC column
     expect(status).toBeGreaterThanOrEqual(400)
   })
 
-  // ── Admin plugin: confirm (audit F15 step 3) that its endpoints answer only
-  // accounts whose Better Auth `role` is an admin role.
+  // ── Admin plugin: closed over HTTP for everyone (Task 4.5 review I3, owner's decision). Audit F15
+  // step 3 had confirmed that its endpoints answer only accounts whose Better Auth `role` is an
+  // admin role; no app calls any of them and each goes round a rule the app builds (who may be
+  // signed out, who may be given a role, the audit trail), so the whole prefix now answers 404 —
+  // an administrator's session included.
 
-  it('control: an account with the admin role CAN reach the admin plugin', async () => {
+  it('control: even an account with the admin role gets 404 from the admin plugin', async () => {
     const { status } = await call('GET', '/api/auth/admin/list-users?limit=1', adminCookie)
-    expect(status).toBe(200)
+    expect(status).toBe(404)
   })
 
   it.each([
@@ -343,24 +347,32 @@ describe.skipIf(skip)('F15 — update-user cannot change identity or RBAC column
       '/api/auth/admin/set-user-password',
       (id: string) => ({ userId: id, newPassword: 'Another-Long-Pass-77' }),
     ],
-    [
-      'create-user',
-      'POST',
-      '/api/auth/admin/create-user',
-      () => ({
+    ['impersonate-user', 'POST', '/api/auth/admin/impersonate-user', () => ({ userId: ADMIN.id })],
+    ['list-users', 'GET', '/api/auth/admin/list-users?limit=1', () => undefined],
+  ])('a non-admin session gets 404 from admin/%s', async (_name, method, path, makeBody) => {
+    const { status } = await call(method, path, staffCookie, makeBody(STAFF.id))
+    expect(status).toBe(404)
+    // And nothing was created or changed behind the refusal.
+    expect((await row(STAFF.id)).role).toBeNull()
+    const made = await db
+      .select()
+      .from(userTable)
+      .where(eq(userTable.email, `made-${TAG}@f15.test`))
+    expect(made).toHaveLength(0)
+  })
+
+  it("admin/create-user is closed to every session, an administrator's included (P1-36)", async () => {
+    // A login is made only by the routes that make the whole person in one transaction (Add Staff,
+    // Add specialist, the registration approval); this one made a bare login and flagged nothing.
+    for (const cookie of [staffCookie, adminCookie]) {
+      const { status } = await call('POST', '/api/auth/admin/create-user', cookie, {
         email: `made-${TAG}@f15.test`,
         password: 'Another-Long-Pass-77',
         name: 'Made',
         role: 'admin',
-      }),
-    ],
-    ['impersonate-user', 'POST', '/api/auth/admin/impersonate-user', () => ({ userId: ADMIN.id })],
-    ['list-users', 'GET', '/api/auth/admin/list-users?limit=1', () => undefined],
-  ])('a non-admin session is refused by admin/%s', async (_name, method, path, makeBody) => {
-    const { status } = await call(method, path, staffCookie, makeBody(STAFF.id))
-    expect([401, 403]).toContain(status)
-    // And nothing was created or changed behind the refusal.
-    expect((await row(STAFF.id)).role).toBeNull()
+      })
+      expect(status).toBe(404)
+    }
     const made = await db
       .select()
       .from(userTable)

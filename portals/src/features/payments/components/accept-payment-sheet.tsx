@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react'
 import {
   AcceptPaymentCardGrid,
   type AcceptPaymentType,
+  type PayableInvoice,
 } from '@/features/payments/components/accept-payment-card-grid'
 import { InsuranceClaimSheet } from '@/features/payments/components/insurance-claim-sheet'
 import { OneTimePaymentSheet } from '@/features/payments/components/one-time-payment-sheet'
 import { PlanPaymentSheet } from '@/features/payments/components/plan-payment-sheet'
+import { ReceivePaymentDialog } from '@/features/payments/components/receive-payment-dialog'
 import { Button } from '@/shared/components/ui/button'
 import {
   Sheet,
@@ -36,6 +38,13 @@ interface AcceptPaymentSheetProps {
    * checked in and take no money (F33). Do not combine with `appointmentId`.
    */
   linkAppointmentId?: string
+  /**
+   * The invoice that visit already has (a walk-in is recorded with its own, issued and linked to
+   * it), and what is owed on it. The first card is then "Pay invoice INV-… (GH₵X due)" in place of
+   * "One-time payment", which would raise a second invoice for the same services and leave this one
+   * open. It opens Receive Payment on that invoice, starting at what is owed.
+   */
+  invoice?: PayableInvoice
   /** When provided, the patient is locked to this id — the payment form renders
    *  a read-only patient readout instead of its picker. Used from the Today-tab
    *  check-in flow, where the patient is already known. */
@@ -71,6 +80,10 @@ type Stage = 'select-type' | 'open-form'
  * the Claims page runs it from there. So the Insurance card routes to
  * `<InsuranceClaimSheet>`, and "Insurance" is no longer a method in the
  * one-time / plan dropdowns.
+ *
+ * A visit that already has an invoice (a walk-in's own) passes it as `invoice`: the first card is then
+ * "Pay invoice INV-…" and opens Receive Payment on that invoice, never the One-time form (it would
+ * raise a second invoice for the same services).
  */
 export function AcceptPaymentSheet({
   open,
@@ -78,6 +91,7 @@ export function AcceptPaymentSheet({
   onSuccess,
   appointmentId,
   linkAppointmentId,
+  invoice,
   presetPatientId,
   showNoPaymentOption = false,
   onNoPayment,
@@ -120,7 +134,25 @@ export function AcceptPaymentSheet({
   // Stage 2 — delegate to the payment forms. Each is a sheet of its own, so the
   // surface stays a side panel the whole way through; `onBack` returns to the
   // card grid rather than dropping the user out of the flow.
-  if (stage === 'open-form' && paymentType) {
+  if (stage === 'open-form' && paymentType === 'invoice' && invoice && presetPatientId) {
+    // Receive Payment on the visit's own invoice. Closing it closes the whole flow, as for a plan
+    // payment. The visit is named with `linkAppointmentId` (not `appointmentId`, which would make the
+    // dialog treat this as a check-in and skip the receipt): the payment still names its visit.
+    return (
+      <ReceivePaymentDialog
+        open={open}
+        onOpenChange={onOpenChange}
+        patientId={presetPatientId}
+        invoiceId={invoice.id}
+        initialAmount={invoice.balance}
+        linkAppointmentId={linkAppointmentId}
+        onPosted={() => handleChildSuccess()}
+      />
+    )
+  }
+  // (The invoice card only exists with an invoice and a patient to pay for; without them it is the
+  // cards again, never the One-time form, which would raise a second invoice.)
+  if (stage === 'open-form' && paymentType && paymentType !== 'invoice') {
     if (paymentType === 'plan') {
       return (
         <PlanPaymentSheet
@@ -166,7 +198,11 @@ export function AcceptPaymentSheet({
           <SheetDescription>Select the type of payment you want to accept.</SheetDescription>
         </SheetHeader>
 
-        <AcceptPaymentCardGrid onSelect={handleSelectType} includeNoPayment={showNoPaymentOption} />
+        <AcceptPaymentCardGrid
+          onSelect={handleSelectType}
+          includeNoPayment={showNoPaymentOption}
+          invoice={invoice}
+        />
 
         <SheetFooter className="mt-6">
           <Button variant="outline" onClick={() => onOpenChange(false)}>

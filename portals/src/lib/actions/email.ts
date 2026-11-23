@@ -1,4 +1,4 @@
-import { api } from '@/lib/api-client'
+import { type ApiResponse, api } from '@/lib/api-client'
 
 /** A single email recipient + its rendered subject/body. */
 export type EmailRecipient = {
@@ -18,8 +18,19 @@ export type EmailSendResult = {
   sent?: number
   failed?: number
   total?: number
+  /**
+   * Patients the server left out because they asked not to be contacted or are archived (the same
+   * name and rule as the text door's). When every recipient is left out the answer is a 400.
+   */
+  skippedDoNotContact?: number
   results?: Array<{ to: string; status: 'sent' | string; error?: string }>
 }
+
+/**
+ * What `POST /api/email/send` answers: the gateway's counts (`sent`, `failed`) and the number of
+ * patients the server left out sit on the answer itself, not under `data`.
+ */
+export type EmailSendAnswer = ApiResponse<EmailSendResult> & EmailSendResult
 
 /** A row from the email send history. */
 export type EmailHistoryRow = {
@@ -41,8 +52,9 @@ export async function sendEmail(
   recipients: EmailRecipient[],
   from?: string,
   type: EmailSendType = 'custom'
-) {
-  return api.post<EmailSendResult>('/api/email/send', { recipients, from, type })
+): Promise<EmailSendAnswer> {
+  const res = await api.post<EmailSendResult>('/api/email/send', { recipients, from, type })
+  return res as EmailSendAnswer
 }
 
 export async function sendBulkEmail(payload: {

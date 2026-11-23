@@ -56,28 +56,10 @@ import * as dotenv from 'dotenv'
 import { sql } from 'drizzle-orm'
 import { getDb } from '../db'
 import { accounts, expenses, paymentMethods, payments } from '../db/schema'
-import type { PaymentMethod } from '../lib/channel-accounts'
+import { METHOD_TO_CODE, type PaymentMethod } from '../lib/channel-accounts'
 
 dotenv.config({ path: '.dev.vars' })
 dotenv.config()
-
-/**
- * Mirror of the PRIVATE `METHOD_TO_CODE` in backend/src/lib/channel-accounts.ts
- * (step 2 of the resolution order). The map is not exported, so it is copied.
- * The `Record<PaymentMethod, string>` annotation makes this file fail to compile
- * if a canonical method is added to / removed from the `PaymentMethod` union
- * upstream without this copy being updated. Keep the codes in sync by eye.
- */
-const METHOD_TO_CODE: Record<PaymentMethod, string> = {
-  cash: '1000',
-  card: '1030',
-  momo: '1020',
-  bank_transfer: '1010',
-  transfer: '1010',
-  cheque: '1010',
-  insurance: '1210',
-  wallet: '2200',
-}
 
 const CASH_ON_HAND = '1000'
 

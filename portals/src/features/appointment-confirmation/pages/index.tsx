@@ -1,5 +1,6 @@
+import markUrl from '@denel/assets/logo-icon.svg'
 import { format } from 'date-fns'
-import { AlertCircle, Calendar, CheckCircle2, Wallet, XCircle } from 'lucide-react'
+import { AlertCircle, Calendar, CheckCircle2, XCircle } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useBranding } from '@/lib/branding-context'
@@ -8,12 +9,18 @@ import { Skeleton } from '@/shared/components/ui/skeleton'
 
 const API_URL = import.meta.env.VITE_API_URL
 
+/**
+ * What `GET /api/appointment-workflow/public/confirm/:token` answers (Task 8.9). It needs no sign-in, so
+ * it says only what the SMS that carried the link already said: the reader's FIRST name (a child's
+ * guardian's, as the text is addressed), the doctor, and, for a child, the child's first name.
+ */
 type ApptInfo = {
-  firstName: string
   date: string
-  doctorName: string | null
   currentResponse: 'yes' | 'no' | null
   alreadyActed: boolean
+  greetingName: string | null
+  aboutName: string | null
+  doctorName: string | null
 }
 
 type ViewState =
@@ -72,9 +79,14 @@ export default function AppointmentConfirmPage() {
   return (
     <div className="min-h-screen flex items-center justify-center px-4 py-10 bg-muted/20">
       <div className="w-full max-w-md">
-        {/* Brand */}
+        {/* Brand: the clinic's own mark, as the sidebar draws it (an uploaded icon, else the packaged one) */}
         <div className="flex items-center gap-2 justify-center mb-6">
-          <Wallet className="h-6 w-6" />
+          <img
+            src={branding.logoIconUrl || markUrl}
+            alt=""
+            aria-hidden="true"
+            className="h-8 w-8 shrink-0 object-contain"
+          />
           <span className="font-semibold">{branding.name}</span>
         </div>
 
@@ -106,13 +118,30 @@ export default function AppointmentConfirmPage() {
                 <div className="inline-flex h-12 w-12 items-center justify-center rounded-full bg-primary/10 text-primary">
                   <Calendar className="h-6 w-6" />
                 </div>
-                <h1 className="text-xl font-semibold">Hi {state.appt.firstName}!</h1>
+                <h1 className="text-xl font-semibold">
+                  {state.appt.greetingName ? `Hello ${state.appt.greetingName}!` : 'Hello!'}
+                </h1>
+                {/* A visit that is over, cancelled or begun is not one the reader "has": the page speaks of it
+                    as hers, and names no one (the server sends no names for a spent link). */}
                 <p className="text-sm text-muted-foreground">
-                  You have an appointment with{' '}
-                  <span className="font-medium text-foreground">
-                    {state.appt.doctorName || 'your doctor'}
-                  </span>{' '}
-                  on
+                  {state.appt.alreadyActed ? (
+                    'Your appointment on'
+                  ) : (
+                    <>
+                      {state.appt.aboutName
+                        ? `The appointment for ${state.appt.aboutName}`
+                        : 'You have an appointment'}
+                      {state.appt.doctorName ? (
+                        <>
+                          {' with '}
+                          <span className="font-medium text-foreground">
+                            {state.appt.doctorName}
+                          </span>
+                        </>
+                      ) : null}
+                      {' on'}
+                    </>
+                  )}
                 </p>
                 <p className="text-base font-semibold text-foreground">
                   {(() => {

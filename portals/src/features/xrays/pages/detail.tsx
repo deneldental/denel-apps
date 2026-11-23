@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { api } from '@/lib/api-client'
+import { useCan } from '@/lib/permissions-context'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import { Card, CardContent } from '@/shared/components/ui/card'
@@ -70,6 +71,8 @@ export default function XrayDetailPage() {
   const [recipientName, setRecipientName] = useState('')
   const [sharing, setSharing] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  // `DELETE /api/xrays/:id` needs xrays:delete; neither the front desk nor the doctor holds it.
+  const canDelete = useCan('xrays', 'delete')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -209,7 +212,9 @@ export default function XrayDetailPage() {
             Patient:{' '}
             <span className="font-medium text-foreground">{record.patient?.name ?? '—'}</span>
             {' • '}
-            {format(new Date(takenDate), 'MMM d, yyyy · h:mm a')}
+            {/* The day taken, then when it was added: the sheet sends the day as local midnight. */}
+            {format(new Date(takenDate), 'MMM d, yyyy')} · Added{' '}
+            {format(new Date(record.uploadedAt), 'h:mm a')}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -217,14 +222,16 @@ export default function XrayDetailPage() {
             <Printer className="mr-1.5 h-3.5 w-3.5" />
             Print
           </Button>
-          <Button variant="outline" size="sm" onClick={handleDelete} disabled={deleting}>
-            {deleting ? (
-              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Trash2 className="mr-1.5 h-3.5 w-3.5 text-destructive" />
-            )}
-            Delete
-          </Button>
+          {canDelete && (
+            <Button variant="outline" size="sm" onClick={handleDelete} disabled={deleting}>
+              {deleting ? (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="mr-1.5 h-3.5 w-3.5 text-destructive" />
+              )}
+              Delete
+            </Button>
+          )}
         </div>
       </div>
 

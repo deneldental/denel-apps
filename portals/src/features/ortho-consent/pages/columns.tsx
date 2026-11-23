@@ -89,14 +89,18 @@ export const columns: ColumnDef<OrthoConsent>[] = [
     header: 'Actions',
     cell: ({ row, table }) => {
       interface TableMeta {
-        canEdit?: boolean
+        canUpload?: boolean
+        canDelete?: boolean
         onView?: (record: OrthoConsent) => void
         onUpload?: (record: OrthoConsent) => void
         onDelete?: (record: OrthoConsent) => void
       }
       const meta = table.options.meta as TableMeta | undefined
       const hasForm = row.original.status === 'signed'
-      const canEdit = meta?.canEdit !== false
+      // The page decides from the permissions the server asks (create / delete); a table that is not
+      // told says no, so a button is never drawn for something nobody checked.
+      const canUpload = meta?.canUpload === true
+      const canDelete = meta?.canDelete === true
 
       return (
         <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
@@ -126,7 +130,7 @@ export const columns: ColumnDef<OrthoConsent>[] = [
               <Download className="h-4 w-4" />
             </Button>
           )}
-          {canEdit && (
+          {canUpload && (
             <Button
               variant="ghost"
               size="sm"
@@ -141,7 +145,7 @@ export const columns: ColumnDef<OrthoConsent>[] = [
               <Upload className="h-4 w-4" />
             </Button>
           )}
-          {canEdit && hasForm && (
+          {canDelete && hasForm && (
             <Button
               variant="ghost"
               size="sm"

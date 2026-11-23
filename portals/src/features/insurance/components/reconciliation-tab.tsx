@@ -2,6 +2,7 @@ import { format } from 'date-fns'
 import { CheckCircle2, Plus } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '@/lib/api-client'
+import { usePermissions } from '@/lib/permissions-context'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
 import {
@@ -36,6 +37,10 @@ interface Props {
  * reconciled" form open as `<SheetFormLayout>` slide-overs (see siblings).
  */
 export function ReconciliationTab({ companies }: Props) {
+  // Recording what the insurer paid posts the payment and releases the claim's wallet credit for a refund:
+  // the server answers anyone but an Administrator 403 (`ADMINISTRATOR_ONLY`), so the button is not offered
+  // to anyone else. Fails closed while the permissions load.
+  const isAdmin = usePermissions()?.isAdmin ?? false
   const [entries, setEntries] = useState<ReconciliationEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [filterCompanyId, setFilterCompanyId] = useState<string>('all')
@@ -174,17 +179,22 @@ export function ReconciliationTab({ companies }: Props) {
                       )}
                     </TableCell>
                     <TableCell>
-                      {!reconciled && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 text-xs"
-                          onClick={() => setReconcilingEntry(e)}
-                        >
-                          <CheckCircle2 className="mr-1 h-3.5 w-3.5" />
-                          Reconcile
-                        </Button>
-                      )}
+                      {!reconciled &&
+                        (isAdmin ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 text-xs"
+                            onClick={() => setReconcilingEntry(e)}
+                          >
+                            <CheckCircle2 className="mr-1 h-3.5 w-3.5" />
+                            Reconcile
+                          </Button>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">
+                            Only an administrator records the insurer's payment.
+                          </span>
+                        ))}
                     </TableCell>
                   </TableRow>
                 )
@@ -203,7 +213,7 @@ export function ReconciliationTab({ companies }: Props) {
           load()
         }}
       />
-      {reconcilingEntry && (
+      {reconcilingEntry && isAdmin && (
         <ReconcileEntrySheet
           entry={reconcilingEntry}
           onClose={() => setReconcilingEntry(null)}

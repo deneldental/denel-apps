@@ -15,11 +15,24 @@
  * for both engines — only the CLI that drives it changes. `--wait` is NOT used:
  * `podman-compose` (the Python fallback provider) doesn't support it, so instead
  * we poll `pg_isready` inside the container, which every engine supports.
+ *
+ * A Postgres you run yourself (LOCAL_DATABASE_URL or backend/.db-local-url, see
+ * own-postgres.mjs) replaces the container: `up` waits until it answers, `down`
+ * has nothing to stop, `reset` drops and re-creates its database. No container
+ * engine is needed then.
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  connectionError,
+  describeUrl,
+  ownPostgres,
+  resetOwnPostgres,
+  resetTarget,
+  waitForOwnPostgres,
+} from './own-postgres.mjs'
 
 const backendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const COMPOSE_FILE = 'docker-compose.dev.yml'
@@ -36,6 +49,40 @@ const action = process.argv[2]
 if (!['up', 'down', 'reset'].includes(action)) {
   console.error('usage: node scripts/db-local.mjs <up|down|reset>')
   process.exit(2)
+}
+
+const own = ownPostgres()
+if (own) {
+  const where = `your own Postgres at ${describeUrl(own.url)} (${own.source})`
+  if (action === 'down') {
+    console.log(`[db-local] nothing to stop: ${where} runs as its own service.`)
+    process.exit(0)
+  }
+  let target = null
+  if (action === 'reset') {
+    try {
+      target = resetTarget(own.url)
+    } catch (err) {
+      console.error(`[db-local] ${err.message}`)
+      process.exit(1)
+    }
+  }
+  try {
+    if (target) {
+      console.log(`[db-local] resetting ${where}: dropping and re-creating the database…`)
+      await resetOwnPostgres(target)
+      console.log('[db-local] re-created empty; restart dev:local once setup has run.')
+    }
+    process.stdout.write(`[db-local] ${where} — no container to start; waiting for it `)
+    await waitForOwnPostgres(own.url)
+    console.log('— ready')
+  } catch (err) {
+    const why = connectionError(err)
+    console.error(`\n[db-local] ${where}: ${why.text}`)
+    if (why.notRunning) console.error('           Is its service running? On Windows: Get-Service postgresql*')
+    process.exit(1)
+  }
+  process.exit(0)
 }
 
 // Every token below is a trusted literal (engine name, compose file, static
@@ -57,7 +104,8 @@ const engine =
 if (!engine) {
   console.error(
     '[db-local] neither `podman` nor `docker` is on PATH.\n' +
-      '           Install Podman (https://podman.io) or Docker, or set FRAMADA_CONTAINER_ENGINE.'
+      '           Install Podman (https://podman.io) or Docker, or set FRAMADA_CONTAINER_ENGINE.\n' +
+      '           Or use a Postgres you run yourself: put its address in backend/.db-local-url.'
   )
   process.exit(1)
 }
@@ -72,7 +120,13 @@ function compose(...args) {
     stdio: 'inherit',
     cwd: backendDir,
   })
-  if (res.status !== 0) process.exit(res.status ?? 1)
+  if (res.status !== 0) {
+    console.error(
+      `[db-local] ${engine} compose failed — is ${engine === 'docker' ? 'Docker Desktop' : 'the Podman machine'} running?\n` +
+        '           Or use a Postgres you run yourself: put its address in backend/.db-local-url.'
+    )
+    process.exit(res.status ?? 1)
+  }
 }
 
 function waitForPostgres() {

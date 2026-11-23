@@ -9,6 +9,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { AddWalkInSheet } from '@/features/appointments/components/add-walk-in-sheet'
+import { browserAsks } from './_browser-asks'
 import { renderWithRouter } from './_test-utils'
 
 beforeAll(() => {
@@ -103,5 +104,35 @@ describe('AddWalkInSheet block-time check [Medium]', () => {
 
     await waitFor(() => expect(mockGetDoctorUnavailability).toHaveBeenCalled())
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+})
+
+// Task 8.13 — a walk-in has no date, no time and no preset patient (the visit is "right now"), and the
+// catalogue loading fills nothing in: an untouched sheet is clean, and what the person chooses is work.
+describe('AddWalkInSheet — the leave-page prompt (Task 8.13)', () => {
+  it('a seeded date or preset patient does not arm the guard', async () => {
+    const user = userEvent.setup()
+    const onOpenChange = vi.fn()
+    renderWithRouter(<AddWalkInSheet open onOpenChange={onOpenChange} />)
+    await screen.findByText('Pick patient')
+    expect(browserAsks()).toBe(false)
+
+    await user.keyboard('{Escape}')
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(screen.queryByText('Discard unsaved changes?')).not.toBeInTheDocument()
+  })
+
+  it('a patient chosen is work: the browser asks, and so does closing the sheet', async () => {
+    const user = userEvent.setup()
+    const onOpenChange = vi.fn()
+    renderWithRouter(<AddWalkInSheet open onOpenChange={onOpenChange} />)
+
+    await user.click(await screen.findByText('Pick patient'))
+    expect(browserAsks()).toBe(true)
+    await user.keyboard('{Escape}')
+
+    expect(await screen.findByText('Discard unsaved changes?')).toBeInTheDocument()
+    expect(onOpenChange).not.toHaveBeenCalled()
   })
 })

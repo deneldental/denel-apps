@@ -8,7 +8,8 @@
  * code path" — the per-resource config (date fields, ordering, schema) is
  * exactly where a factory goes wrong.
  *
- * Gated on DATABASE_URL like every other integration test.
+ * Gated on a database on this machine whose name is `denel` or
+ * `denel_*` (`isLocalDb`: these tests COMMIT rows).
  */
 
 import { randomUUID } from 'node:crypto'
@@ -16,7 +17,7 @@ import { eq, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
-import { noDb } from './_setup'
+import { isLocalDb, TEST_PASSWORD } from './_session'
 
 vi.mock('../../src/lib/rbac')
 vi.mock('../../src/lib/audit', () => ({ createAuditLog: vi.fn() }))
@@ -66,7 +67,7 @@ const patch = (path: string, body: unknown) =>
     body: JSON.stringify(body),
   })
 
-describe.skipIf(noDb)('staff personal-data child records', () => {
+describe.skipIf(!isLocalDb)('staff personal-data child records', () => {
   beforeAll(async () => {
     const db = getDb(process.env.DATABASE_URL!)
     const admin = await db.query.user.findFirst({
@@ -277,7 +278,7 @@ describe.skipIf(noDb)('staff personal-data child records', () => {
       body: JSON.stringify({
         name: 'Dual Write',
         email,
-        defaultPassword: 'a-long-enough-password',
+        defaultPassword: TEST_PASSWORD,
         emergencyContactName: 'Ama Mensah',
         emergencyContactRelationship: 'Sister',
         emergencyContactPhone: '+233201234567',
@@ -338,7 +339,7 @@ describe.skipIf(noDb)('staff personal-data child records', () => {
       body: JSON.stringify({
         name: 'Phone Only',
         email,
-        defaultPassword: 'a-long-enough-password',
+        defaultPassword: TEST_PASSWORD,
         emergencyContactPhone: '+233201112222',
       }),
     })

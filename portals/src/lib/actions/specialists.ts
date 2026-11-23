@@ -1,4 +1,5 @@
-import { api } from '@/lib/api-client'
+import type { LoginHolder } from '@denel/rbac'
+import { type ApiResponse, api } from '@/lib/api-client'
 
 export type SpecialistType = 'internal' | 'external'
 
@@ -16,8 +17,19 @@ export type Specialist = {
    * from the specialist screens (D17 / F48).
    */
   signInEmail?: string | null
+  /**
+   * Why Deactivate / Reactivate is not available to THIS viewer, in the server's own words — their
+   * own account (deactivating suspends their login), or a login only an Administrator may manage —
+   * or null. Only the detail response carries it; PATCH and DELETE refuse with the same sentence.
+   */
+  statusRefusal?: string | null
   contactPhone: string | null
   tin: string | null
+  /**
+   * The doctor's registration number, printed on their prescriptions (Task 8.16). Typed by an
+   * administrator on this page; null or absent = not entered yet.
+   */
+  registrationNumber?: string | null
   specialistType: SpecialistType
   userId: string | null
   defaultCommissionRate: number
@@ -107,22 +119,37 @@ export async function deactivateSpecialist(id: string) {
   return api.delete<Specialist>(`/api/specialists/${id}`)
 }
 
+/**
+ * What changing a specialist's status did to their login, when the server says (the shape the staff
+ * routes answer with, `login` beside `data`): `suspended` means they cannot sign in, and `heldBy` is
+ * whose the closing is. Reactivating someone whose login stays closed is told to the person who did
+ * it (UX-21).
+ */
+export interface SpecialistLoginOutcome {
+  state: 'none' | 'suspended' | 'open'
+  changed: boolean
+  heldBy: LoginHolder | null
+}
+
 export async function reactivateSpecialist(id: string) {
-  return api.patch<Specialist>(`/api/specialists/${id}`, { isActive: true })
+  return api.patch<Specialist>(`/api/specialists/${id}`, { isActive: true }) as Promise<
+    ApiResponse<Specialist> & { login?: SpecialistLoginOutcome }
+  >
 }
 
 export type GrantedSpecialistLogin = {
   specialistId: string
   userId: string
-  /** The employment record now linked — created if the specialist had none. */
-  staffRowId: string
+  /** The employment record the login was linked to, when HR had already made one; null otherwise.
+   *  Granting a login never creates one. */
+  staffRowId: string | null
   specialist: Specialist
 }
 
 /**
- * Give an existing specialist a portal login. Turns an external specialist into
- * an internal one (employment record + `doctor` login) in a single request —
- * editing the Type field alone never could. The email is lowercased server-side.
+ * Give an existing specialist a portal login (a `doctor` login, portal scope). Turns an external
+ * specialist into an internal one in a single request — editing the Type field alone never could.
+ * No employment record is created. The email is lowercased server-side.
  */
 export async function grantSpecialistLogin(id: string, input: { email: string; password: string }) {
   return api.post<GrantedSpecialistLogin>(`/api/specialists/${id}/grant-login`, input)

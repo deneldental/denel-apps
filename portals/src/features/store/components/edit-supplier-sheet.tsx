@@ -62,6 +62,7 @@ export function EditSupplierSheet({
     notes !== (supplier.notes ?? '')
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })

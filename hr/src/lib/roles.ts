@@ -1,22 +1,13 @@
 // Canonical role options for audience/role pickers, derived from the
-// @denel/rbac ROLES enum (the same ids stored on user.roleId). This replaces
-// the hard-coded list that used to live in the staff __mock__ module.
+// @denel/rbac ROLE_NAMES (the same ids stored on user.roleId, with the one
+// name every screen uses for them). This replaces the hard-coded list that
+// used to live in the staff __mock__ module.
 
-import { type InterfaceScope, ROLE_SCOPES, ROLES } from '@/lib/modules'
+import { type InterfaceScope, ROLE_NAMES, ROLE_SCOPES } from '@/lib/modules'
 
-const ROLE_LABELS: Record<string, string> = {
-  [ROLES.ADMIN]: 'Admin',
-  [ROLES.DOCTOR]: 'Doctor',
-  [ROLES.RECEPTIONIST]: 'Receptionist',
-  [ROLES.LAB_TECHNICIAN]: 'Lab Technician',
-  [ROLES.EXTERNAL_TRAINER]: 'External Trainer',
-  [ROLES.STAFF]: 'Staff',
-}
-
-export const ROLE_OPTIONS = Object.values(ROLES).map((value) => ({
-  value,
-  label: ROLE_LABELS[value] ?? value,
-})) as ReadonlyArray<{ value: string; label: string }>
+export const ROLE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = Object.entries(
+  ROLE_NAMES
+).map(([value, label]) => ({ value, label }))
 
 const SIGN_IN_LABELS: Record<InterfaceScope, string> = {
   portal: 'Clinic portal',

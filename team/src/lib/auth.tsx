@@ -27,7 +27,7 @@ export interface User {
 
 export interface StartLoginResult {
   ok: boolean
-  /** false → the phone isn't set up for staff sign-in (show the block message). */
+  /** false → this number cannot sign in (show the block message: the server's sentence). */
   enabled?: boolean
   /** true → an OTP was sent; false → trusted device, complete sign-in directly. */
   requiresOtp?: boolean

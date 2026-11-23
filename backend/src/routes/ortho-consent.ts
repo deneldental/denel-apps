@@ -5,12 +5,14 @@ import { getDb } from '../db'
 import { orthoConsentForms, patients } from '../db/schema'
 import { createAuditLog } from '../lib/audit'
 import { generateFileName } from '../lib/file-naming'
+import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { hasOrthoTag, patientIsOrtho } from '../lib/patient-tags-query'
 import { processUploadedConsentForm, validateConsentFormUpload } from '../lib/pdf-utils'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { uploadToCategory } from '../lib/storage-router'
 import type { HonoEnv } from '../lib/types'
+import { uploadProfiles, validateUpload } from '../lib/upload-validation'
 
 const orthoConsentApp = new Hono<HonoEnv>()
 
@@ -149,14 +151,24 @@ orthoConsentApp.post('/process', async (c) => {
     if (!file || !patientName) return c.json({ error: 'Missing required fields' }, 400)
     if (file.type !== 'application/pdf') return c.json({ error: 'Only PDF allowed' }, 400)
 
-    const arrayBuffer = await file.arrayBuffer()
+    // A file a user uploads goes through validateUpload (the repo's rule): its extension, declared type,
+    // size (the pdf profile's 25 MB, which is also the upload body limit) and first bytes (`%PDF` at byte
+    // 0) must agree. The branch below stores these very bytes when no template address is set, so a file
+    // called scan.pdf that is a web page, or a PDF with something in front of its header, never reaches
+    // the bucket.
+    const upload = await validateUpload(file, uploadProfiles.pdf)
+    if (!upload.ok) return c.json({ error: upload.error }, 400)
+    const arrayBuffer = upload.buffer
     const validation = await validateConsentFormUpload(arrayBuffer)
     if (!validation.valid) return c.json({ error: validation.error }, 400)
-    const templateBaseUrl = process.env.PDF_TEMPLATE_BASE_URL
-    if (!templateBaseUrl) {
-      return c.json({ error: 'PDF_TEMPLATE_BASE_URL not configured' }, 500)
-    }
-    const processedBuffer = await processUploadedConsentForm(arrayBuffer, templateBaseUrl)
+    // The wrapped form (the scan between a cover and template pages fetched from this address) is for an
+    // operator who configured one. With no address, or a blank one, the validated scan is stored AS IT IS:
+    // no cover, no template page, nothing fetched (Task 8.16, P2-39: the Framada form left the app, and
+    // the upload stays).
+    const templateBaseUrl = process.env.PDF_TEMPLATE_BASE_URL?.trim()
+    const processedBuffer = templateBaseUrl
+      ? await processUploadedConsentForm(arrayBuffer, templateBaseUrl)
+      : Buffer.from(arrayBuffer)
     // `<name>_<ddMMMyyyy>.pdf` is readable, and it is NOT unique: two patients of the same name on
     // one day, or one patient twice, would write to the same key and a plain PutObject overwrites,
     // so the earlier signed form would be replaced by someone else's. Random bits make it theirs.
@@ -171,7 +183,9 @@ orthoConsentApp.post('/process', async (c) => {
     )
 
     return c.json({ success: true, url: result.url })
-  } catch (_error: unknown) {
+  } catch (error: unknown) {
+    // The detail goes to the log; the browser is given a sentence, never the error or its stack.
+    logError(error, { context: '[ortho-consent] process' })
     return c.json({ error: 'Process failed' }, 500)
   }
 })

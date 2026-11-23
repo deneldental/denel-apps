@@ -100,7 +100,7 @@ export default function DoctorReportsPage() {
     <div className="mx-auto max-w-5xl space-y-4 p-4 sm:p-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Reports</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Doctor Reports</h1>
           <p className="text-sm text-muted-foreground">
             Your week at a glance
             {data?.weekStart ? ` — ${fmtDay(data.weekStart)} to ${fmtDay(data.weekEnd)}` : ''}.

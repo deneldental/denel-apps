@@ -153,7 +153,7 @@ export const SYSTEM_ROLES: RoleDefinition[] = [
     id: 'staff',
     name: 'Staff',
     description:
-      'Baseline non-clinical staff (assistants, hygienists, accountants, support). PWA-only self-service: own attendance, payslip, performance, training, requests, memos.',
+      'Baseline non-clinical staff (assistants, hygienists, accountants, support). Team-app-only self-service: own attendance, payslip, performance, training, requests, memos.',
     isSystem: true,
     scopes: ['pwa'],
     bundleIds: ['bundle_pwa_standard'],

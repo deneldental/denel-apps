@@ -18,18 +18,20 @@
  * small chainable fake that records the upsert so a PUT can be asserted on.
  */
 import { Hono } from 'hono'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
 
 // ── Fake DB ───────────────────────────────────────────────────────────────────
 
 /**
- * Rows the next GET /kv sees; PUT upserts are captured in `upserts`, and a
- * PUT that clears a setting (value null on a nullable key) in `deletes`.
+ * Rows the next GET /kv sees; PUT upserts are captured in `upserts`, a PUT
+ * that clears a setting (value null on a nullable key) in `deletes`, and any
+ * UPDATE in `updates`.
  */
 let storedRows: Array<{ key: string; value: unknown }> = []
 const upserts: Array<Record<string, unknown>> = []
 let deletes = 0
+let updates = 0
 
 function fakeDb() {
   return {
@@ -44,9 +46,10 @@ function fakeDb() {
         return { onConflictDoUpdate: vi.fn(async () => undefined) }
       }),
     })),
-    update: vi.fn(() => ({
-      set: vi.fn(() => ({ where: vi.fn(async () => undefined) })),
-    })),
+    update: vi.fn(() => {
+      updates += 1
+      return { set: vi.fn(() => ({ where: vi.fn(async () => undefined) })) }
+    }),
     delete: vi.fn(() => ({
       where: vi.fn(async () => {
         deletes += 1
@@ -68,9 +71,6 @@ vi.mock('../../src/config/env', () => ({
 }))
 
 vi.mock('../../src/lib/rbac')
-// settings-domain-audit S5-B (CRM): saving `crm:automation_policies` also
-// syncs the two global reminder stages; the sync itself is mocked here.
-vi.mock('../../src/lib/crm-reminder-stages', () => ({ syncCrmReminderStages: vi.fn() }))
 vi.mock('../../src/db', () => ({ getDb: vi.fn(() => fakeDb()) }))
 vi.mock('../../src/lib/logger', () => ({
   logError: vi.fn(),
@@ -90,7 +90,6 @@ vi.mock('../../src/lib/settings-export', () => ({
 
 // ── Imports ───────────────────────────────────────────────────────────────────
 
-import { syncCrmReminderStages } from '../../src/lib/crm-reminder-stages'
 import { checkPermission, getCurrentUser, isAdmin } from '../../src/lib/rbac'
 import { importSettings } from '../../src/lib/settings-export'
 import { getLock, setLock, setLowStockThreshold } from '../../src/lib/settings-store'
@@ -697,81 +696,62 @@ describe('locks — persistence and validation (B4)', () => {
   })
 })
 
-describe('PUT /api/settings/kv/crm:automation_policies — onWrite hook (S5-B)', () => {
-  afterEach(() => {
-    vi.clearAllMocks()
+// Walk P1-11: appointment reminders are set up in one place, Scheduling → Appointment Reminders.
+// The CRM policies used to keep two global reminder stages in step with two switches; they no
+// longer carry those switches, and saving them writes nothing but the setting itself.
+describe('PUT /api/settings/kv/crm:automation_policies — reminders live in Scheduling', () => {
+  const reset = () => {
     upserts.length = 0
     deletes = 0
+    updates = 0
+  }
+  beforeEach(reset)
+  afterEach(() => {
+    vi.clearAllMocks()
+    reset()
   })
 
-  it('syncs the global reminder stages after the upsert, with the normalised policies', async () => {
+  /** What Settings → CRM → Automations saves now. */
+  const POLICIES = {
+    birthdayGreetings: true,
+    birthdaySendTime: '09:00',
+    birthdayTemplate: 'Happy birthday {firstName}',
+    recallCheckupMonths: 6,
+    recallPerioMonths: 3,
+    recallScalingMonths: 6,
+    quietHoursEnabled: true,
+    quietHoursStart: '20:00',
+    quietHoursEnd: '08:00',
+  }
+
+  it('saving crm:automation_policies creates no reminder stages', async () => {
     mockGetCurrentUser.mockResolvedValue(staffUser)
     mockCheckPermission.mockResolvedValue(true)
-    const res = await kvPut('crm:automation_policies', {
-      value: {
-        reminder24h: true,
-        reminder2h: false,
-        reminderTemplate: 'Hi {{patient_name}}',
-        birthdayGreetings: true,
-        birthdaySendTime: '09:00',
-        birthdayTemplate: 'Happy birthday {firstName}',
-        recallCheckupMonths: 6,
-        recallPerioMonths: 3,
-        recallScalingMonths: 6,
-        quietHoursEnabled: true,
-        quietHoursStart: '20:00',
-        quietHoursEnd: '08:00',
-      },
-    })
+    const res = await kvPut('crm:automation_policies', { value: POLICIES })
     expect(res.status).toBe(200)
-    expect(upserts).toHaveLength(1)
-    expect(vi.mocked(syncCrmReminderStages)).toHaveBeenCalledTimes(1)
-    const [, policies, userId] = vi.mocked(syncCrmReminderStages).mock.calls[0]
-    expect(policies).toMatchObject({
+    expect((await res.json()) as JsonBody).toEqual({ success: true })
+    // The setting's own row is the only write: no reminder template, no stage, no update.
+    expect(upserts).toEqual([
+      expect.objectContaining({ key: 'crm:automation_policies', value: POLICIES }),
+    ])
+    expect(updates).toBe(0)
+    expect(deletes).toBe(0)
+  })
+
+  it('a body that still carries the old reminder fields is accepted', async () => {
+    // A tab opened before the change, or an old export, still sends the three fields.
+    mockGetCurrentUser.mockResolvedValue(staffUser)
+    mockCheckPermission.mockResolvedValue(true)
+    const value = {
+      ...POLICIES,
       reminder24h: true,
       reminder2h: false,
-      reminderTemplate: 'Hi {patientName}',
-    })
-    expect(userId).toBe(staffUser.id)
-  })
-
-  it('reports a failed sync instead of pretending the automation applied', async () => {
-    mockGetCurrentUser.mockResolvedValue(staffUser)
-    mockCheckPermission.mockResolvedValue(true)
-    vi.mocked(syncCrmReminderStages).mockRejectedValueOnce(new Error('boom'))
-    const res = await kvPut('crm:automation_policies', {
-      value: {
-        reminder24h: true,
-        reminder2h: true,
-        reminderTemplate: 'x',
-        birthdayGreetings: true,
-        birthdaySendTime: '09:00',
-        birthdayTemplate: 'y',
-        recallCheckupMonths: 6,
-        recallPerioMonths: 3,
-        recallScalingMonths: 6,
-        quietHoursEnabled: false,
-        quietHoursStart: '20:00',
-        quietHoursEnd: '08:00',
-      },
-    })
-    expect(res.status).toBe(500)
-    expect(((await res.json()) as JsonBody).error).toMatch(/saved/i)
-  })
-
-  it('leaves keys without a hook untouched', async () => {
-    mockGetCurrentUser.mockResolvedValue(staffUser)
-    mockCheckPermission.mockResolvedValue(true)
-    const res = await kvPut('inventory:policies', {
-      value: {
-        expiryWarningDays: 90,
-        criticalExpiryDays: 30,
-        valuationMethod: 'fifo',
-        adjustmentReasons: ['x'],
-      },
-    })
+      reminderTemplate: 'Hi {{patient_name}}',
+    }
+    const res = await kvPut('crm:automation_policies', { value })
     expect(res.status).toBe(200)
-    expect(vi.mocked(syncCrmReminderStages)).not.toHaveBeenCalled()
+    expect(upserts).toEqual([expect.objectContaining({ key: 'crm:automation_policies', value })])
+    expect(updates).toBe(0)
   })
 })
 

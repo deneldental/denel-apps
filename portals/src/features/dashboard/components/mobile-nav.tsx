@@ -21,6 +21,11 @@ import { useModuleVisibility } from '@/shared/hooks/use-module-visibility'
  */
 interface MobileNavProps {
   onNavigate: () => void
+  /**
+   * True once the session belongs to someone. The hidden-modules read is session-guarded, so a
+   * visit that is not signed in must not make it. Defaults to true: the shell always says.
+   */
+  signedIn?: boolean
 }
 
 function isSubItemActive(to: string, pathname: string, search: string): boolean {
@@ -102,8 +107,8 @@ function MobileNavItem({ item, onNavigate }: { item: NavItem; onNavigate: () => 
   )
 }
 
-export function MobileNav({ onNavigate }: MobileNavProps) {
-  const { hiddenIds } = useModuleVisibility()
+export function MobileNav({ onNavigate, signedIn = true }: MobileNavProps) {
+  const { hiddenIds } = useModuleVisibility(signedIn)
   const branding = useBranding()
   const permissions = usePermissions()
 

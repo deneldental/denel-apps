@@ -1,3 +1,4 @@
+import { chartTeethAsFdi } from '@denel/utils'
 import {
   AlertTriangle,
   ChevronDown,
@@ -9,7 +10,11 @@ import {
 import { useEffect, useState } from 'react'
 import { Odontogram } from 'react-odontogram'
 import { toast } from 'sonner'
-import { useClinicalPreferences } from '@/features/clinical/use-clinical-preferences'
+import { ODONTOGRAM_NOTATION } from '@/features/clinical/preferences'
+import {
+  useClinicalPreferences,
+  useToothNotation,
+} from '@/features/clinical/use-clinical-preferences'
 import { getItems } from '@/lib/actions/items'
 import { isOrthoPatient } from '@/lib/actions/patient-tags'
 import { getServices } from '@/lib/actions/services'
@@ -47,6 +52,7 @@ import {
 import { surfaceApiError } from '@/shared/lib/api-error'
 import { uploadCaseImage } from '@/shared/lib/upload-blob'
 import { formatAmount } from '@/shared/utils/currency'
+import { stageLabel } from '../stage-labels'
 import type { CaseStage } from './case-detail-sheet'
 import { Icd10MultiSelect, type Icd10Selection } from './icd10-multiselect'
 
@@ -102,7 +108,12 @@ type DrugEntry = {
   dosage: string
   frequency: string
   duration: string
-  quantity: number
+  /**
+   * What to dispense: the doctor's instruction on the printed prescription, for EVERY drug (Task 8.16).
+   * Empty until the doctor gives one, except for an inventory-linked drug, which starts at 1 (that much
+   * is taken from stock when the prescription is saved). Saving needs 1 or more for every drug.
+   */
+  quantity?: number
   notes?: string
 }
 type TreatmentEntry = {
@@ -118,6 +129,7 @@ type TreatmentEntry = {
   estimatedCost?: number
 }
 type TreatmentStage = { name: string; entries: TreatmentEntry[] }
+/** `teeth` are FDI numbers written as text (`['46']`); the chart's row says so with `notation: 'fdi'`. */
 type DentalCondition = { type: string; label: string; color: string; teeth: string[] }
 type GalleryImage = { name: string; dataUrl: string }
 
@@ -135,41 +147,6 @@ const DENTAL_CONDITIONS = [
   { value: 'calculus', label: 'Calculus / Tartar', color: '#f97316' },
   { value: 'abscess', label: 'Abscess', color: '#7c3aed' },
 ]
-
-const UNIVERSAL_TO_INTERNAL: Record<string, string> = {
-  '1': 'teeth-18',
-  '2': 'teeth-17',
-  '3': 'teeth-16',
-  '4': 'teeth-15',
-  '5': 'teeth-14',
-  '6': 'teeth-13',
-  '7': 'teeth-12',
-  '8': 'teeth-11',
-  '9': 'teeth-21',
-  '10': 'teeth-22',
-  '11': 'teeth-23',
-  '12': 'teeth-24',
-  '13': 'teeth-25',
-  '14': 'teeth-26',
-  '15': 'teeth-27',
-  '16': 'teeth-28',
-  '17': 'teeth-38',
-  '18': 'teeth-37',
-  '19': 'teeth-36',
-  '20': 'teeth-35',
-  '21': 'teeth-34',
-  '22': 'teeth-33',
-  '23': 'teeth-32',
-  '24': 'teeth-31',
-  '25': 'teeth-41',
-  '26': 'teeth-42',
-  '27': 'teeth-43',
-  '28': 'teeth-44',
-  '29': 'teeth-45',
-  '30': 'teeth-46',
-  '31': 'teeth-47',
-  '32': 'teeth-48',
-}
 
 type StageOption = { value: StageType; label: string; description: string; orthoOnly?: boolean }
 
@@ -276,7 +253,7 @@ function DrugHistoryAllergiesForm({
           type="drug-history-items"
           value={drugs}
           onChange={(next) => onChange({ ...value, drugs: next })}
-          placeholder="Select Prescriptions…"
+          placeholder="Select medicines…"
         />
       </div>
       <div className="space-y-1.5">
@@ -341,7 +318,9 @@ function DiagnosisForm({
   )
 }
 
-// ─── Dental chart sub-form (unchanged from v1) ────────────────────────────────
+// ─── Dental chart sub-form ────────────────────────────────────────────────────
+// The chart stores FDI (`teeth: ['46']`, row marked `notation: 'fdi'` when saved) whatever notation
+// the clinic shows; the clinic's notation (Settings → Charting Preferences) only labels the teeth.
 
 function ChartSection({
   value,
@@ -350,6 +329,7 @@ function ChartSection({
   value: Record<string, unknown>
   onChange: (v: Record<string, unknown>) => void
 }) {
+  const { notation, toothLabel } = useToothNotation()
   const conditions = (value.conditions as DentalCondition[]) ?? []
   const [selectedTeeth, setSelectedTeeth] = useState<string[]>([])
   const [pendingCondType, setPendingCondType] = useState('')
@@ -377,14 +357,14 @@ function ChartSection({
         <Label className="text-xs">Select affected teeth</Label>
         <Odontogram
           key={chartKey}
-          notation="Universal"
+          notation={ODONTOGRAM_NOTATION[notation]}
           layout="square"
-          onChange={(teeth) => setSelectedTeeth(teeth.map((t) => t.notations.universal))}
+          onChange={(teeth) => setSelectedTeeth(teeth.map((t) => t.notations.fdi))}
           teethConditions={conditions.map((cond) => ({
             label: cond.label,
             fillColor: cond.color,
             outlineColor: cond.color,
-            teeth: cond.teeth.map((u) => UNIVERSAL_TO_INTERNAL[u]).filter(Boolean),
+            teeth: cond.teeth.map((fdi) => `teeth-${fdi}`),
           }))}
           styles={{ maxWidth: '100%' }}
         />
@@ -394,7 +374,7 @@ function ChartSection({
         <div className="rounded-md bg-muted/30 border border-border px-2.5 py-2 min-h-[36px]">
           {selectedTeeth.length > 0 ? (
             <p className="text-xs font-mono leading-relaxed break-all">
-              {selectedTeeth.join(', ')}
+              {selectedTeeth.map(toothLabel).join(', ')}
             </p>
           ) : (
             <p className="text-xs text-muted-foreground italic">None selected</p>
@@ -451,7 +431,7 @@ function ChartSection({
                 <div className="flex-1 min-w-0">
                   <p className="text-xs font-medium truncate">{cond.label}</p>
                   <p className="text-[10px] text-muted-foreground font-mono truncate">
-                    {cond.teeth.join(', ')}
+                    {cond.teeth.map(toothLabel).join(', ')}
                   </p>
                 </div>
                 <button
@@ -952,9 +932,10 @@ function PrescriptionPicker({
           value={query}
           onChange={(e) => {
             setQuery(e.target.value)
-            // Typing manually clears the inventory link so we don't double-deduct.
+            // Typing manually clears the inventory link so we don't double-deduct. The drug is free
+            // text now, so its quantity is the doctor's to give again rather than the 1 a pick set.
             if (drug.inventoryItemId) {
-              onChange({ medication: e.target.value, inventoryItemId: null })
+              onChange({ medication: e.target.value, inventoryItemId: null, quantity: undefined })
             } else {
               onChange({ medication: e.target.value })
             }
@@ -979,6 +960,8 @@ function PrescriptionPicker({
                     onChange({
                       medication: item.name,
                       inventoryItemId: item.id,
+                      // An inventory-linked drug keeps its default 1 (a quantity already typed stays).
+                      quantity: drug.quantity ?? 1,
                     })
                     setQuery(item.name)
                     setOpen(false)
@@ -1172,6 +1155,23 @@ function FrequencyInput({
   )
 }
 
+/**
+ * The first drug of a prescription that has no whole quantity of 1 or more, by name; null when every drug
+ * has one (Task 8.16). A quantity is a count of things to hand over: 2.5 is refused like none, because the
+ * paper would print "Quantity: 2.5" and, for a drug from the inventory, the server takes that very number
+ * from stock. A row with no drug name is not a drug (the server skips it too), so it is not asked.
+ */
+function drugMissingQuantity(medications: unknown): string | null {
+  if (!Array.isArray(medications)) return null
+  for (const drug of medications as DrugEntry[]) {
+    const name = drug.medication?.trim()
+    if (!name) continue
+    const quantity = Number(drug.quantity)
+    if (drug.quantity == null || !Number.isInteger(quantity) || quantity < 1) return name
+  }
+  return null
+}
+
 function PrescriptionForm({
   value,
   onChange,
@@ -1199,7 +1199,8 @@ function PrescriptionForm({
           dosage: (value.dosage as string) || '',
           frequency: (value.frequency as string) || '',
           duration: (value.duration as string) || '',
-          quantity: 1,
+          // The old one-drug shape never held a quantity: it is not made up now.
+          quantity: undefined,
           notes: (value.notes as string) || '',
         },
       ]
@@ -1211,7 +1212,8 @@ function PrescriptionForm({
           dosage: '',
           frequency: '',
           duration: defaultDuration,
-          quantity: 1,
+          // A free-text drug starts with no quantity: the doctor gives it.
+          quantity: undefined,
         },
       ]
     }
@@ -1235,7 +1237,7 @@ function PrescriptionForm({
           dosage: '',
           frequency: '',
           duration: defaultDuration,
-          quantity: 1,
+          quantity: undefined,
         },
       ],
     })
@@ -1324,20 +1326,26 @@ function PrescriptionForm({
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label className="text-xs">Quantity</Label>
+                    <Label htmlFor={`rx-quantity-${idx}`} className="text-xs">
+                      Quantity to dispense
+                    </Label>
                     <Input
+                      id={`rx-quantity-${idx}`}
                       type="number"
                       min={1}
-                      value={drug.quantity}
+                      step={1}
+                      value={drug.quantity ?? ''}
                       onChange={(e) =>
-                        updateDrug(idx, { quantity: Math.max(1, Number(e.target.value)) })
+                        updateDrug(idx, {
+                          quantity: e.target.value === '' ? undefined : Number(e.target.value),
+                        })
                       }
                       className="h-8 text-sm"
-                      disabled={!drug.inventoryItemId}
+                      placeholder="e.g. 21"
                       title={
                         drug.inventoryItemId
-                          ? 'Amount deducted from inventory'
-                          : 'Link to inventory to track quantity'
+                          ? 'The amount to dispense. It is also taken from inventory when this prescription is saved.'
+                          : 'The amount to dispense. It is printed on the prescription and not taken from inventory.'
                       }
                     />
                   </div>
@@ -1701,6 +1709,53 @@ interface Props {
   onSuccess: (stage: CaseStage) => void
 }
 
+/**
+ * What an Edit sheet starts as: the stored stage as the sheet seeded itself with it. That is the two
+ * forms (an old dental chart already read as FDI, see `chartInFdi`) and the two choices beside them,
+ * the visit date and the plan item. The person's work is what differs from it.
+ */
+type StartingForms = {
+  form: Record<string, unknown>
+  chart: Record<string, unknown>
+  visitDate: string
+  planItemId: string
+}
+
+/**
+ * Stage data is plain JSON: two are the same when every key holds the same value. The forms copy
+ * their data with a spread, so a key nobody touched still holds the very same value and is told apart
+ * by identity; only a key that differs is serialised (stage data can hold large images, and this
+ * runs on every render once the person has changed something).
+ */
+function sameData(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  if (a === b) return true
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (Object.is(a[key], b[key])) continue
+    if (JSON.stringify(a[key]) !== JSON.stringify(b[key])) return false
+  }
+  return true
+}
+
+/**
+ * A stored dental chart as the sheet works on it: each condition's teeth as FDI text and the row
+ * marked `notation: 'fdi'`, which is what saving it writes. A chart saved before Task 8.14 has no
+ * marker and holds Universal numbers, so opening it for edit reads it as FDI here, in memory (a value
+ * that is no tooth is dropped); the stored row is not touched until the person saves.
+ */
+function chartInFdi(stored: Record<string, unknown>): Record<string, unknown> {
+  const conditions = Array.isArray(stored.conditions)
+    ? (stored.conditions as DentalCondition[])
+    : []
+  return {
+    ...stored,
+    conditions: conditions.map((condition) => ({
+      ...condition,
+      teeth: chartTeethAsFdi(stored, condition.teeth).map(String),
+    })),
+    notation: 'fdi',
+  }
+}
+
 export function AddStageSheet({
   caseId,
   patientId,
@@ -1714,6 +1769,8 @@ export function AddStageSheet({
   const [stageType, setStageType] = useState<StageType | null>(null)
   const [formData, setFormData] = useState<Record<string, unknown>>({})
   const [chartData, setChartData] = useState<Record<string, unknown>>({})
+  // Set by the Edit seed (and cleared with the forms): what "unchanged" means for an Edit sheet.
+  const [starting, setStarting] = useState<StartingForms | null>(null)
   const [examTab, setExamTab] = useState<'diagnosis' | 'chart' | null>(null)
   const [stageStatusChanges, setStageStatusChanges] = useState<Record<string, string>>({})
   const dosageUnits = DEFAULT_DOSAGE_UNITS
@@ -1782,20 +1839,30 @@ export function AddStageSheet({
     const incomingType =
       editStage.stageType === 'medication' ? 'prescription' : (editStage.stageType as StageType)
     setStageType(incomingType)
-    setVisitDate(editStage.visitDate ?? new Date(editStage.createdAt).toISOString().slice(0, 10))
-    setPlanItemId(editStage.planItemId ?? '')
+    const startDate =
+      editStage.visitDate ?? new Date(editStage.createdAt).toISOString().slice(0, 10)
+    // A stage tied to no plan item starts on the select's "None" item, as the add sheet's does.
+    const startPlanItem = editStage.planItemId ?? 'unlinked'
+    setVisitDate(startDate)
+    setPlanItemId(startPlanItem)
     const d = editStage.data
     if (editStage.stageType === 'examination') {
       const subType = (d as Record<string, unknown>).subType
       if (subType === 'chart') {
-        setChartData(d)
+        // An older chart (Universal numbers, no marker) is read as FDI here, in memory. That
+        // is how the form starts, so it is not the person's work.
+        const chart = chartInFdi(d)
+        setChartData(chart)
         setExamTab('chart')
+        setStarting({ form: {}, chart, visitDate: startDate, planItemId: startPlanItem })
       } else {
         setFormData(d)
         setExamTab('diagnosis')
+        setStarting({ form: d, chart: {}, visitDate: startDate, planItemId: startPlanItem })
       }
     } else {
       setFormData(d)
+      setStarting({ form: d, chart: {}, visitDate: startDate, planItemId: startPlanItem })
     }
   }, [open, editStage])
 
@@ -1803,6 +1870,7 @@ export function AddStageSheet({
     setStageType(null)
     setFormData({})
     setChartData({})
+    setStarting(null)
     setExamTab(null)
     setStageStatusChanges({})
     setVisitDate(todayStr)
@@ -1825,7 +1893,8 @@ export function AddStageSheet({
     if (stageType === 'examination') {
       data =
         examTab === 'chart'
-          ? { subType: 'chart', ...chartData }
+          ? // The chart stores FDI, whatever notation the clinic shows: the marker says so.
+            { subType: 'chart', ...chartData, notation: 'fdi' }
           : { subType: 'diagnosis', ...formData }
     } else if (stageType === 'review') {
       data = { ...formData }
@@ -1861,6 +1930,16 @@ export function AddStageSheet({
             finalCost: e.finalCost,
           })),
         })),
+      }
+    }
+
+    // A prescription says how much to dispense, for EVERY drug: a pharmacy never reads a default the
+    // doctor did not choose. The first drug with none is named (Task 8.16, P2-18).
+    if (stageType === 'prescription') {
+      const unmeasured = drugMissingQuantity(data.medications)
+      if (unmeasured) {
+        toast.error(`Enter the quantity to dispense for ${unmeasured}`)
+        return
       }
     }
 
@@ -2039,9 +2118,19 @@ export function AddStageSheet({
     }
   }
 
-  const currentLabel = STAGE_OPTIONS.find((o) => o.value === stageType)?.label ?? stageType ?? ''
+  // The picker offers ten stage types; Edit is offered on every stage, so a legacy or estimate
+  // stage is named by the shared map, never by its key.
+  const currentLabel =
+    STAGE_OPTIONS.find((o) => o.value === stageType)?.label ?? stageLabel(stageType ?? '')
 
-  const isDirty = Object.keys(formData).length > 0 || Object.keys(chartData).length > 0
+  // An Edit sheet starts as the stored stage, so only what differs from it is work (the two forms,
+  // the visit date and the plan item); an Add sheet starts empty.
+  const isDirty = starting
+    ? !sameData(formData, starting.form) ||
+      !sameData(chartData, starting.chart) ||
+      visitDate !== starting.visitDate ||
+      planItemId !== starting.planItemId
+    : Object.keys(formData).length > 0 || Object.keys(chartData).length > 0
 
   function handleClose() {
     reset()
@@ -2049,6 +2138,7 @@ export function AddStageSheet({
   }
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: handleClose,
   })
@@ -2056,7 +2146,10 @@ export function AddStageSheet({
   return (
     <>
       <Sheet open={open} onOpenChange={guardedOnOpenChange}>
-        <SheetContent className="w-full sm:!max-w-[40vw] flex flex-col p-0 overflow-hidden">
+        <SheetContent
+          className="w-full sm:!max-w-[40vw] flex flex-col p-0 overflow-hidden"
+          aria-describedby={undefined}
+        >
           <SheetHeader className="px-6 pt-6 pb-4 border-b shrink-0">
             <SheetTitle>{isEdit ? 'Edit stage' : 'Add stage'}</SheetTitle>
           </SheetHeader>
@@ -2074,7 +2167,8 @@ export function AddStageSheet({
                         <SelectValue placeholder="Select plan item (optional)" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="">None / Unlinked</SelectItem>
+                        {/* Radix refuses an item whose value is "": the same sentinel as the add sheet. */}
+                        <SelectItem value="unlinked">None (not tied to a treatment)</SelectItem>
                         {planItems.map((pi) => (
                           <SelectItem key={pi.id} value={pi.id}>
                             {pi.procedureName} {pi.status === 'completed' ? '(Completed)' : ''}
@@ -2129,7 +2223,7 @@ export function AddStageSheet({
                         <SelectValue placeholder="Select plan item (optional)" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="unlinked">None / Unlinked</SelectItem>
+                        <SelectItem value="unlinked">None (not tied to a treatment)</SelectItem>
                         {planItems.map((pi) => (
                           <SelectItem key={pi.id} value={pi.id}>
                             {pi.procedureName} {pi.status === 'completed' ? '(Completed)' : ''}

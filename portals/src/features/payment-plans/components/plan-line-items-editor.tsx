@@ -1,5 +1,6 @@
 import { Check, ChevronDown, Plus, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { commissionRateFor } from '@/features/payment-plans/utils/commission-rate'
 import { getServiceDoctors, getServices } from '@/lib/actions/services'
 import { listSpecialistDirectory, type SpecialistDirectoryEntry } from '@/lib/actions/specialists'
 import { useApiQuery } from '@/lib/query'
@@ -43,7 +44,8 @@ export interface PlanLine {
   discountType: PlanLineDiscountType
   discountValue: number
   doctorId: string | null
-  /** null = use the doctor's default at billing time (or 0 for internal). */
+  /** null = use the doctor's default at billing time. Set by `commissionRateFor` when a doctor is
+   *  picked; 0 only where the service's link says "No commission". */
   commissionRate: number | null
   /**
    * What the line was billed at on the estimate it came from (its `lineTotal`), when it came from
@@ -157,8 +159,6 @@ export function PlanLineItemsEditor({
         doctorId: string
         commissionRate: number | null
         noCommission: boolean
-        specialistType: 'internal' | 'external'
-        defaultCommissionRate: number
       }>
     >
   >(new Map())
@@ -198,8 +198,6 @@ export function PlanLineItemsEditor({
               doctorId: d.doctorId,
               commissionRate: d.commissionRate,
               noCommission: d.noCommission,
-              specialistType: d.specialistType,
-              defaultCommissionRate: d.defaultCommissionRate,
             }))
           : []
       setServiceDoctorsCache((prev) => new Map(prev).set(serviceId, rows))
@@ -236,11 +234,7 @@ export function PlanLineItemsEditor({
       commissionRate: null,
     }
 
-    if (onlyLink && onlyDoctor) {
-      next.commissionRate = onlyLink.noCommission
-        ? 0
-        : (onlyLink.commissionRate ?? onlyDoctor.defaultCommissionRate)
-    }
+    if (onlyLink && onlyDoctor) next.commissionRate = commissionRateFor(onlyDoctor, onlyLink)
 
     patchLine(lineKey, next)
   }
@@ -248,18 +242,11 @@ export function PlanLineItemsEditor({
   async function handlePickDoctor(line: PlanLine, doctorId: string) {
     const sp = specialistById.get(doctorId)
     if (!sp) return
-    if (sp.specialistType === 'internal') {
-      patchLine(line.key, { doctorId, commissionRate: 0 })
-      return
-    }
-    // External — try service_doctors link first; fall back to default.
-    let rate: number = sp.defaultCommissionRate
-    if (line.serviceId) {
-      const links = await fetchServiceDoctors(line.serviceId)
-      const link = links.find((l) => l.doctorId === doctorId)
-      if (link) rate = link.noCommission ? 0 : (link.commissionRate ?? sp.defaultCommissionRate)
-    }
-    patchLine(line.key, { doctorId, commissionRate: rate })
+    // Any doctor, internal or external: the service's link for them first, else their default.
+    const link = line.serviceId
+      ? (await fetchServiceDoctors(line.serviceId)).find((l) => l.doctorId === doctorId)
+      : undefined
+    patchLine(line.key, { doctorId, commissionRate: commissionRateFor(sp, link) })
   }
 
   const totals = useMemo(() => computePlanTotals(value), [value])
@@ -420,7 +407,6 @@ function LineRow({
   const selectedService = line.serviceId ? services.find((s) => s.id === line.serviceId) : null
 
   const doctor = line.doctorId ? specialistById.get(line.doctorId) : null
-  const isInternalDoctor = doctor?.specialistType === 'internal'
   const { subtotal, discount, total } = useMemo(() => computeLineTotal(line), [line])
 
   return (
@@ -433,6 +419,7 @@ function LineRow({
               variant="outline"
               role="combobox"
               aria-expanded={comboOpen}
+              aria-label={`Service: ${selectedService?.name || line.description || 'Select a service…'}`}
               className="h-9 justify-between font-normal"
               disabled={disabled}
             >
@@ -520,7 +507,7 @@ function LineRow({
           }
           disabled={disabled}
         >
-          <SelectTrigger className="h-9">
+          <SelectTrigger className="h-9" aria-label={`Doctor: ${doctor?.name ?? 'none'}`}>
             <SelectValue placeholder="Assign doctor" />
           </SelectTrigger>
           <SelectContent>
@@ -533,7 +520,6 @@ function LineRow({
             {specialists.map((s) => (
               <SelectItem key={s.id} value={s.id}>
                 {s.name}
-                <span className="ml-1 text-[10px] text-muted-foreground">({s.specialistType})</span>
               </SelectItem>
             ))}
           </SelectContent>
@@ -605,8 +591,8 @@ function LineRow({
 
       {showCommissionFootnote && line.doctorId && (
         <div className="flex items-center justify-end text-[11px] text-muted-foreground">
-          {isInternalDoctor ? (
-            <span>Internal doctor — no commission</span>
+          {line.commissionRate === 0 ? (
+            <span>No commission</span>
           ) : line.commissionRate != null ? (
             <span>
               Commission: {line.commissionRate}% ={' '}

@@ -9,7 +9,8 @@
  * outcomes, and only a DB read reveals it, which is why this test asserts on
  * the staff row rather than the status code alone.
  *
- * Gated on DATABASE_URL like every other integration test.
+ * Gated on a database on this machine whose name is `denel` or
+ * `denel_*` (`isLocalDb`: these tests COMMIT rows).
  */
 
 import { randomUUID } from 'node:crypto'
@@ -17,7 +18,7 @@ import { eq, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
-import { noDb } from './_setup'
+import { isLocalDb } from './_session'
 
 vi.mock('../../src/lib/rbac')
 vi.mock('../../src/lib/audit', () => ({ createAuditLog: vi.fn() }))
@@ -58,7 +59,7 @@ async function currentStaff() {
   return db.query.staff.findFirst({ where: eq(schema.staff.id, staffId) })
 }
 
-describe.skipIf(noDb)('PATCH /profile-change-requests/:id — auto-apply', () => {
+describe.skipIf(!isLocalDb)('PATCH /profile-change-requests/:id — auto-apply', () => {
   beforeAll(async () => {
     const db = getDb(process.env.DATABASE_URL!)
     const admin = await db.query.user.findFirst({

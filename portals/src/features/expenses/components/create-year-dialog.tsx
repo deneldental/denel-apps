@@ -61,6 +61,7 @@ export function CreateYearDialog() {
   const isDirty = year !== '' || selectedMonths.length !== MONTHS.length
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => setOpen(false),
   })

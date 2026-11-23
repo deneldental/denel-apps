@@ -35,6 +35,11 @@ export async function issueUserSession(c: Context<HonoEnv>, userId: string): Pro
   const auth = getAuth(c)
   const { headers } = await auth.api.createServerSession({
     body: { userId },
+    // P1-25 — Better Auth stores the session's device and address from the headers of the call
+    // (`createSession`, better-auth/dist/db/internal-adapter.mjs); without them a Team-app session
+    // was stored with both empty. Headers are not a Request, so the endpoint's server-only guard
+    // (`ctx.request`) still refuses anything that arrived over HTTP.
+    headers: c.req.raw.headers,
     returnHeaders: true,
   })
 

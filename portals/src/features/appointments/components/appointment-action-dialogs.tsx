@@ -10,6 +10,7 @@
 //   - <SendReminderDialog>       — preview the SMS template + patient
 //     phone, confirm, then POST /appointment-workflow/:id/send-confirmation.
 
+import { clinicDayAndTime, previewSms, SMS_TEMPLATE_REGISTRY, textAudience } from '@denel/utils'
 import { format } from 'date-fns'
 import { CalendarClock, Loader2, Send } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
@@ -37,9 +38,11 @@ import {
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { surfaceApiError } from '@/shared/lib/api-error'
 import { localDateISO } from '@/shared/lib/dates'
+import { reminderRecipient } from '@/shared/utils/reminder-recipient'
 
 // ── Shared minimal appointment shape ─────────────────────────────────────────
 // All three dialogs accept whatever appointment shape the caller has; we read
@@ -53,7 +56,14 @@ export interface ActionAppointment {
   /** Needed by the reschedule dialog to pre-check the doctor's block times. */
   doctorId?: string
   durationMinutes?: number | null
-  patient?: { name?: string; phone?: string | null } | null
+  patient?: {
+    name?: string
+    phone?: string | null
+    /** A child's text goes to the guardian, so it is addressed to the guardian (Task 8.9). */
+    isChild?: boolean | null
+    guardianName?: string | null
+    guardianPhone?: string | null
+  } | null
   doctor?: { user?: { name?: string } | null } | null
 }
 
@@ -79,6 +89,7 @@ export function NoPaymentCheckInDialog({
 }: NoPaymentCheckInProps) {
   const [reason, setReason] = useState('')
   const { isSubmitting, submit } = useSubmitGuard()
+  const reasonTooShort = reason.trim().length < MIN_NO_PAYMENT_REASON
 
   useEffect(() => {
     if (!open) {
@@ -128,17 +139,21 @@ export function NoPaymentCheckInDialog({
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             disabled={isSubmitting}
+            aria-describedby={reasonTooShort ? 'no-pay-reason-hint' : undefined}
             autoFocus
           />
+          {/* The button stays off until the reason is long enough; say why rather than nothing. */}
+          {reasonTooShort && (
+            <p id="no-pay-reason-hint" className="text-xs text-muted-foreground">
+              Type at least {MIN_NO_PAYMENT_REASON} characters.
+            </p>
+          )}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isSubmitting}>
             Cancel
           </Button>
-          <Button
-            onClick={handleConfirm}
-            disabled={isSubmitting || reason.trim().length < MIN_NO_PAYMENT_REASON}
-          >
+          <Button onClick={handleConfirm} disabled={isSubmitting || reasonTooShort}>
             {isSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Confirm check-in
           </Button>
@@ -331,19 +346,36 @@ interface SendReminderDialogProps {
   onSent?: () => void
 }
 
-/** Mirror of the backend's hardcoded confirmation SMS template
- *  (backend/src/routes/appointment-workflow.ts) so the preview shown to the
- *  receptionist matches what the patient receives. The trailing confirmation
- *  URL is server-generated (token rotates per send) — we show a placeholder.
- *  Uses date-fns format() with fixed locale-neutral patterns so server and
- *  browser renderings are identical regardless of the user's locale. */
-function buildReminderPreview(appt: ActionAppointment): string {
-  const date = new Date(appt.date)
-  const patientName = appt.patient?.name || 'Patient'
-  const doctorName = appt.doctor?.user?.name || 'your doctor'
-  const dateStr = format(date, 'MM/dd/yyyy')
-  const timeStr = format(date, 'hh:mm a')
-  return `Hi ${patientName}, reminder: appointment at Denel Dental on ${dateStr} at ${timeStr} with ${doctorName}. Confirm or cancel: <confirmation-link>`
+/**
+ * The confirmation text as the patient will get it (backend/src/routes/appointment-workflow.ts), so
+ * the preview shown to the receptionist is what is sent (final review R3a-04): the registry's text,
+ * the clinic's name as every patient text says it (Clinic Info's Short name), and the day and time
+ * written by `clinicDayAndTime` - the clinic's zone, "Mon, 2 Nov" and "10:00 am" - the very function
+ * the server uses. A text edited in CRM -> SMS Templates is the server's to know; the preview shows the
+ * shipped one. The trailing confirmation link is made on send (the token rotates per send), so it is
+ * shown as a placeholder. The link goes to a child's guardian, so the text is addressed to the
+ * guardian and says whose appointment it is (`textAudience`, the server's own rule, Task 8.9).
+ */
+export function buildReminderPreview(appt: ActionAppointment, clinicName: string): string {
+  const { date, time } = clinicDayAndTime(new Date(appt.date))
+  return previewSms(
+    'appointment:confirm_link',
+    SMS_TEMPLATE_REGISTRY['appointment:confirm_link'].defaultText,
+    {
+      patientName: appt.patient?.name || 'Patient',
+      ...textAudience({
+        name: appt.patient?.name,
+        isChild: appt.patient?.isChild,
+        guardianName: appt.patient?.guardianName,
+        guardianPhone: appt.patient?.guardianPhone,
+      }),
+      clinicName,
+      date,
+      time,
+      doctor: appt.doctor?.user?.name || 'your doctor',
+      url: '<confirmation-link>',
+    }
+  )
 }
 
 export function SendReminderDialog({
@@ -353,13 +385,18 @@ export function SendReminderDialog({
   onSent,
 }: SendReminderDialogProps) {
   const { isSubmitting, submit } = useSubmitGuard()
+  const clinicName = useClinicSmsName()
 
   if (!appointment) {
     return null
   }
 
-  const message = buildReminderPreview(appointment)
-  const phone = appointment.patient?.phone || null
+  const message = buildReminderPreview(appointment, clinicName)
+  // The number the server texts, and who owns it (a child's guardian, when she has one): the dialog used
+  // to read the patient's OWN phone, which is empty for a child, so it warned and switched Send off
+  // though the server would have texted the guardian (Task 8.9, P2-69).
+  const recipient = reminderRecipient(appointment.patient)
+  const phone = recipient.phone
   const apptDate = new Date(appointment.date)
 
   async function handleSend() {
@@ -388,8 +425,8 @@ export function SendReminderDialog({
             Send appointment reminder?
           </DialogTitle>
           <DialogDescription>
-            The patient will receive an SMS reminder with a confirmation link they can use to
-            confirm or cancel.
+            {recipient.aboutName ? "The child's guardian" : 'The patient'} will receive an SMS
+            reminder with a confirmation link they can use to confirm or cancel.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3 py-1">
@@ -397,7 +434,8 @@ export function SendReminderDialog({
             <div className="flex justify-between gap-2">
               <span className="text-muted-foreground">To</span>
               <span className="font-medium">
-                {appointment.patient?.name ?? 'Unknown patient'}
+                {recipient.name}
+                {recipient.aboutName ? ` (guardian of ${recipient.aboutName})` : ''}
                 {phone ? ` · ${phone}` : ''}
               </span>
             </div>

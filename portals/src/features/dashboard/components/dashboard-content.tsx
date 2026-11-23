@@ -17,6 +17,7 @@ import { useEffect, useState, useTransition } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { AddAppointmentSheet } from '@/features/appointments/components/add-appointment-sheet'
 import { ActionItemsCard } from '@/features/dashboard/components/action-items-card'
+import { NotAvailable } from '@/features/dashboard/components/not-available'
 import { ReportDetailSheet } from '@/features/dashboard/components/report-detail-sheet'
 import type {
   ActionItemsData,
@@ -53,7 +54,8 @@ import { formatCompactCurrency, formatCompactNumber, formatCurrency } from '@/sh
 const SHOW_MONEY_STORAGE_KEY = 'denel.dashboard.showMoney'
 
 type DashboardContentProps = {
-  stats: AdminStats
+  /** `null` when the figures could not be read: the four cards say so instead of showing zeros. */
+  stats: AdminStats | null
   overduePayments: OverduePaymentPlan[]
   recentReports: RecentReport[]
   lowStockItems: LowStockItem[]
@@ -191,7 +193,7 @@ export function DashboardContent({
             <div className="space-y-2">
               <p className="text-sm font-medium text-blue-700 dark:text-blue-400">New Patients</p>
               <p className="text-3xl font-bold text-blue-900 dark:text-blue-100">
-                {formatCompactNumber(stats.totalPatients)}
+                {stats ? formatCompactNumber(stats.totalPatients) : <NotAvailable />}
               </p>
               <p className="text-xs font-medium text-blue-800 dark:text-blue-300">
                 {getPeriodLabel()}
@@ -211,7 +213,13 @@ export function DashboardContent({
                 Total Revenue
               </p>
               <p className="text-3xl font-bold text-green-900 dark:text-green-100">
-                {showMoney ? formatCompactCurrency(stats.totalRevenue) : '••••'}
+                {!stats ? (
+                  <NotAvailable />
+                ) : showMoney ? (
+                  formatCompactCurrency(stats.totalRevenue)
+                ) : (
+                  '••••'
+                )}
               </p>
               <p className="text-xs font-medium text-green-800 dark:text-green-300">
                 {getPeriodLabel()}
@@ -229,7 +237,13 @@ export function DashboardContent({
                 Total Expenses
               </p>
               <p className="text-3xl font-bold text-orange-900 dark:text-orange-100">
-                {showMoney ? formatCompactCurrency(stats.totalExpenses) : '••••'}
+                {!stats ? (
+                  <NotAvailable />
+                ) : showMoney ? (
+                  formatCompactCurrency(stats.totalExpenses)
+                ) : (
+                  '••••'
+                )}
               </p>
               <p className="text-xs font-medium text-orange-800 dark:text-orange-300">
                 {getPeriodLabel()}
@@ -247,7 +261,14 @@ export function DashboardContent({
                 Checked-in / Booked
               </p>
               <p className="text-3xl font-bold text-purple-900 dark:text-purple-100">
-                {stats.checkedIn} <span className="text-xl text-purple-500">/ {stats.booked}</span>
+                {stats ? (
+                  <>
+                    {stats.checkedIn}{' '}
+                    <span className="text-xl text-purple-500">/ {stats.booked}</span>
+                  </>
+                ) : (
+                  <NotAvailable />
+                )}
               </p>
               <p className="text-xs font-medium text-purple-800 dark:text-purple-300">
                 {getPeriodLabel()}

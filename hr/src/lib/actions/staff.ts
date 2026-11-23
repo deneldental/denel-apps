@@ -1,4 +1,5 @@
-import { API_BASE_URL, api } from '@/lib/api-client'
+import type { SessionApp } from '@denel/utils'
+import { API_BASE_URL, type ApiResponse, api } from '@/lib/api-client'
 import type {
   documentAccessLogs,
   staff,
@@ -20,6 +21,14 @@ type Serialized<T> = {
  *  backend (see staff-core.ts's `/`, `/:id`, POST `/`, PATCH `/:id`). */
 export type StaffRecord = Serialized<typeof staff.$inferSelect> & {
   role: string | null
+  /**
+   * The role the login is judged by when someone acts on it (reset its password, deactivate, delete,
+   * sign out, change its phone number or e-mail): `role`, or 'admin' when Better Auth's own role
+   * column says so, or a role HR may not manage (`ELEVATED_NO_ROLE`, not a name to show) for a login
+   * with no role that an Administrator gave a bundle of its own or the portal or HR app as an
+   * exception. Null with no login, and for a login with no role and nothing extra.
+   */
+  loginRole: string | null
   banned: boolean
 }
 
@@ -313,9 +322,28 @@ export async function updateStaff(id: string, data: Partial<typeof staff.$inferI
   return res
 }
 
-export async function deleteStaff(id: string) {
-  const res = await api.delete<unknown>(`/api/staff/${id}`)
-  return res
+/**
+ * What deactivating, reactivating or deleting a staff record did to the person's login (Task 4.8;
+ * backend lib/login-suspension.ts). `state` none: they have no login; suspended: they cannot sign
+ * in; open: they can. `heldBy`: whose the suspension is while there is one — a staff record, their
+ * specialist record, or something else (an administrator's decision, offboarding).
+ */
+export interface LoginOutcome {
+  state: 'none' | 'suspended' | 'open'
+  changed: boolean
+  heldBy: 'staff-record' | 'specialist' | 'other' | null
+}
+
+/** Deactivate (`inactive`) or reactivate (`active`) a staff record; its login follows. */
+export async function setStaffActive(id: string, active: boolean) {
+  return api.patch<StaffRecord>(`/api/staff/${id}`, {
+    status: active ? 'active' : 'inactive',
+  }) as Promise<ApiResponse<StaffRecord> & { login?: LoginOutcome }>
+}
+
+/** Delete (archive) a staff record that has no login; the reason is kept in the audit log. */
+export async function deleteStaff(id: string, reason?: string) {
+  return api.delete<unknown>(`/api/staff/${id}`, reason ? { body: { reason } } : undefined)
 }
 
 /** Admin resets a staff member's sign-in password. Forces change on next login. */
@@ -336,24 +364,39 @@ export async function getStaffDocuments(staffId: string) {
   return res.data || []
 }
 
+/** One device a staff member is signed in on (P1-25). Never carries the session's token. */
 export interface StaffSession {
   id: string
+  app: SessionApp | null
   userAgent: string | null
   ipAddress: string | null
-  lastUsedAt: string
   createdAt: string
+  /** Refreshed when the session is used, at most once a day. */
+  lastActiveAt: string
   expiresAt: string
+  /** The session the person looking at the page is using. */
+  isCurrent: boolean
 }
 
-/** Active Team-app (staff PWA) login sessions for a staff member. */
+/** Every device a staff member is signed in on: portal, HR app and Team app. */
 export async function getStaffSessions(staffId: string) {
   const res = await api.get<StaffSession[]>(`/api/staff/${staffId}/sessions`)
-  return { success: res.success, data: res.data ?? [], error: res.error }
+  // `code` carries the server's refusal (e.g. NOT_ALLOWED) to the tab, which words it (loadFailure).
+  return { success: res.success, data: res.data ?? [], error: res.error, code: res.code }
 }
 
-/** Revoke one Team-app session (sign that device out). */
+/** Sign one device out (a Team-app one also ends the trust of the person's phones). */
 export async function revokeStaffSession(staffId: string, sessionId: string) {
-  return api.delete<unknown>(`/api/staff/${staffId}/sessions/${sessionId}`)
+  return api.delete<{ app: SessionApp | null; trustedDevicesCleared: boolean }>(
+    `/api/staff/${staffId}/sessions/${sessionId}`
+  )
+}
+
+/** Sign out everywhere, and end the trust of every phone; on your own record, keeps this session. */
+export async function revokeAllStaffSessions(staffId: string) {
+  return api.delete<{ sessionsEnded: number; keptCurrentSession: boolean }>(
+    `/api/staff/${staffId}/sessions`
+  )
 }
 
 export async function addStaffDocument(data: typeof staffDocuments.$inferInsert) {

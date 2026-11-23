@@ -144,7 +144,7 @@ export const labCaseStatuses = pgTable('lab_case_statuses', {
   isActive: boolean('isActive').default(true).notNull(),
   // Phase 2 (lab): per-status patient SMS template. Null → no patient
   // notification for this status (e.g. Ordered). Tokens: {firstName} {service}
-  // {expectedDate}.
+  // {expectedDate} {clinicName}.
   smsTemplate: text('smsTemplate'),
   createdAt: timestamp('createdAt').defaultNow().notNull(),
   updatedAt: timestamp('updatedAt').defaultNow().notNull(),
@@ -297,8 +297,11 @@ export const labCases = pgTable('lab_cases', {
    *  External cases: equals labCost (no markup; auto-set on insert). */
   patientCharge: integer('patientCharge'),
   /**
-   * Set when cumulative payments cover labCost, OR by the 2-week lazy fallback
-   * if payments never arrive. Daily report uses this to gate submission.
+   * @deprecated Nothing writes or reads this any more (Task 8.7). It was stamped once the patient's
+   * payments covered labCost, or after 14 days, and the daily report refused to submit while a stamped
+   * case had no expense; the lab's cost is now booked when the case is ordered (`costBookedAt`). The
+   * column stays because the image serving while a deploy migrates still reads it, and rows made the old
+   * way hold it.
    */
   expenseReadyAt: timestamp('expenseReadyAt'),
   /** External cases: FK to specialists.id of the doctor who sent the case. */
@@ -326,6 +329,15 @@ export const labCases = pgTable('lab_cases', {
   /** Phase 3 — root-cause for cases scrapped or sent for redo. */
   lossReason: text('lossReason'), // 'redo_required' | 'material_defect' | 'patient_cancelled' | 'shade_mismatch' | 'other'
   externalExpenseId: uuid('externalExpenseId'),
+  /**
+   * When the lab's cost was accrued on the books (DR the lab_work expense account / CR 2150 Lab Fees
+   * Payable, Task 8.7). NULL = not booked: a case that predates the accrual, one whose booking at order
+   * failed, or one cleared the old way (`externalExpenseId` set — its cost is already an expense, so it
+   * is never booked).
+   */
+  costBookedAt: timestamp('costBookedAt'),
+  /** Net pesewas accrued so far: the booking plus every adjustment, minus any reversal. 0 = nothing booked. */
+  costBookedAmount: integer('costBookedAmount').notNull().default(0),
   createdById: text('createdById').references(() => user.id, { onDelete: 'set null' }),
   notes: text('notes'),
   // Multi-tenancy placeholder — see project-docs/auth-risk-analysis.md §3.3.
@@ -678,6 +690,10 @@ export const services = pgTable('services', {
   currency: text('currency').default('GHS').notNull(),
   isActive: boolean('isActive').default(true).notNull(),
   discountEligible: boolean('discountEligible').default(true).notNull(),
+  // Doctor commission (0240): false → a line for this service keeps its doctor (revenue by provider)
+  // but pays no commission (rate 0). The migration switches off X-ray, lab and "Consultation"
+  // services; a new service pays.
+  earnsCommission: boolean('earnsCommission').default(true).notNull(),
   // Tax classification (admin-v1 §6.2) — the source the F2 split-ledger reads.
   // 'exempt' (clinical, default) | 'standard' (retail/cosmetic VAT) | 'zero_rated'.
   taxStatus: text('taxStatus').default('exempt').notNull(),

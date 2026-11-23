@@ -74,8 +74,7 @@ export default function CatalogPage() {
             <PackageSearch className="h-7 w-7" /> Catalog
           </h1>
           <p className="mt-1 text-muted-foreground">
-            Unified view of every item (retail + clinical). Edit items under Products / Inventory
-            during the migration.
+            Unified view of every item (retail + clinical). Edit items under Products or Inventory.
           </p>
         </div>
         <Input

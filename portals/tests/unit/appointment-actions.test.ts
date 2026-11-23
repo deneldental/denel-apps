@@ -126,3 +126,60 @@ describe('isYesterday', () => {
     expect(isYesterday(d, now)).toBe(false)
   })
 })
+
+// Task 8.8 (P2-45): "Mark no-show" was offered for a visit that had not started, and the server now
+// refuses it (409 APPOINTMENT_NOT_STARTED). The button is hidden, not disabled, until the visit's time.
+describe('actionsFor — a no-show waits for the visit to start (P2-45)', () => {
+  const HOUR = 60 * 60 * 1000
+  const later = new Date(Date.now() + HOUR)
+  const earlier = new Date(Date.now() - HOUR)
+  const PRE_ARRIVAL = {
+    ...NONE,
+    checkIn: true,
+    reschedule: true,
+    sendReminder: true,
+    noShow: true,
+    cancel: true,
+  }
+
+  it('a future visit offers no no-show; a started one does; closeOutOnly is unaffected', () => {
+    // Everything else a booked visit offers stays.
+    expect(actionsFor('scheduled', { startsAt: later })).toEqual({ ...PRE_ARRIVAL, noShow: false })
+    expect(actionsFor('scheduled', { startsAt: earlier })).toEqual(PRE_ARRIVAL)
+    // Yesterday's close-out (a non-admin): the visit has started by definition, and the no-show is the
+    // one thing it may do.
+    expect(actionsFor('scheduled', { closeOutOnly: true, startsAt: earlier })).toEqual({
+      ...NONE,
+      noShow: true,
+    })
+    expect(actionsFor('checked_in', { closeOutOnly: true, startsAt: earlier })).toEqual({
+      ...NONE,
+      complete: true,
+    })
+  })
+
+  it('reads a date given as text too, and the exact moment of the start as started', () => {
+    expect(actionsFor('confirmed', { startsAt: later.toISOString() }).noShow).toBe(false)
+    expect(actionsFor('confirmed', { startsAt: earlier.toISOString() }).noShow).toBe(true)
+    expect(actionsFor('rescheduled', { startsAt: new Date() }).noShow).toBe(true)
+  })
+
+  it('with no start given it behaves as before', () => {
+    expect(actionsFor('scheduled')).toEqual(PRE_ARRIVAL)
+    expect(actionsFor('scheduled', {})).toEqual(PRE_ARRIVAL)
+  })
+
+  it('a start that cannot be read is treated as started (the server is the authority)', () => {
+    expect(actionsFor('scheduled', { startsAt: 'not a date' }).noShow).toBe(true)
+  })
+
+  it.each([
+    'checked_in',
+    'in_chair',
+    'completed',
+    'cancelled',
+    'no_show',
+  ])('the start changes nothing for a visit that is %s', (status) => {
+    expect(actionsFor(status, { startsAt: later })).toEqual(actionsFor(status))
+  })
+})

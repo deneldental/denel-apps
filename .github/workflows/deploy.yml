@@ -171,6 +171,12 @@ jobs:
         run: pnpm --filter hr typecheck
       - name: Typecheck — reports
         run: pnpm --filter reports exec tsc --noEmit
+      # The test folders are outside every package's `typecheck` (their tsconfigs include only
+      # `src`), so a test whose mocks no longer matched the code passed all of the steps above.
+      # One step covers portal, hr, team, reports and app-kit (each has a tsconfig.tests.json);
+      # the backend's tests are already part of its own typecheck.
+      - name: Typecheck — tests (portal, hr, team, reports, app-kit)
+        run: pnpm typecheck:tests
 
       # Run with --force so a stale Turbo cache can never serve a green result
       # for tests that did not change — the gate always executes fresh. This is
@@ -352,9 +358,11 @@ jobs:
   # service via the Doppler-Render native integration (configured in Doppler
   # dashboard, not CI). Render auto-deploy is disabled; this step is the only
   # trigger, so quality gates above gate every deploy.
+  # Waits for migrate-staging: the database is migrated before the new image serves (the same
+  # order as production; see the production deploy step for why).
   deploy-backend-staging:
     name: Backend · Render (staging)
-    needs: [check, schema-drift, changes]
+    needs: [check, schema-drift, changes, migrate-staging]
     if: github.event_name == 'push' && github.ref_name == 'staging' && needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -457,7 +465,12 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/framada-backend:latest
+          # `latest` is what the VPS pulls. The commit tag is there so a PREVIOUS image can be named:
+          # `latest` is overwritten by every deploy, so without it there is nothing to go back to
+          # (the health gate below restores the environment file only, never the image).
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/framada-backend:latest
+            ghcr.io/${{ github.repository_owner }}/framada-backend:${{ github.sha }}
           
       # ── Production runtime env: Doppler prd overlaid onto the VPS .env ───────
       # Until now /opt/framada/.env was hand-edited on the server and Doppler
@@ -555,10 +568,36 @@ jobs:
             install -m 600 merged.env .env
             rm -f merged.env doppler.keys "$SRC"
 
-            docker compose config >/dev/null
+            # From here the new .env is in place, so a step that fails puts the previous one back
+            # (the pull included: a registry outage must not leave the next restart of the still
+            # running container reading the new environment with the old image).
+            restore_env_and_exit() {
+              echo "ERROR: $1 - restoring the previous .env"
+              if [ -f ".env.bak.$TS" ]; then
+                install -m 600 ".env.bak.$TS" .env
+              fi
+              exit 1
+            }
 
-            docker compose pull backend
-            docker compose up -d
+            docker compose config >/dev/null || restore_env_and_exit "docker compose config failed"
+
+            docker compose pull backend || restore_env_and_exit "docker compose pull failed"
+
+            # Migrations run BEFORE the new container starts (expand, then switch). A migration
+            # that adds a column to a table Better Auth reads (user, session, account,
+            # verification) must already be in the database when the code that declares it
+            # starts: the auth adapter selects every declared column, so otherwise every
+            # sign-in and every authenticated request fails until the migration lands (0232,
+            # 0237). The still-running old container ignores an added nullable column. If a
+            # migration fails the old container keeps serving and the previous .env is restored.
+            # migrate.mjs gives every migration a lock timeout (15 s; 0237, 0238 and 0239 ask for 5),
+            # so one that cannot get its lock fails instead of queueing every request behind it:
+            # do not deploy while a database backup runs (18:00 and 22:00 UTC), and run it again.
+            if ! docker compose run --rm backend node migrate.mjs; then
+              restore_env_and_exit "migrations failed - the running container is untouched"
+            fi
+
+            docker compose up -d || restore_env_and_exit "docker compose up failed"
 
             # Health gate. Probes from inside the container so this does not
             # depend on curl or wget being installed on the host.
@@ -573,16 +612,16 @@ jobs:
               sleep 3
             done
 
+            # Only the environment file goes back. The image stays the new one and the migrations
+            # stay applied: to go back to an earlier image, pull the commit tag it was pushed with.
             if [ "$ok" -ne 1 ]; then
-              echo "ERROR: backend did not become healthy after the env change - rolling back .env"
+              echo "ERROR: backend did not become healthy - restoring the previous .env; the image is not rolled back"
               if [ -f ".env.bak.$TS" ]; then
                 install -m 600 ".env.bak.$TS" .env
                 docker compose up -d
               fi
               exit 1
             fi
-
-            docker compose run --rm backend node migrate.mjs
 
             # RBAC + admin seed, both idempotent and both bundled into dist/ by
             # tsup (the image has no src/ and no tsx). Order matters: seed-admin
@@ -687,11 +726,15 @@ jobs:
   # ── E2E smoke tests against deployed staging ──────────────────────────────
   # Runs after staging frontend + backend are both live. Results gate the
   # staging → main promotion PR — if smoke fails, don't merge to production.
+  # Waits for migrate-staging as well, and does not run when it failed: a failed migration
+  # SKIPS deploy-backend-staging, a skipped job is not a failure, and the smoke tests would
+  # otherwise run against the OLD backend and go green for a stack whose migration failed
+  # (audit 2, L2-4). The e2e-smoke-pwa job below follows the same rule.
   # Requires STAGING_PORTAL_URL secret (e.g. https://staging.portal.pages.dev).
   e2e-smoke:
     name: E2E Smoke Tests (portal)
-    needs: [deploy-frontends, deploy-backend-staging]
-    if: always() && !cancelled() && !contains(needs.*.result, 'failure') && github.event_name == 'push' && github.ref_name == 'staging'
+    needs: [deploy-frontends, deploy-backend-staging, migrate-staging]
+    if: always() && !cancelled() && !contains(needs.*.result, 'failure') && needs.migrate-staging.result != 'failure' && github.event_name == 'push' && github.ref_name == 'staging'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # STAGING_PORTAL_URL gates this job: until it is set, every real step is
@@ -796,8 +839,8 @@ jobs:
   # DATABASE_URL is intentionally unset → global-setup skips the DB reset.
   e2e-smoke-pwa:
     name: E2E Smoke Tests (pwa)
-    needs: [deploy-frontends, deploy-backend-staging]
-    if: always() && !cancelled() && !contains(needs.*.result, 'failure') && github.event_name == 'push' && github.ref_name == 'staging'
+    needs: [deploy-frontends, deploy-backend-staging, migrate-staging]
+    if: always() && !cancelled() && !contains(needs.*.result, 'failure') && needs.migrate-staging.result != 'failure' && github.event_name == 'push' && github.ref_name == 'staging'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true

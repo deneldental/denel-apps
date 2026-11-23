@@ -40,6 +40,25 @@ describe('ModuleVisibilitySection', () => {
     })
   })
 
+  // Task 8.11: Insurance is switched off at the clinic until it is used, and the switch does more than hide
+  // a menu entry. The words say so, and "hidden modules are still reachable by URL" is no longer true of it.
+  it('says what hiding Insurance also does, and that its page is closed to non-administrators', async () => {
+    mockApiGet.mockResolvedValue({ success: true, data: {} })
+    renderWithRouter(<ModuleVisibilitySection />)
+
+    expect(
+      await screen.findByText(
+        /also hides the Insurance card in Accept Payment and the Insurance payment method/i
+      )
+    ).toBeInTheDocument()
+    const sentence = screen.getByText(/hidden modules are still accessible by direct url/i)
+    expect(sentence).toHaveTextContent(
+      /except insurance, which is also closed to everyone but administrators/i
+    )
+    // The old sentence promised direct access for every hidden module, Insurance included.
+    expect(sentence).not.toHaveTextContent(/direct url — this only controls/i)
+  })
+
   it('keeps every toggle disabled and writes nothing when the map failed to load', async () => {
     mockApiGet.mockResolvedValue({ success: false, error: 'Network error' })
     renderWithRouter(<ModuleVisibilitySection />)

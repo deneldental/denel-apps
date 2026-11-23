@@ -14,7 +14,7 @@
  *
  *   cd backend && node scripts/dev-local.mjs vitest run tests/integration/appointment-status-endpoints.test.ts
  */
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../src/lib/sms', () => ({
@@ -68,7 +68,13 @@ let ipCounter = 0
 
 const startOfToday = () => zonedStartOfDay(new Date()).getTime()
 const dates = {
+  /** Later today (an hour from now): the visit has NOT started, so it cannot be marked a no-show (P2-45). */
   today: () => new Date(Date.now() + HOUR),
+  /**
+   * Today, already begun: half an hour ago, but never before this morning's midnight (a visit "half an
+   * hour ago" at 00:10 would be yesterday's and locked to a receptionist).
+   */
+  started: () => new Date(Math.max(Date.now() - HOUR / 2, startOfToday())),
   yesterday: () => new Date(startOfToday() - 6 * HOUR),
   twoDaysAgo: () => new Date(startOfToday() - 30 * HOUR),
 }
@@ -94,6 +100,16 @@ async function makeAppt(over: Partial<typeof appointments.$inferInsert> = {}) {
 async function row(id: string) {
   const [a] = await db.select().from(appointments).where(eq(appointments.id, id))
   return a
+}
+
+/** UPDATEs of appointments, from other sessions, that are queued behind a row lock. */
+async function updatesQueuedOnALock(): Promise<number> {
+  const r = await db.execute<{ n: number }>(sql`
+    SELECT count(*)::int AS n FROM pg_stat_activity
+    WHERE datname = current_database()
+      AND wait_event_type = 'Lock'
+      AND query ILIKE 'update "appointments"%'`)
+  return r.rows[0]?.n ?? 0
 }
 
 const transition = (role: keyof typeof cookies, id: string, body: Record<string, unknown>) =>
@@ -207,8 +223,9 @@ describe.skipIf(skip)(
         ACTIONS.map(([action, to]) => [from, action, to] as const)
       )
 
+      // A visit that has started: a no-show waits for the start (P2-45, pinned below with a future one).
       it.each(cases)('%s + %s → %s', async (from, action, to) => {
-        const a = await makeAppt({ status: from })
+        const a = await makeAppt({ status: from, date: dates.started() })
         const { status, json } = await transition('receptionist', a.id, { action })
         const after = await row(a.id)
 
@@ -254,13 +271,51 @@ describe.skipIf(skip)(
       })
 
       it('any other transition queues no note', async () => {
-        const a = await makeAppt()
+        const a = await makeAppt({ date: dates.started() })
         expect((await transition('receptionist', a.id, { action: 'no-show' })).status).toBe(200)
         const notes = await db
           .select()
           .from(pendingMedicalRecords)
           .where(eq(pendingMedicalRecords.appointmentId, a.id))
         expect(notes).toHaveLength(0)
+      })
+    })
+
+    describe('a no-show waits for the visit to start (P2-45)', () => {
+      it.each([
+        'scheduled',
+        'confirmed',
+        'rescheduled',
+      ])('…/transition: no-show on a future %s visit → 409 APPOINTMENT_NOT_STARTED, nothing changed', async (from) => {
+        const a = await makeAppt({ status: from })
+        const { status, json } = await transition('receptionist', a.id, { action: 'no-show' })
+
+        expect(status, JSON.stringify(json)).toBe(409)
+        expect(json?.code).toBe('APPOINTMENT_NOT_STARTED')
+        expect((await row(a.id)).status).toBe(from)
+      })
+
+      it('PATCH no_show on a future visit → 409', async () => {
+        const a = await makeAppt()
+        const { status, json } = await patchAppt('receptionist', a.id, { status: 'no_show' })
+
+        expect(status, JSON.stringify(json)).toBe(409)
+        expect(json?.code).toBe('APPOINTMENT_NOT_STARTED')
+        expect((await row(a.id)).status).toBe('scheduled')
+      })
+
+      it('PATCH no_show on a visit that has started → 200', async () => {
+        const a = await makeAppt({ date: dates.started() })
+        expect((await patchAppt('receptionist', a.id, { status: 'no_show' })).status).toBe(200)
+        expect((await row(a.id)).status).toBe('no_show')
+      })
+
+      it('cancelling or checking in a future visit is not refused', async () => {
+        for (const action of ['cancel', 'check-in']) {
+          const a = await makeAppt()
+          const { status, json } = await transition('receptionist', a.id, { action })
+          expect(status, `${action}: ${JSON.stringify(json)}`).toBe(200)
+        }
       })
     })
 
@@ -366,15 +421,50 @@ describe.skipIf(skip)(
         expect(notes).toHaveLength(1)
       })
 
+      /**
+       * Deterministic, not a hope that two Promise.all requests happen to race: the
+       * test holds the visit's row lock while both check-ins read it (a read does not
+       * wait for the lock) and queue their conditional update behind it, then lets
+       * go. Unforced, a fast database can finish the first before the second reads,
+       * and the second is then a same-status repeat (the next test).
+       */
       it('two overlapping check-ins: one wins, the other is told it changed, one doctor note', async () => {
         const a = await makeAppt()
-        const [r1, r2] = await Promise.all([
-          patchAppt('receptionist', a.id, { status: 'checked_in' }),
-          patchAppt('receptionist', a.id, { status: 'checked_in' }),
-        ])
+        let both!: Promise<Awaited<ReturnType<typeof patchAppt>>[]>
+        await db.transaction(async (tx) => {
+          await tx.select().from(appointments).where(eq(appointments.id, a.id)).for('update')
+          both = Promise.all([
+            patchAppt('receptionist', a.id, { status: 'checked_in' }),
+            patchAppt('receptionist', a.id, { status: 'checked_in' }),
+          ])
+          const deadline = Date.now() + 15_000
+          while ((await updatesQueuedOnALock()) < 2) {
+            if (Date.now() > deadline) {
+              throw new Error('the two check-ins never queued behind the held row lock')
+            }
+            await new Promise((r) => setTimeout(r, 25))
+          }
+        })
+        const [r1, r2] = await both
 
         expect([r1.status, r2.status].sort()).toEqual([200, 409])
         expect((await row(a.id)).status).toBe('checked_in')
+        const notes = await db
+          .select()
+          .from(pendingMedicalRecords)
+          .where(eq(pendingMedicalRecords.appointmentId, a.id))
+        expect(notes).toHaveLength(1)
+      })
+
+      it('a check-in sent again after it went through is a harmless repeat: 200, no second note, arrival kept', async () => {
+        const a = await makeAppt()
+        expect((await patchAppt('receptionist', a.id, { status: 'checked_in' })).status).toBe(200)
+        const arrived = (await row(a.id)).checkedInAt
+
+        expect((await patchAppt('receptionist', a.id, { status: 'checked_in' })).status).toBe(200)
+
+        expect((await row(a.id)).status).toBe('checked_in')
+        expect((await row(a.id)).checkedInAt).toEqual(arrived)
         const notes = await db
           .select()
           .from(pendingMedicalRecords)

@@ -33,6 +33,7 @@ import {
 import { COMMS_EXPENSE_CATEGORY } from './comms-cost'
 import { getLabDailySummary } from './lab-summary'
 import { logError } from './logger'
+import { dayKey, receivedOn } from './received-payments'
 import { getXrayDailySummary } from './xray-charge-service'
 
 /** Integer CENTS in — digest figures are SUMs over money columns. */
@@ -108,17 +109,14 @@ registerDigestProvider('appointments', async (db, start, end) => {
   }
 })
 
-registerDigestProvider('payments', async (db, start, end) => {
+// Money received: the one definition (`lib/received-payments.ts`), so the digest, the daily report and
+// the dashboards agree about the same day.
+registerDigestProvider('payments', async (db, start) => {
+  const day = dayKey(start)
   const [row] = await db
     .select({ n: count(), total: sql<string>`coalesce(sum(${payments.amount}), 0)` })
     .from(payments)
-    .where(
-      and(
-        gte(payments.createdAt, start),
-        lte(payments.createdAt, end),
-        eq(payments.direction, 'incoming')
-      )
-    )
+    .where(receivedOn(day, day))
   const n = Number(row?.n ?? 0)
   if (n === 0) return null
   return {

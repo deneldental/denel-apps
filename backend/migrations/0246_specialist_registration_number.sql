@@ -1,0 +1,17 @@
+-- Task 8.16 of the production walk's fix round (P2-18, owner answer 5): the printed prescription carries
+-- the prescriber's registration number.
+--
+-- A pharmacy does not accept a prescription with no registration number on it, and the system had nowhere
+-- to keep one: the doctor's number is a fact about the PERSON the clinic employs, so it lives on the
+-- specialist (the `doctors` row may not exist yet, and `doctors."licenseNumber"` is a seed-shaped column
+-- no screen writes). An administrator types it on the Specialists page ("Registration number"); the
+-- prescription prints it, or a blank line to write by hand when there is none.
+--
+--   specialists."registration_number"   text, NULL = not entered yet. Free text (the numbers are the
+--                                       regulator's: letters and digits, trimmed, at most 60 characters
+--                                       checked by the route, not the database).
+--
+-- Additive and nullable, so it changes nothing for what already runs: the old backend neither selects nor
+-- writes it. `specialists` is not a table Better Auth reads, so no lock timeout of its own is needed (the
+-- runner sets 15 s). `IF NOT EXISTS` makes a second run a no-op.
+ALTER TABLE "specialists" ADD COLUMN IF NOT EXISTS "registration_number" text;

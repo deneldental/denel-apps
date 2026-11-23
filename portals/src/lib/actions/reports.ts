@@ -137,6 +137,38 @@ export async function getDailyExpenseTotal(date: string) {
   return { success: res.success, data: res.data, error: res.error }
 }
 
+/**
+ * The day's money received, for the daily report and the report detail page. Everything is in
+ * pesewas. `GET /api/reports/daily-payments` is the books' one definition of "received": posted
+ * incoming payments that are not paid from the patient's credit, counted on their payment day.
+ *
+ * `refundsTotal` is what was paid back to patients out of the till that day: it is not "received"
+ * but it lowers what should be in the till. `payments` is empty and `paymentsHidden` true for a
+ * viewer who may total the day but not see who paid what (the totals are still the day's).
+ */
+export interface DailyPayments {
+  totalPayments: number
+  paymentCount: number
+  refundsTotal: number
+  refundCount: number
+  payments: Array<{
+    id: string
+    patientName: string | null
+    methodLabel: string
+    amount: number
+    /** When the payment was recorded (ISO-8601). */
+    at: string
+  }>
+  paymentsHidden: boolean
+}
+
+export async function getDailyPayments(date: string) {
+  const res = await api.get<DailyPayments>(
+    `/api/reports/daily-payments?date=${encodeURIComponent(date)}`
+  )
+  return { success: res.success, data: res.data, error: res.error }
+}
+
 // ── Price adjustments (0215) — admin-only surcharge/discount monitoring ──────
 
 export interface PriceAdjustmentRow {

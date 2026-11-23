@@ -1,11 +1,17 @@
 /**
  * patient-ar-service.ts
  *
- * Maintains the materialized `patient_balances` table — the per-patient
+ * Maintains the materialized `patient_balances` table — the per-patient AR
  * sub-ledger total. Every call that posts a journal entry touching the AR
- * (1200) or Patient Deposits (2200) control accounts MUST update the matching
- * patient row through one of the helpers here so the sub-ledger never drifts
- * from the GL control account.
+ * (1200) control account MUST update the matching patient row through one of
+ * the helpers here so the sub-ledger never drifts from the GL control account.
+ *
+ * Patient Deposits (2200) is NOT kept here: its sub-ledger is the patient's
+ * wallet (`patient_wallets.creditBalance`, written by `lib/ledger-service.ts`),
+ * which is the one patient-credit figure (P2-41). No caller passes `deposit` to
+ * `applyDelta`, so `patient_balances.deposit_balance` stays 0 until
+ * `recomputeFromLedger` writes it, and nothing reads it. The column and that
+ * rebuild stay because the previous image may still read the column.
  *
  * Strategy: incremental deltas applied in the same DB transaction as the
  * posting. A periodic full rebuild (`recomputeFromLedger`) catches drift if

@@ -4,7 +4,7 @@
  * all need the same small catalogue, the same pricing matrices, and the same way of operating its
  * Radix selects in jsdom.
  */
-import { fireEvent, screen, within } from '@testing-library/react'
+import { act, fireEvent, screen, within } from '@testing-library/react'
 import type { ServiceMatrix } from '@/lib/actions/services'
 import type { ServiceCatalogOption } from '@/shared/components/service-lines-editor'
 
@@ -122,10 +122,20 @@ export function installRadixPolyfills() {
   } as unknown as typeof ResizeObserver
 }
 
-/** Open the editor's "Add service" picker and choose a service by name. */
+/**
+ * Open the editor's "Add service" picker and choose a service by name.
+ *
+ * The editor shows the line at once and puts the service's pricing options on it when they arrive
+ * (`getServiceMatrix`, a moment later). The choosing click is made inside an async `act`, so that
+ * second update lands inside it: made as a bare `fireEvent`, it lands between two of the test's
+ * statements, where React warns that it was not wrapped in act(...).
+ */
 export async function addService(name: RegExp | string) {
   fireEvent.click(await screen.findByText(/add a service from the catalog/i))
-  fireEvent.click(await screen.findByRole('option', { name }))
+  const option = await screen.findByRole('option', { name })
+  await act(async () => {
+    fireEvent.click(option)
+  })
 }
 
 /**

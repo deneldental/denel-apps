@@ -29,6 +29,8 @@ export type AuthEventName =
   | 'otp_verify'
   | 'password_reset_request'
   | 'password_reset_complete'
+  /** A signed-in person changed their own password (`/api/auth/change-password`). */
+  | 'password_changed'
   | 'password_set_by_admin'
   | 'session_issue'
   | 'ban'

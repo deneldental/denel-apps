@@ -1,10 +1,18 @@
+import { ageInYears } from '@denel/utils'
 import { format, isValid, parseISO } from 'date-fns'
 import { ExternalLink, Printer } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { useBranding } from '@/lib/branding-context'
 import { type Drug, DrugCard } from '@/shared/components/drug-card'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
-import { Sheet, SheetContent, SheetHeader } from '@/shared/components/ui/sheet'
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/shared/components/ui/sheet'
 import { generatePrescriptionReceipt } from '@/shared/utils/prescription-print'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -39,8 +47,14 @@ export type PrescriptionStageRow = {
   createdAt: string
   caseId: string
   caseNumber: string
-  patient: { id: string; name: string; patientId: string | null }
+  /** `dateOfBirth` is the one the paper needs for the age; an older server sends none. */
+  patient: { id: string; name: string; patientId: string | null; dateOfBirth?: string | null }
   createdByName: string | null
+  /**
+   * The doctor who WROTE the prescription, as the server names them ("Dr. Efua Mensah") with the
+   * registration number printed beside the name. Absent from an older server.
+   */
+  prescriber?: { name: string | null; registrationNumber: string | null } | null
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -73,6 +87,9 @@ interface Props {
 }
 
 export function ClinicalPrescriptionSheet({ stage, open, onOpenChange, onEdit, canEdit }: Props) {
+  // The clinic as Clinic Info holds it: the signed-in shell has loaded it already, so the print can open
+  // its window inside the click (a popup opened after a request is blocked).
+  const branding = useBranding()
   if (!stage) return null
 
   const drugs = getDrugs(stage.data)
@@ -81,13 +98,19 @@ export function ClinicalPrescriptionSheet({ stage, open, onOpenChange, onEdit, c
     if (!stage) return
     generatePrescriptionReceipt({
       patientName: stage.patient?.name ?? 'Unknown Patient',
-      prescribedBy: stage.createdByName,
+      // The age the patient was on the day it was written, not on the day it is reprinted.
+      patientAge: ageInYears(stage.patient?.dateOfBirth, stage.createdAt),
+      patientId: stage.patient?.patientId,
+      // The doctor who wrote it, with their number; an older server names only the login.
+      prescribedBy: stage.prescriber?.name ?? stage.createdByName,
+      registrationNumber: stage.prescriber?.registrationNumber ?? null,
       drugs,
       notes: stage.data.notes,
-      clinicName: import.meta.env.VITE_CLINIC_NAME || 'Denel Dental Clinic',
-      clinicPhone: import.meta.env.VITE_CLINIC_PHONE,
-      clinicAddress: import.meta.env.VITE_CLINIC_ADDRESS,
-      generatedAt: new Date().toLocaleString(),
+      clinicName: branding.name,
+      clinicPhone: branding.phones?.[0] ?? null,
+      clinicAddress: branding.address,
+      // The prescription's own date: never the moment it is printed.
+      writtenAt: stage.createdAt,
     })
   }
 
@@ -95,6 +118,12 @@ export function ClinicalPrescriptionSheet({ stage, open, onOpenChange, onEdit, c
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="w-full sm:max-w-md overflow-y-auto">
         <SheetHeader className="pb-4 border-b">
+          {/* The dialog's name and description, for a screen reader: the visible header below is the
+              patient's own. Without them it was an unnamed dialog (and Radix said so in the console). */}
+          <SheetTitle className="sr-only">Prescription</SheetTitle>
+          <SheetDescription className="sr-only">
+            The drugs on this prescription, with a button to print it.
+          </SheetDescription>
           {/* Patient + case header */}
           <div className="flex items-center justify-between mb-1">
             <div className="flex items-center gap-2">

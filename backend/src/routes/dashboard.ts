@@ -1,23 +1,31 @@
 import { addDays, endOfDay, isSameDay, startOfDay, subDays } from 'date-fns'
-import { and, asc, desc, eq, gte, lte, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
 import {
   appointments,
+  caseStages,
   dailyReports,
   expenses,
   items,
-  medicalRecords,
   orthoConsentForms,
+  patientCases,
   patients,
   payments,
   pendingMedicalRecords,
+  user as userTable,
 } from '../db/schema'
+import { appointmentDayFigures } from '../lib/appointment-day-figures'
+import { LIVE_APPOINTMENT_STATUSES } from '../lib/appointment-status'
 import { cache } from '../lib/cache'
+import { resolveDoctorIdForUser } from '../lib/doctor-identity'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES, ROLES } from '../lib/modules'
+import { hasRealBirthdayWhere } from '../lib/patient-birthday'
 import { type AuthUser, checkPermission, getCurrentUser } from '../lib/rbac'
+import { dayKey, receivedOn } from '../lib/received-payments'
 import { getLowStockThreshold } from '../lib/settings-store'
+import { stageSummaryText } from '../lib/stage-summary'
 import type { HonoEnv } from '../lib/types'
 
 const dashboardApp = new Hono<HonoEnv>()
@@ -82,16 +90,11 @@ dashboardApp.get('/stats', async (c) => {
             .select({ count: sql<number>`cast(count(*) as integer)` })
             .from(patients)
             .where(and(gte(patients.createdAt, startDate), lte(patients.createdAt, endDate))),
+          // Money received: the one definition (lib/received-payments.ts), by payment day.
           db
             .select({ total: sql<number>`cast(coalesce(sum(${payments.amount}), 0) as integer)` })
             .from(payments)
-            .where(
-              and(
-                gte(payments.createdAt, startDate),
-                lte(payments.createdAt, endDate),
-                eq(payments.status, 'posted')
-              )
-            ),
+            .where(receivedOn(dayKey(startDate), dayKey(endDate))),
           db
             .select({ total: sql<number>`cast(coalesce(sum(${expenses.amount}), 0) as integer)` })
             .from(expenses)
@@ -110,17 +113,14 @@ dashboardApp.get('/stats', async (c) => {
             .groupBy(appointments.status),
         ])
 
-      const checkedIn = appointmentsStats.find((s) => s.status === 'completed')?.count || 0
-      const booked = appointmentsStats.reduce(
-        (sum, s) => (s.status === 'scheduled' || s.status === 'completed' ? sum + s.count : sum),
-        0
-      )
+      // Booked and arrived: one rule for every Overview (lib/appointment-day-figures.ts).
+      const { booked, arrived } = appointmentDayFigures(appointmentsStats)
 
       return {
         totalPatients: totalPatientsResult[0]?.count || 0,
         totalRevenue: totalRevenueResult[0]?.total || 0,
         totalExpenses: totalExpensesResult[0]?.total || 0,
-        checkedIn,
+        checkedIn: arrived,
         booked,
       }
     })
@@ -144,42 +144,69 @@ dashboardApp.get('/doctor/stats', async (c) => {
   const todayEnd = endOfDay(now)
 
   try {
-    const data = await memoizedStats('dashboard:stats:doctor', async () => {
-      const [newPatients, signedConsentForms, pendingMedicalRecordsCount, todayAppointments] =
-        await Promise.all([
-          db
-            .select({ count: sql<number>`cast(count(*) as integer)` })
-            .from(patients)
-            .where(and(gte(patients.createdAt, todayStart), lte(patients.createdAt, todayEnd))),
-          db
-            .select({ count: sql<number>`cast(count(*) as integer)` })
-            .from(orthoConsentForms)
-            .where(eq(orthoConsentForms.status, 'signed')),
-          db
-            .select({ count: sql<number>`cast(count(*) as integer)` })
-            .from(pendingMedicalRecords)
-            .where(eq(pendingMedicalRecords.status, 'pending')),
-          db
-            .select({ status: appointments.status, count: sql<number>`cast(count(*) as integer)` })
-            .from(appointments)
-            .where(and(gte(appointments.date, todayStart), lte(appointments.date, todayEnd)))
-            .groupBy(appointments.status),
-        ])
+    // A doctor's cards are his own (Task 8.15): his visits, the notes he has to write. The doctor row is
+    // reached through either shape a doctor takes (a login, or a specialist). A doctor with no doctor
+    // row has none of either. The administrator, who is no doctor, sees the clinic's, as before.
+    const ownDoctor = isDoctorUser(user)
+    const doctorId = ownDoctor ? await resolveDoctorIdForUser(db, user.id) : null
+    const nobodys = ownDoctor && !doctorId
 
-      const todayCheckedIn = todayAppointments.find((s) => s.status === 'completed')?.count || 0
-      const todayBooked = todayAppointments.reduce(
-        (sum, s) => (s.status === 'scheduled' || s.status === 'completed' ? sum + s.count : sum),
-        0
-      )
+    // The answer is memoised, so the key names whose figures it holds: two doctors must never be
+    // handed each other's.
+    const data = await memoizedStats(
+      `dashboard:stats:doctor:${ownDoctor ? (doctorId ?? 'none') : 'all'}`,
+      async () => {
+        const [newPatients, signedConsentForms, pendingMedicalRecordsCount, todayAppointments] =
+          await Promise.all([
+            db
+              .select({ count: sql<number>`cast(count(*) as integer)` })
+              .from(patients)
+              .where(and(gte(patients.createdAt, todayStart), lte(patients.createdAt, todayEnd))),
+            db
+              .select({ count: sql<number>`cast(count(*) as integer)` })
+              .from(orthoConsentForms)
+              .where(eq(orthoConsentForms.status, 'signed')),
+            nobodys
+              ? Promise.resolve([{ count: 0 }])
+              : db
+                  .select({ count: sql<number>`cast(count(*) as integer)` })
+                  .from(pendingMedicalRecords)
+                  .where(
+                    and(
+                      eq(pendingMedicalRecords.status, 'pending'),
+                      doctorId ? eq(pendingMedicalRecords.doctorId, doctorId) : undefined
+                    )
+                  ),
+            nobodys
+              ? Promise.resolve([] as Array<{ status: string; count: number }>)
+              : db
+                  .select({
+                    status: appointments.status,
+                    count: sql<number>`cast(count(*) as integer)`,
+                  })
+                  .from(appointments)
+                  .where(
+                    and(
+                      gte(appointments.date, todayStart),
+                      lte(appointments.date, todayEnd),
+                      doctorId ? eq(appointments.doctorId, doctorId) : undefined
+                    )
+                  )
+                  .groupBy(appointments.status),
+          ])
 
-      return {
-        newPatients: newPatients[0]?.count || 0,
-        signedConsentForms: signedConsentForms[0]?.count || 0,
-        pendingMedicalRecords: pendingMedicalRecordsCount[0]?.count || 0,
-        todayCheckedIn,
-        todayBooked,
+        // Booked and arrived: one rule for every Overview (lib/appointment-day-figures.ts).
+        const { booked, arrived } = appointmentDayFigures(todayAppointments)
+
+        return {
+          newPatients: newPatients[0]?.count || 0,
+          signedConsentForms: signedConsentForms[0]?.count || 0,
+          pendingMedicalRecords: pendingMedicalRecordsCount[0]?.count || 0,
+          todayCheckedIn: arrived,
+          todayBooked: booked,
+        }
       }
-    })
+    )
 
     return c.json({ success: true, data })
   } catch (error) {
@@ -202,16 +229,11 @@ dashboardApp.get('/receptionist/stats', async (c) => {
     const data = await memoizedStats(`dashboard:stats:receptionist:${period}`, async () => {
       const [totalPatients, paymentsTotal, expensesTotal, appointmentsStats] = await Promise.all([
         db.select({ count: sql<number>`cast(count(*) as integer)` }).from(patients),
+        // Money received: the one definition (lib/received-payments.ts), by payment day.
         db
           .select({ total: sql<number>`cast(coalesce(sum(${payments.amount}), 0) as integer)` })
           .from(payments)
-          .where(
-            and(
-              gte(payments.createdAt, startDate),
-              lte(payments.createdAt, endDate),
-              eq(payments.status, 'posted')
-            )
-          ),
+          .where(receivedOn(dayKey(startDate), dayKey(endDate))),
         db
           .select({ total: sql<number>`cast(coalesce(sum(${expenses.amount}), 0) as integer)` })
           .from(expenses)
@@ -230,17 +252,14 @@ dashboardApp.get('/receptionist/stats', async (c) => {
           .groupBy(appointments.status),
       ])
 
-      const checkedIn = appointmentsStats.find((s) => s.status === 'completed')?.count || 0
-      const booked = appointmentsStats.reduce(
-        (sum, s) => (s.status === 'scheduled' || s.status === 'completed' ? sum + s.count : sum),
-        0
-      )
+      // Booked and arrived: one rule for every Overview (lib/appointment-day-figures.ts).
+      const { booked, arrived } = appointmentDayFigures(appointmentsStats)
 
       return {
         totalPatients: totalPatients[0]?.count || 0,
         todayPayments: paymentsTotal[0]?.total || 0,
         todayExpenses: expensesTotal[0]?.total || 0,
-        todayCheckedIn: checkedIn,
+        todayCheckedIn: arrived,
         todayBooked: booked,
       }
     })
@@ -266,16 +285,39 @@ dashboardApp.get('/upcoming-appointments', async (c) => {
   const now = new Date()
 
   try {
+    // Visits still to be seen, or being seen, from today: every pre-arrival status, checked in and in
+    // the chair — never completed, cancelled or no-show (Task 8.15). A doctor sees his own; the
+    // receptionist and the administrator, who book for every doctor, see every doctor's.
+    let doctorId: string | null = null
+    if (isDoctorUser(user)) {
+      doctorId = await resolveDoctorIdForUser(db, user.id)
+      if (!doctorId) return c.json({ success: true, data: [] })
+    }
     const data = await db.query.appointments.findMany({
       where: and(
         gte(appointments.date, startOfDay(now)),
-        or(eq(appointments.status, 'scheduled'), eq(appointments.status, 'completed'))
+        inArray(appointments.status, [...LIVE_APPOINTMENT_STATUSES]),
+        doctorId ? eq(appointments.doctorId, doctorId) : undefined
       ),
       orderBy: [asc(appointments.date)],
       limit,
       with: {
-        patient: { columns: { name: true, phone: true } },
-        doctor: { with: { user: { columns: { name: true } } } },
+        // The Overview card links a row to `/patients/<patient.id>` and draws the patient's photo
+        // (`AppointmentRow`, portal `features/dashboard/types.ts`): the route sends what that type promises.
+        patient: { columns: { id: true, name: true, phone: true, profileImage: true } },
+        // The card says whose visit each row is (the receptionist's Overview, Task 8.18). A doctor made by Add
+        // specialist has no login of his own, so his name is the specialist's (or the specialist's login's), and
+        // the route loads it the way the public confirm route does. Named columns only, as the portal's
+        // `AppointmentRow.doctor` reads them (`id`, `user.name`, `specialist.name`, `specialist.user.name`): the
+        // whole `doctors` row, the specialist's TIN, payout and bank details and the login's e-mail and role used
+        // to go out to everyone who may read the list.
+        doctor: {
+          columns: { id: true },
+          with: {
+            user: { columns: { name: true } },
+            specialist: { columns: { name: true }, with: { user: { columns: { name: true } } } },
+          },
+        },
       },
     })
     return c.json({ success: true, data })
@@ -356,11 +398,54 @@ dashboardApp.get('/recent-medical-records', async (c) => {
   const db = getDb(process.env.DATABASE_URL!)
 
   try {
-    const data = await db.query.medicalRecords.findMany({
-      orderBy: [desc(medicalRecords.createdAt)],
-      limit,
-      with: { patient: true, doctor: { with: { user: true } } },
-    })
+    // The doctor's latest live case stages (Task 8.15, P2-28): this used to read the old
+    // `medical_records` table, which nothing writes any more. A doctor sees the ones he wrote, the
+    // administrator the clinic's. Anyone else who holds `medical_records:read` (the receptionist, through
+    // the clinical bundle) gets an empty list: a line from every clinical stage is not for the front desk.
+    // A removed stage, or one of a removed case, is not listed.
+    if (!isDoctorUser(user) && !isAdminUser(user)) return c.json({ success: true, data: [] })
+
+    const rows = await db
+      .select({
+        id: caseStages.id,
+        caseId: caseStages.caseId,
+        caseNumber: patientCases.caseNumber,
+        stageType: caseStages.stageType,
+        data: caseStages.data,
+        visitDate: caseStages.visitDate,
+        createdAt: caseStages.createdAt,
+        authorId: caseStages.createdById,
+        authorName: userTable.name,
+        patientId: patients.id,
+        patientName: patients.name,
+        patientImage: patients.profileImage,
+      })
+      .from(caseStages)
+      .innerJoin(patientCases, eq(caseStages.caseId, patientCases.id))
+      .innerJoin(patients, eq(patientCases.patientId, patients.id))
+      .leftJoin(userTable, eq(caseStages.createdById, userTable.id))
+      .where(
+        and(
+          isNull(caseStages.deletedAt),
+          isNull(patientCases.deletedAt),
+          isDoctorUser(user) ? eq(caseStages.createdById, user.id) : undefined
+        )
+      )
+      .orderBy(desc(caseStages.createdAt))
+      .limit(Number.isFinite(limit) && limit > 0 ? Math.min(limit, 100) : 10)
+
+    const data = rows.map((r) => ({
+      id: r.id,
+      caseId: r.caseId,
+      caseNumber: r.caseNumber,
+      stageType: r.stageType,
+      summary: stageSummaryText(r.stageType, r.data),
+      visitDate: r.visitDate,
+      createdAt: r.createdAt,
+      patient: { id: r.patientId, name: r.patientName, profileImage: r.patientImage },
+      // Who wrote it, in the shape the card always carried.
+      doctor: { id: r.authorId, user: { name: r.authorName ?? '' } },
+    }))
     return c.json({ success: true, data })
   } catch (error) {
     logError(error, { route: 'dashboard.recent-medical-records', userId: user.id })
@@ -388,7 +473,15 @@ dashboardApp.get('/alerts', async (c) => {
     const todayMd = `${(now.getMonth() + 1).toString().padStart(2, '0')}-${now.getDate().toString().padStart(2, '0')}`
     const endMd = `${(sevenDaysFromNow.getMonth() + 1).toString().padStart(2, '0')}-${sevenDaysFromNow.getDate().toString().padStart(2, '0')}`
     const wraps = todayMd > endMd
+    // The OR is in parentheses: it sits next to the date check below in an AND, and `a OR b AND c` would
+    // let a patient born on 30 December 1850 through.
+    const inWindow = wraps
+      ? sql`(to_char(${patients.dob}, 'MM-DD') >= ${todayMd}
+                OR to_char(${patients.dob}, 'MM-DD') <= ${endMd})`
+      : sql`to_char(${patients.dob}, 'MM-DD') BETWEEN ${todayMd} AND ${endMd}`
 
+    // A placeholder date of birth (1900-01-01, what an online booking's patient is stored with) is no
+    // birthday: `hasRealBirthdayWhere` leaves it out (final-fix V-11).
     const birthdayRows = await db
       .select({
         id: patients.id,
@@ -398,12 +491,7 @@ dashboardApp.get('/alerts', async (c) => {
         profileImage: patients.profileImage,
       })
       .from(patients)
-      .where(
-        wraps
-          ? sql`to_char(${patients.dob}, 'MM-DD') >= ${todayMd}
-                OR to_char(${patients.dob}, 'MM-DD') <= ${endMd}`
-          : sql`to_char(${patients.dob}, 'MM-DD') BETWEEN ${todayMd} AND ${endMd}`
-      )
+      .where(and(inWindow, hasRealBirthdayWhere()))
 
     const upcomingBirthdays = birthdayRows.map((p) => {
       const dob = new Date(p.dob!)

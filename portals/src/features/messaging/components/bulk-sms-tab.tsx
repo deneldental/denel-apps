@@ -1,14 +1,21 @@
+import { BULK_SMS_PLACEHOLDERS, bracedList, fillBulkSms, unsupportedForBulk } from '@denel/utils'
 import { Eye, Loader2 } from 'lucide-react'
 import { useCallback, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { AudienceBuilderPanel } from '@/features/crm/components/audience-builder-panel'
+import { SenderNameField } from '@/features/messaging/components/sender-name-field'
+import { patientCount, sendConfirmation } from '@/features/messaging/lib/send-confirmation'
+import { sendOutcome } from '@/features/messaging/lib/send-outcome'
+import { senderForSend } from '@/features/messaging/lib/sender'
 import type { AudienceRecipient } from '@/lib/actions/crm'
 import { sendSMS } from '@/lib/actions/sms'
 import { api } from '@/lib/api-client'
-import { useBranding } from '@/lib/branding-context'
-import { useApiMutation, useApiQuery } from '@/lib/query'
+import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
-import { Badge } from '@/shared/components/ui/badge'
+import {
+  TemplateSelectItems,
+  UnavailableTemplatesNote,
+} from '@/shared/components/template-select-items'
 import { Button } from '@/shared/components/ui/button'
 import {
   Card,
@@ -25,7 +32,6 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '@/shared/components/ui/dialog'
-import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import {
   Select,
@@ -35,10 +41,20 @@ import {
   SelectValue,
 } from '@/shared/components/ui/select'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
+import { useConfirm } from '@/shared/hooks/use-confirm'
+import { seenAsTyped } from '@/shared/utils/sms-details-copy'
+import { smsCounterText, smsLength } from '@/shared/utils/sms-length'
+
+/** Bulk fills only these three, written `{x}` or `{{x}}` (the server's sendSMS, review I5). */
+const BULK_LIST = bracedList(BULK_SMS_PLACEHOLDERS.map((p) => p.token))
+const canBulkFill = (text: string) => unsupportedForBulk(text).length === 0
 
 export function BulkSMSTab() {
-  const branding = useBranding()
-  const [from, setFrom] = useState(branding.smsSenderId)
+  const clinicName = useClinicSmsName()
+  const { confirm, confirmDialog } = useConfirm()
+  // Blank means "use the clinic's sender name" (set on the Hubtel page); the box is an override.
+  const [from, setFrom] = useState('')
   const [message, setMessage] = useState('')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -53,18 +69,9 @@ export function BulkSMSTab() {
   // filter out inactive templates if needed, or just show all
   const templates = (templatesQuery.data ?? []).filter((t: any) => t.isActive)
 
-  const sendMutation = useApiMutation(
-    (vars: {
-      recipients: Array<{
-        phone: string
-        message: string
-        patientId?: string
-        patientName?: string
-      }>
-      from: string
-    }) => sendSMS(vars.recipients, vars.from, 'bulk')
-  )
-  const isLoading = sendMutation.isPending
+  // Not `useApiMutation`: it hands back only the answer's `data`, and the server's answer to a send is
+  // its counts - how many it queued, how many it left out (final review R2-1).
+  const [isLoading, setIsLoading] = useState(false)
 
   const handleResolved = useCallback((next: AudienceRecipient[]) => {
     setRecipients(next)
@@ -72,6 +79,13 @@ export function BulkSMSTab() {
   }, [])
 
   const finalRecipients = recipients.filter((r) => selectedRecipients.has(r.patientId))
+
+  // What the message uses that a bulk message cannot fill: it would reach every recipient typed out
+  // as it is, so the message is not sent until it is removed.
+  const unfillable = unsupportedForBulk(message)
+  const unfillableNotice = unfillable.length
+    ? `Bulk messages can only use ${BULK_LIST}; the patient would see ${seenAsTyped(unfillable)}. Remove ${unfillable.length > 1 ? 'them' : 'it'} to send.`
+    : ''
 
   const handleSend = async () => {
     if (finalRecipients.length === 0) {
@@ -84,6 +98,10 @@ export function BulkSMSTab() {
       toast.error('Please enter a message')
       return
     }
+    if (unfillableNotice) {
+      toast.error(unfillableNotice)
+      return
+    }
 
     const payload = finalRecipients.map((r) => ({
       phone: r.phone,
@@ -92,18 +110,33 @@ export function BulkSMSTab() {
       patientName: r.patientName,
     }))
 
+    // Real texts are on and cost credit, and a sent text cannot be recalled: ask first (UX-7).
+    if (!(await confirm(sendConfirmation(payload.length)))) return
+
+    setIsLoading(true)
     try {
-      await sendMutation.mutateAsync({ recipients: payload, from })
-      toast.success(`SMS queued to ${finalRecipients.length} recipient(s)`)
+      const res = await sendSMS(payload, senderForSend(from), 'bulk')
+      if (!res.success) {
+        toast.error(res.error || 'Failed to send SMS')
+        return
+      }
+      // What the server did: patients who asked not to be contacted are left out, and a batch with
+      // nobody left sends nothing. The message is kept when nothing went out.
+      const outcome = sendOutcome(res, payload.length, (n) => `Text queued for ${patientCount(n)}.`)
+      if (outcome.kind === 'nothing') {
+        toast.warning(outcome.text)
+        return
+      }
+      toast.success(outcome.text)
       setMessage('')
       setSelectedTemplate('none')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to send SMS')
+    } finally {
+      setIsLoading(false)
     }
   }
 
-  const trimmedLength = message.trim().length
-  const segmentCount = Math.max(1, Math.ceil(trimmedLength / 160))
   const MAX_LENGTH = 765
 
   const insertPlaceholder = (placeholder: string) => {
@@ -128,11 +161,14 @@ export function BulkSMSTab() {
     if (selectedTemplate !== 'none') setSelectedTemplate('none')
   }
 
-  const getPreviewMessage = () => {
-    let preview = message.replace(/\{\{firstName\}\}/g, 'John')
-    preview = preview.replace(/\{\{clinicName\}\}/g, from || 'Denel Dental')
-    return preview
-  }
+  // Exactly what the server fills (single or double braces, any capitals); the clinic's name is
+  // Clinic Info's Short name, not the sender name.
+  const getPreviewMessage = () =>
+    fillBulkSms(message, {
+      firstName: 'John',
+      patientName: 'John Mensah',
+      clinicName,
+    })
 
   return (
     <div className="space-y-6">
@@ -144,15 +180,7 @@ export function BulkSMSTab() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
-          <div className="space-y-2">
-            <Label htmlFor="from">From (Sender Name)</Label>
-            <Input
-              id="from"
-              value={from}
-              onChange={(e) => setFrom(e.target.value)}
-              placeholder={branding.smsSenderId}
-            />
-          </div>
+          <SenderNameField id="from" value={from} onChange={setFrom} />
 
           <div className="space-y-4">
             <Label className="text-base font-semibold">Audience Selection</Label>
@@ -224,18 +252,23 @@ export function BulkSMSTab() {
                 }
               }}
             >
-              <SelectTrigger id="sms-template">
+              <SelectTrigger id="sms-template" aria-describedby="sms-template-unavailable">
                 <SelectValue placeholder="Select a template..." />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="none">No template (Custom message)</SelectItem>
-                {templates.map((t) => (
-                  <SelectItem key={t.id} value={t.id}>
-                    {t.name}
-                  </SelectItem>
-                ))}
+                <TemplateSelectItems
+                  templates={templates}
+                  canFill={canBulkFill}
+                  reason="needs details a bulk message can't fill"
+                />
               </SelectContent>
             </Select>
+            <UnavailableTemplatesNote
+              id="sms-template-unavailable"
+              templates={templates}
+              canFill={canBulkFill}
+            />
           </div>
 
           <div className="space-y-2">
@@ -277,43 +310,57 @@ export function BulkSMSTab() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mt-1">
               <div className="flex flex-wrap gap-2 items-center">
                 <span className="text-xs text-muted-foreground mr-1">Insert:</span>
-                <Badge
-                  variant="outline"
-                  className="cursor-pointer hover:bg-accent text-xs font-normal"
-                  onClick={() => insertPlaceholder('{{firstName}}')}
-                >
-                  {`{{firstName}}`}
-                </Badge>
-                <Badge
-                  variant="outline"
-                  className="cursor-pointer hover:bg-accent text-xs font-normal"
-                  onClick={() => insertPlaceholder('{{clinicName}}')}
-                >
-                  {`{{clinicName}}`}
-                </Badge>
+                {BULK_SMS_PLACEHOLDERS.map((p) => (
+                  <Button
+                    key={p.token}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-6 px-2 text-xs font-normal"
+                    title={p.label}
+                    aria-label={`Insert {{${p.token}}}`}
+                    onClick={() => insertPlaceholder(`{{${p.token}}}`)}
+                  >
+                    {`{{${p.token}}}`}
+                  </Button>
+                ))}
               </div>
               <p
                 className={
-                  segmentCount > 2
-                    ? 'text-xs text-warning whitespace-nowrap'
-                    : 'text-xs text-muted-foreground whitespace-nowrap'
+                  smsLength(message.trim()).segments > 2
+                    ? 'text-xs text-warning'
+                    : 'text-xs text-muted-foreground'
                 }
               >
-                {trimmedLength} / {MAX_LENGTH} characters · ~{segmentCount} SMS
+                {smsCounterText(message.trim(), MAX_LENGTH)}
               </p>
+            </div>
+            {/* Always rendered (empty when all is well), so a screen reader is told when the
+                notice changes, not on every keystroke. */}
+            <div id="bulk-sms-unfillable" role="status" aria-live="polite">
+              {unfillableNotice && (
+                <p className="text-sm text-destructive-text">{unfillableNotice}</p>
+              )}
             </div>
           </div>
 
           <Button
             onClick={handleSend}
-            disabled={isLoading || finalRecipients.length === 0 || message.trim().length === 0}
+            disabled={
+              isLoading ||
+              finalRecipients.length === 0 ||
+              message.trim().length === 0 ||
+              unfillable.length > 0
+            }
+            aria-describedby="bulk-sms-unfillable"
             className="w-full"
           >
             {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-            Send SMS to {finalRecipients.length} Recipients
+            Send to {patientCount(finalRecipients.length)}
           </Button>
         </CardContent>
       </Card>
+      {confirmDialog}
     </div>
   )
 }

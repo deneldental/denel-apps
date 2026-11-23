@@ -10,22 +10,29 @@ export {
   type ApiResponse,
   createApiClient,
 } from './api/create-api-client'
-// Auth (email + password)
+// Auth (email + password). The password rule itself is `@denel/utils`' (P1-16).
 export {
   type AuthConfig,
   type AuthContextValue,
+  type ChangePasswordMode,
   createAuth,
   type DenelAuth,
   type User,
 } from './auth/create-auth'
-// The password a person chooses for themselves (F20 / D8)
-export { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, validateNewPassword } from './auth/password'
 // Permissions
 export {
   type PermissionsPayload,
   PermissionsProvider,
   usePermissions,
 } from './auth/permissions-context'
+// What a refused sign-in says (the same sentences in every app built on createAuth)
+export {
+  SIGN_IN_RATE_LIMITED_MESSAGE,
+  SIGN_IN_REFUSED_MESSAGE,
+  SIGN_IN_SERVICE_ERROR_MESSAGE,
+  type SignInFailure,
+  signInErrorMessage,
+} from './auth/sign-in-error'
 // Components / guards
 export { AppErrorBoundary } from './components/app-error-boundary'
 // Error reporting

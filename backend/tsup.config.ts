@@ -33,6 +33,12 @@ export default defineConfig({
   // PRODUCTION, which ships `dist/` only. It writes nothing unless `--apply` is passed:
   //   docker compose run --rm backend node dist/scripts/backfill-payment-plan-tags.js
   //   docker compose run --rm backend node dist/scripts/backfill-payment-plan-tags.js --apply
+  //
+  // `suspend-deactivated-staff-logins` is bundled so the one-off that suspends the logins of staff
+  // who were deactivated before Task 4.8 can be dry-run against PRODUCTION (audit 2, L2-2). It prints
+  // staff IDs and counts only, and writes nothing unless `--apply` is passed:
+  //   docker compose run --rm backend node dist/scripts/suspend-deactivated-staff-logins.js
+  //   docker compose run --rm backend node dist/scripts/suspend-deactivated-staff-logins.js --apply
   entry: [
     'src/node.ts',
     'src/scripts/schema-drift-check.ts',
@@ -43,6 +49,7 @@ export default defineConfig({
     'src/scripts/payment-method-audit.ts',
     'src/scripts/audit-staff-phones.ts',
     'src/scripts/backfill-payment-plan-tags.ts',
+    'src/scripts/suspend-deactivated-staff-logins.ts',
   ],
   format: ['cjs'],
   outDir: 'dist',

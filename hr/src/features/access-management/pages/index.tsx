@@ -1,6 +1,11 @@
-import { ACTIONS, MODULES } from '@denel/rbac'
 import {
-  Badge,
+  ACTIONS,
+  ADMINISTRATOR_NOT_CHECKED,
+  humaniseActionName,
+  humaniseModuleName,
+  MODULES,
+} from '@denel/rbac'
+import {
   Button,
   Card,
   CardContent,
@@ -19,13 +24,17 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { type WhoCanDoResult, whoCanDo } from '@/lib/actions/access-management'
+import { roleLabel } from '@/lib/modules'
 import { TagBadge } from '@/shared/components/tag-badge'
 
-const MODULE_VALUES = Object.values(MODULES).sort()
+// The picker lists modules by their names (alphabetically), but still asks the server by id.
+const MODULE_VALUES = Object.values(MODULES).sort((a, b) =>
+  humaniseModuleName(a).localeCompare(humaniseModuleName(b))
+)
 const ACTION_VALUES = Object.values(ACTIONS)
 
 // Access Management overview — orientation + a "who can do X?" reverse lookup.
-// Per-user role/scope editing lives on each staff member's detail page (Access).
+// Per-person role and app editing lives on each staff member's detail page (Access).
 export default function AccessOverviewPage() {
   const [moduleName, setModuleName] = useState<string>('staff')
   const [action, setAction] = useState<string>('read')
@@ -49,7 +58,7 @@ export default function AccessOverviewPage() {
               Roles
             </p>
             <p className="mt-1 text-sm text-muted-foreground">
-              Scopes + bundles per role.{' '}
+              Apps and bundles per role.{' '}
               <Link to="/access-management/roles" className="text-primary underline">
                 Manage →
               </Link>
@@ -64,7 +73,7 @@ export default function AccessOverviewPage() {
             <p className="mt-1 text-sm text-muted-foreground">
               What each role can do.{' '}
               <Link to="/access-management/pwa-matrix" className="text-primary underline">
-                PWA →
+                Team app →
               </Link>
             </p>
           </CardContent>
@@ -75,9 +84,9 @@ export default function AccessOverviewPage() {
               Per-staff access
             </p>
             <p className="mt-1 text-sm text-muted-foreground">
-              Role, scopes & bundles per person live on{' '}
+              Each person's role, apps and bundles are on{' '}
               <Link to="/staff" className="text-primary underline">
-                each staff member
+                their staff page
               </Link>
               .
             </p>
@@ -92,7 +101,7 @@ export default function AccessOverviewPage() {
             Who can do this?
           </CardTitle>
           <CardDescription>
-            Reverse lookup — which users hold a given permission (admins always bypass).
+            Pick something people do, and see which roles and people can do it.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -106,7 +115,7 @@ export default function AccessOverviewPage() {
                 <SelectContent className="max-h-72">
                   {MODULE_VALUES.map((m) => (
                     <SelectItem key={m} value={m}>
-                      {m.replace(/_/g, ' ')}
+                      {humaniseModuleName(m)}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -121,7 +130,7 @@ export default function AccessOverviewPage() {
                 <SelectContent>
                   {ACTION_VALUES.map((a) => (
                     <SelectItem key={a} value={a}>
-                      {a}
+                      {humaniseActionName(a)}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -138,23 +147,21 @@ export default function AccessOverviewPage() {
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <Users className="h-4 w-4 text-muted-foreground" />
                 <span className="font-medium">
-                  {result.users.length} user{result.users.length === 1 ? '' : 's'}
+                  {result.users.length} {result.users.length === 1 ? 'person' : 'people'}
                 </span>
                 {result.viaRoles.length > 0 && (
                   <span className="text-muted-foreground">
-                    via roles: {result.viaRoles.join(', ')}
+                    Through these roles: {result.viaRoles.map((r) => roleLabel(r)).join(', ')}
                   </span>
                 )}
-                {result.adminBypass && (
-                  <Badge variant="outline" className="text-[10px]">
-                    + admins (bypass)
-                  </Badge>
-                )}
               </div>
+              {result.adminBypass && (
+                <p className="text-xs text-muted-foreground">{ADMINISTRATOR_NOT_CHECKED}</p>
+              )}
               <div className="divide-y rounded-md border">
                 {result.users.length === 0 ? (
                   <p className="px-3 py-3 text-sm text-muted-foreground">
-                    No non-admin users hold this permission.
+                    No one else can do this.
                   </p>
                 ) : (
                   result.users.map((u) => (
@@ -163,8 +170,8 @@ export default function AccessOverviewPage() {
                         {u.name}
                         <span className="ml-2 text-xs text-muted-foreground">{u.email}</span>
                       </span>
-                      <TagBadge label={u.roleId ?? 'no role'} className="text-[10px] capitalize">
-                        {u.roleId ?? 'no role'}
+                      <TagBadge label={u.roleId ?? 'no role'} className="text-[10px]">
+                        {roleLabel(u.roleId)}
                       </TagBadge>
                     </div>
                   ))

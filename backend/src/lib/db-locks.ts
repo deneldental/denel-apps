@@ -17,7 +17,7 @@
 
 import { eq, inArray } from 'drizzle-orm'
 import type { DB } from '../db'
-import { bills, invoices, patientWallets, payments } from '../db/schema'
+import { bills, invoices, labCases, patientWallets, payments } from '../db/schema'
 
 /** `SELECT … FOR UPDATE` a single invoice row. Returns null if not found. */
 export async function lockInvoice(
@@ -46,6 +46,19 @@ export async function lockInvoices(
 /** `SELECT … FOR UPDATE` a single bill row. Returns null if not found. */
 export async function lockBill(tx: DB, id: string): Promise<typeof bills.$inferSelect | null> {
   const [row] = await tx.select().from(bills).where(eq(bills.id, id)).for('update').limit(1)
+  return row ?? null
+}
+
+/**
+ * `SELECT … FOR UPDATE` a single lab case row. Returns null if not found. Booking, adjusting, reversing
+ * and paying a lab case's cost (lib/lab-cost-accrual.ts) all start here: the entries after the first
+ * carry fresh source ids, so the journal cannot de-duplicate them, and the row lock does.
+ */
+export async function lockLabCase(
+  tx: DB,
+  id: string
+): Promise<typeof labCases.$inferSelect | null> {
+  const [row] = await tx.select().from(labCases).where(eq(labCases.id, id)).for('update').limit(1)
   return row ?? null
 }
 

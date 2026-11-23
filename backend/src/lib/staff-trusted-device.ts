@@ -11,11 +11,12 @@
  * SHA-256 of it. An attacker with read-only DB access cannot forge trust.
  */
 
-import { and, eq, gt } from 'drizzle-orm'
+import { and, eq, gt, inArray } from 'drizzle-orm'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import type { Context } from 'hono'
 import { isDevEnvironment } from '../config/env'
 import * as schema from '../db/schema'
+import type { DbLike } from './account-sessions'
 import type { HonoEnv } from './types'
 
 type DB = NodePgDatabase<typeof schema>
@@ -125,6 +126,23 @@ export async function trustStaffDevice(
  */
 export async function revokeAllStaffDevices(db: DB, staffId: string): Promise<void> {
   await db.delete(schema.staffTrustedDevices).where(eq(schema.staffTrustedDevices.staffId, staffId))
+}
+
+/**
+ * Revoke the trusted devices of EVERY staff record linked to this login (P1-25, review M2): trust
+ * is stored per staff record, and `staff.userId` is not unique, so one login can hold trusted
+ * phones under more than one record. Takes a transaction, so a sign-out can end the trust before
+ * the sessions, in the same one.
+ */
+export async function revokeTrustedDevicesOfLogin(db: DbLike, userId: string): Promise<void> {
+  await db
+    .delete(schema.staffTrustedDevices)
+    .where(
+      inArray(
+        schema.staffTrustedDevices.staffId,
+        db.select({ id: schema.staff.id }).from(schema.staff).where(eq(schema.staff.userId, userId))
+      )
+    )
 }
 
 /**

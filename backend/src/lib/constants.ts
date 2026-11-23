@@ -1,3 +1,5 @@
+import { SMS_TEMPLATE_REGISTRY } from '@denel/utils'
+
 // Currency
 export const CURRENCY = 'GHS'
 
@@ -39,25 +41,13 @@ export const CACHE_TTL = {
   DAY: 86400, // 24 hours
 } as const
 
-// SMS Templates (defaults)
+// SMS Templates (defaults) — the shipped texts, held once in SMS_TEMPLATE_REGISTRY
+// (@denel/utils) with the placeholders each one can use. The senders read the
+// registry; these names are kept for scripts/smoke-test-sms.ts.
 export const DEFAULT_SMS_TEMPLATES = {
-  appointment:
-    'Dear {Patientname}, your appointment has been scheduled for {date} at {time}. Please arrive 30 minutes before time',
-  payment:
-    'Dear {Patientname}, thank you for your payment of GHS {amount} for {treatmenttypes}. Thank you!',
-  paymentPlan:
-    'Dear {Patientname}, thank you for your payment of GHS {amount} for {treatmenttypes}. Your current balance is GHS {balance}. Thank you!',
-  /** Fired (optionally) when a new payment plan is created for the patient.
-   *  Token reference:
-   *    {Patientname}        Patient's full name
-   *    {ClinicName}         Clinic short name (from branding)
-   *    {total}              Plan total in GHS, 2dp
-   *    {installments}       Number of installments (fixed plans) or 'flexible'
-   *    {perInstallment}     Per-installment amount in GHS, 2dp (fixed only)
-   *    {treatmenttypes}     Comma-separated treatment names
-   *  Override at runtime via `PAYMENT_PLAN_CREATED_SMS` env var. */
-  paymentPlanCreated:
-    'Dear {Patientname}, a payment plan of GHS {total} has been set up for your treatment ({treatmenttypes}). Payable in {installments} installments of GHS {perInstallment}. Thank you for choosing {ClinicName}.',
-  welcome:
-    'Welcome to {ClinicName}, {Patientname}! Your Patient ID is {PatientID}. We look forward to providing you with excellent dental care. Thank you!',
+  appointment: SMS_TEMPLATE_REGISTRY['appointment:scheduled'].defaultText,
+  payment: SMS_TEMPLATE_REGISTRY['payment:confirmation'].defaultText,
+  paymentPlan: SMS_TEMPLATE_REGISTRY['payment:with_balance'].defaultText,
+  paymentPlanCreated: SMS_TEMPLATE_REGISTRY['payment_plan:created'].defaultText,
+  welcome: SMS_TEMPLATE_REGISTRY['patient:welcome'].defaultText,
 } as const

@@ -1,0 +1,25 @@
+-- Task 8.6 of the production walk's fix round (P2-22): the doctor's note on an estimate stays internal.
+--
+-- The free-text note a doctor types on an estimate ("anxious patient, offer sedation") was stored in
+-- `invoices.description`, the invoice's own text. The patient's statement printed it as if it were what
+-- the invoice was for, and the patient app is sent the invoice row whole. A note written for the clinic
+-- reached the patient. The note now has a column of its own, and `description` stays NULL for an invoice
+-- made from an estimate:
+--
+--   invoices.internal_note   what the doctor wrote on the estimate this invoice was made from, for the
+--                            clinic's eyes only (the doctor's estimate and the confirm sheet show it as
+--                            "Note from the doctor"). NULL = no note, which is every invoice there is
+--                            today.
+--
+-- Additive and NULL: no existing invoice changes and nothing is back-filled (a note cannot be told from
+-- any other description, and the statement is built from the invoice's lines, never from `description`,
+-- so an old row that holds a note prints correctly without it). The old image does not read the column,
+-- and an invoice it inserts leaves it NULL.
+--
+-- Idempotent: ADD COLUMN IF NOT EXISTS, so a second run changes nothing.
+--
+-- Deploy. This runs BEFORE the new container starts, while the old one serves. A nullable column with
+-- no default rewrites no rows. For the seconds before `up -d` the old image still writes an estimate's
+-- note into `description`, as it always did. The runner's own lock timeout applies (invoices is not a
+-- table Better Auth reads).
+ALTER TABLE "invoices" ADD COLUMN IF NOT EXISTS "internal_note" text;

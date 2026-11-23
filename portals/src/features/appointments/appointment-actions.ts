@@ -48,15 +48,29 @@ const NO_ACTIONS: AppointmentActions = {
 }
 
 /**
+ * Has the visit started? `startsAt` is the visit's date. None given, or one that cannot be read, counts as
+ * started: this module only decides what to OFFER, and the server (`noShowTooEarly`) is the authority.
+ */
+function hasStarted(startsAt: Date | string | undefined, now: Date = new Date()): boolean {
+  if (startsAt === undefined) return true
+  const at = new Date(startsAt).getTime()
+  return Number.isNaN(at) || at <= now.getTime()
+}
+
+/**
  * The actions a visit in `status` offers.
  *
  * `closeOutOnly` is the non-admin view of YESTERDAY's visit (decision D6): the only
  * thing they may do is close it out, as no-show if the patient never arrived or as
  * completed if they did. Everything else on a past visit is the admin's.
+ *
+ * `startsAt` is the visit's date: a visit that has not started offers no no-show (P2-45, the server
+ * answers 409 APPOINTMENT_NOT_STARTED). It is hidden, not disabled, like the other actions that do not
+ * apply. With no `startsAt` the visit is treated as started.
  */
 export function actionsFor(
   status: string | null | undefined,
-  options: { closeOutOnly?: boolean } = {}
+  options: { closeOutOnly?: boolean; startsAt?: Date | string } = {}
 ): AppointmentActions {
   const s = normalise(status)
   const preArrival = PRE_ARRIVAL_STATUSES.has(s)
@@ -73,7 +87,7 @@ export function actionsFor(
       checkIn: true,
       reschedule: true,
       sendReminder: true,
-      noShow: true,
+      noShow: hasStarted(options.startsAt),
       cancel: true,
     }
   }

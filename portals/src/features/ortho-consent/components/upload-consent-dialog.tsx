@@ -56,6 +56,7 @@ export function UploadConsentDialog({
   const isDirty = file !== null || notes !== ''
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => {
       setFile(null)
@@ -80,7 +81,8 @@ export function UploadConsentDialog({
     }
 
     await submit(async () => {
-      // Step 1: Process and upload the PDF (validate, split, recombine with templates)
+      // Step 1: send the scan; the server checks it (a PDF of two pages) and stores it as it is, or
+      // between the clinic's own cover and pages where an operator configured them
       const processingToastId = toast.loading('Processing consent form...')
 
       const formData = new FormData()
@@ -147,17 +149,16 @@ export function UploadConsentDialog({
             <DialogHeader>
               <DialogTitle>Upload Consent Form</DialogTitle>
               <DialogDescription>
-                Upload the 2-page signed consent form (pages 1 and 5) for {patient?.name} (
-                {patient?.patientId || 'N/A'}). The system will automatically combine it with the
-                template pages.
+                Upload the signed consent form for {patient?.name} ({patient?.patientId || 'N/A'})
+                as a PDF scan.
               </DialogDescription>
             </DialogHeader>
 
             <div className="grid gap-4 py-4">
               <div className="space-y-2">
-                <Label htmlFor="file">Consent Form (PDF - 2 pages)</Label>
+                <Label htmlFor="file">Signed consent form (PDF, 2 pages)</Label>
                 <p className="text-xs text-muted-foreground">
-                  Upload a 2-page PDF containing the signed pages 1 and 5 from the template
+                  Scan the signed form and upload it as a PDF of 2 pages, up to 10 MB.
                 </p>
                 <div className="flex items-center gap-2">
                   <input

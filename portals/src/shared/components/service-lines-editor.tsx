@@ -3,8 +3,10 @@ import { Trash2 } from 'lucide-react'
 import type { Dispatch, SetStateAction } from 'react'
 import { useCallback, useMemo } from 'react'
 import { getServiceMatrix, getServices, type ServiceMatrix } from '@/lib/actions/services'
+import type { EstimateLineInput } from '@/lib/actions/worklist'
 import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
+import { type LineDoctorOption, LineDoctorSelect } from '@/shared/components/line-doctor-select'
 import { Button } from '@/shared/components/ui/button'
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
@@ -16,13 +18,23 @@ import {
   SelectValue,
 } from '@/shared/components/ui/select'
 import { formatCurrency, inputToCents } from '@/shared/utils/currency'
+import { isBillableByHand } from '@/shared/utils/service-billing'
 
 export type ServiceCatalogOption = {
   id: string
   name: string
   amount: number
   category: string
+  /** The X-ray type an X-ray service is linked to (it is then charged when the X-ray is saved). */
+  xrayTypeId?: string | null
   discountEligible?: boolean
+  /**
+   * The tax the server bills this service at, in percent (`GET /api/services`: the service's stacked
+   * taxes added up, else the blended standard rate for a standard-rated service, else 0). Absent
+   * means exempt. The portal holds no tax configuration of its own: this is the figure the invoice
+   * will use.
+   */
+  taxRatePct?: number
 }
 
 export interface ServiceLine {
@@ -37,11 +49,18 @@ export interface ServiceLine {
   toothClassId: string // '' = Any
   quantity: number
   discountEligible: boolean
+  /** The service's tax rate in percent, copied from its catalogue row. Absent = exempt. */
+  taxRatePct?: number
   surchargeType: 'none' | 'percent' | 'amount'
   surchargeValue: number
   discountType: 'none' | 'percent' | 'amount'
   discountValue: number
   discountReason: string
+  /**
+   * The doctor reception gave the line (`specialists.id`). `undefined` = not changed: the server puts the
+   * visit's doctor on it. `null` = no doctor. Only a screen that passes `doctors` to the editor sets it.
+   */
+  specialistId?: string | null
 }
 
 const ANY = '__any__'
@@ -70,15 +89,27 @@ export interface ServiceLinePreview {
   subtotal: number
   surchargeAmount: number
   discountAmount: number
+  /** The line's tax: the service's rate on the line after its surcharge and discount, rounded to the
+   *  pesewa for this line alone. 0 for an exempt service. Included in `total`. */
+  taxAmount: number
+  /** What the line comes to, tax included: the figure a payment for it has to match. */
   total: number
   needsConfirm: boolean
+}
+
+/** A tax rate the preview will apply: a positive, finite number of percent. Anything else (no rate on
+ *  the row, a bad value) is exempt, so a bad figure can never move the total. */
+function usableTaxRate(rate: number | undefined): number {
+  return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : 0
 }
 
 /** Client-side mirror of the backend matrix resolver — for the live preview.
  *  Quantity follows `resolveQuantity` (service-pricing.ts) and the amounts follow `computeLine`
  *  (invoice-service.ts): surcharge applies to the catalog subtotal first, then discount nets
- *  against the surcharged gross. The server prices every stored estimate and invoice; this is
- *  only what the screen shows while the line is being built. */
+ *  against the surcharged gross, then the service's tax is added to what is left, rounded to the
+ *  pesewa line by line. The server prices every stored estimate and invoice, and a payment for
+ *  services must equal the invoice total it comes to, tax included; this is that figure as the
+ *  screen works it out while the line is being built. */
 export function previewServiceLine(line: ServiceLine): ServiceLinePreview {
   const m = line.matrix
 
@@ -137,6 +168,10 @@ export function previewServiceLine(line: ServiceLine): ServiceLinePreview {
         : 0,
     gross
   )
+  // The tax is on the line AFTER its discount (`computeLine`: `lineAfterDiscount.percent(taxRate)`), and
+  // rounded here, per line, as the server rounds it: the invoice total is the sum of its lines.
+  const lineAfterDiscount = gross - discountAmount
+  const taxAmount = percentOf(lineAfterDiscount, usableTaxRate(line.taxRatePct))
 
   return {
     unitPrice,
@@ -145,20 +180,64 @@ export function previewServiceLine(line: ServiceLine): ServiceLinePreview {
     subtotal,
     surchargeAmount,
     discountAmount,
-    total: Math.max(0, subtotal + surchargeAmount - discountAmount),
+    taxAmount,
+    total: Math.max(0, lineAfterDiscount + taxAmount),
     needsConfirm: subtotal > 0 && surchargeAmount > subtotal * SURCHARGE_CONFIRM_RATIO,
   }
 }
 
+/** What the lines come to together, tax included. */
 export function computeServiceLinesTotal(lines: ServiceLine[]): number {
   return lines.reduce((sum, l) => sum + previewServiceLine(l).total, 0)
+}
+
+/** The tax inside {@link computeServiceLinesTotal}: the sum of each line's own (per-line rounded) tax. */
+export function computeServiceLinesTax(lines: ServiceLine[]): number {
+  return lines.reduce((sum, l) => sum + previewServiceLine(l).taxAmount, 0)
+}
+
+/**
+ * The body one line sends to the server wherever services are named: an estimate, a one-time payment
+ * (at check-in or not) and Create invoice. Quantity is the one the application type allows, a
+ * surcharge or discount of the "amount" kind goes in pesewas (it is typed in cedis) and a percentage as
+ * typed. The tax is never sent: the server works it out from the service. Nor is a commission rate: the
+ * server decides the doctor's, and the doctor too unless reception changed it (`specialistId` is sent only
+ * then — omitted is the visit's doctor, `null` is no doctor).
+ */
+export function toEstimateLineInput(l: ServiceLine): EstimateLineInput {
+  return {
+    serviceId: l.serviceId,
+    variantName: l.variantName || null,
+    toothClassId: l.toothClassId || null,
+    quantity: previewServiceLine(l).quantity,
+    ...(l.specialistId !== undefined ? { specialistId: l.specialistId } : {}),
+    surcharge:
+      l.surchargeType !== 'none' && l.surchargeValue > 0
+        ? {
+            type: l.surchargeType as 'percent' | 'amount',
+            value: l.surchargeType === 'amount' ? inputToCents(l.surchargeValue) : l.surchargeValue,
+          }
+        : null,
+    discount:
+      l.discountType !== 'none' && l.discountValue > 0
+        ? {
+            type: l.discountType as 'percent' | 'amount',
+            value: l.discountType === 'amount' ? inputToCents(l.discountValue) : l.discountValue,
+            reason: l.discountReason || null,
+          }
+        : null,
+  }
 }
 
 export function serviceLinesNeedSurchargeConfirm(lines: ServiceLine[]): boolean {
   return lines.some((l) => previewServiceLine(l).needsConfirm)
 }
 
-/** The catalog services eligible for a service-line picker: active, non-insurance. */
+/**
+ * The catalog services eligible for a service-line picker: active, non-insurance, and not an X-ray
+ * service linked to an X-ray type (that one is charged when the X-ray is saved, so offering it here
+ * would bill the X-ray twice: `isBillableByHand`).
+ */
 export function useServiceCatalog(enabled = true) {
   const servicesQuery = useApiQuery(
     queryKeys.services.list({ activeOnly: true }),
@@ -168,7 +247,7 @@ export function useServiceCatalog(enabled = true) {
   return useMemo(() => {
     const rows = (servicesQuery.data as ServiceCatalogOption[] | undefined) ?? []
     return rows
-      .filter((s) => s.category !== 'insurance')
+      .filter((s) => s.category !== 'insurance' && isBillableByHand(s))
       .sort((a, b) => a.name.localeCompare(b.name))
   }, [servicesQuery.data])
 }
@@ -178,6 +257,11 @@ interface ServiceLinesEditorProps {
   lines: ServiceLine[]
   setLines: Dispatch<SetStateAction<ServiceLine[]>>
   addServicePlaceholder?: string
+  /**
+   * The doctors a line can be given to. Opt-in: with none given the editor shows no doctor choice (the
+   * doctor's own estimate sheet passes nothing), and the server puts the visit's doctor on every line.
+   */
+  doctors?: LineDoctorOption[]
 }
 
 /**
@@ -191,6 +275,7 @@ export function ServiceLinesEditor({
   lines,
   setLines,
   addServicePlaceholder = 'Add a service from the catalog…',
+  doctors,
 }: ServiceLinesEditorProps) {
   const addService = useCallback(
     async (serviceId: string) => {
@@ -209,6 +294,7 @@ export function ServiceLinesEditor({
           toothClassId: '',
           quantity: 1,
           discountEligible: svc.discountEligible ?? false,
+          taxRatePct: usableTaxRate(Number(svc.taxRatePct)),
           surchargeType: 'none',
           surchargeValue: 0,
           discountType: 'none',
@@ -297,6 +383,9 @@ export function ServiceLinesEditor({
                           · discount: -{formatCurrency(p.discountAmount)}
                         </span>
                       )}
+                      {p.taxAmount > 0 && (
+                        <span className="ml-1">· tax: +{formatCurrency(p.taxAmount)}</span>
+                      )}
                     </p>
                     {line.matrixFailed && (
                       <p role="alert" className="mt-1 text-xs text-destructive">
@@ -384,6 +473,21 @@ export function ServiceLinesEditor({
                         />
                       </div>
                     )}
+                  </div>
+                )}
+
+                {doctors && (
+                  <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Doctor</Label>
+                      <LineDoctorSelect
+                        label={`Doctor for ${line.name}`}
+                        value={line.specialistId}
+                        onChange={(specialistId) => setLine(line.key, { specialistId })}
+                        doctors={doctors}
+                        allowVisitDoctor
+                      />
+                    </div>
                   </div>
                 )}
 

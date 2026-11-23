@@ -54,6 +54,8 @@ describe.skipIf(noDb)(
 
     it('renders the Accra calendar day, not the server-local one', async () => {
       await withRollback(async (tx) => {
+        // Only the stage made here may send: switch off the database's own (rolled back).
+        await tx.update(appointmentTypeReminders).set({ isActive: false })
         const patientId = await makePatientWithPhone(tx)
         const doctorId = await makeDoctor(tx)
 
@@ -96,6 +98,9 @@ describe.skipIf(noDb)(
         const message = recipients[0].message
         expect(message).toContain('30 Sep')
         expect(message).not.toContain('29 Sep')
+        // …and the time: 00:05 in Accra, where the server-local reading is 12:05 pm (batch B1, 3-4).
+        expect(message).toContain('12:05 am')
+        expect(message).not.toContain('12:05 pm')
       })
     })
   }

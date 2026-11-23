@@ -1,5 +1,11 @@
+import { checkPasswordPolicy } from '@denel/utils'
 import { authClient } from '@/lib/auth-client'
 
+/**
+ * Sets the password from an e-mailed reset link. Checked first with the one password rule
+ * (`checkPasswordPolicy` in `@denel/utils`, P1-16); Better Auth refuses what it refuses with
+ * the same sentence, which is passed on as it is.
+ */
 export async function resetPassword(
   token: string,
   newPassword: string,
@@ -8,14 +14,12 @@ export async function resetPassword(
   if (!token) {
     return { error: 'Invalid or expired reset link. Please request a new one.', success: false }
   }
-  if (!newPassword || newPassword.length < 8) {
-    return { error: 'Password must be at least 8 characters.', success: false }
-  }
-  if (newPassword.length > 128) {
-    return { error: 'Password must be at most 128 characters.', success: false }
-  }
   if (newPassword !== confirmPassword) {
-    return { error: 'Passwords do not match.', success: false }
+    return { error: 'The two new passwords do not match.', success: false }
+  }
+  const policy = checkPasswordPolicy(newPassword)
+  if (!policy.ok) {
+    return { error: policy.error ?? 'Choose a different password.', success: false }
   }
 
   const { error } = await authClient.resetPassword({

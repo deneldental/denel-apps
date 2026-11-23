@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["vite/client", "node", "@testing-library/jest-dom/vitest"]
+  },
+  "include": ["src", "tests", "vitest.config.ts", "vitest.setup.ts"],
+  "exclude": ["node_modules", "src/main.tsx", "src/polyfill.ts"]
+}

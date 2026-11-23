@@ -22,6 +22,7 @@ import {
   useState,
 } from 'react'
 import { Navigate, useLocation } from 'react-router-dom'
+import { SIGN_IN_SERVICE_ERROR_MESSAGE, signInErrorMessage } from './sign-in-error'
 
 /**
  * User shape surfaced by Better Auth's session:
@@ -62,6 +63,13 @@ export interface AuthConfig {
   changePasswordPath?: string
 }
 
+/**
+ * Whose password is being replaced, which decides only how a wrong current password is
+ * reported: `forced` (the default) is the change screen a person is sent to when an
+ * administrator set their password; `own` is someone changing theirs from My profile (P1-04).
+ */
+export type ChangePasswordMode = 'forced' | 'own'
+
 export interface AuthContextValue {
   user: User | null
   loading: boolean
@@ -70,11 +78,14 @@ export interface AuthContextValue {
   refreshSession: () => Promise<void>
   /**
    * Replace the signed-in person's password and end every other session. Refreshes the
-   * session on success, so `user.mustChangePassword` clears.
+   * session on success, so `user.mustChangePassword` clears. Checks nothing itself: the
+   * screen checks the new password with `validatePasswordChange` from `@denel/utils`, and
+   * the server applies the same rule.
    */
   changePassword: (
     currentPassword: string,
-    newPassword: string
+    newPassword: string,
+    opts?: { mode?: ChangePasswordMode }
   ) => Promise<{ success: boolean; error?: string }>
 }
 
@@ -179,9 +190,16 @@ export function createAuth(config: AuthConfig): DenelAuth {
     }, [refreshSession])
 
     const signIn = async (email: string, password: string) => {
-      const { data, error } = await authClient.signIn.email({ email, password })
-      if (error) return { success: false, error: error.message || 'Invalid credentials' }
-      if (!data?.user) return { success: false, error: 'Sign-in returned no user' }
+      let answer: Awaited<ReturnType<typeof authClient.signIn.email>>
+      try {
+        answer = await authClient.signIn.email({ email, password })
+      } catch {
+        // The request never arrived (the network is down, or it timed out): said like a failed service.
+        return { success: false, error: SIGN_IN_SERVICE_ERROR_MESSAGE }
+      }
+      const { data, error } = answer
+      if (error) return { success: false, error: signInErrorMessage(error) }
+      if (!data?.user) return { success: false, error: SIGN_IN_SERVICE_ERROR_MESSAGE }
       const next = toUser(data.user as RawUser)
       setUser(next)
       setCachedUser(next)
@@ -197,7 +215,11 @@ export function createAuth(config: AuthConfig): DenelAuth {
       }
     }
 
-    const changePassword = async (currentPassword: string, newPassword: string) => {
+    const changePassword = async (
+      currentPassword: string,
+      newPassword: string,
+      opts?: { mode?: ChangePasswordMode }
+    ) => {
       // revokeOtherSessions: whoever was handed the old password might hold a session.
       // Better Auth issues this browser a fresh one in the same call.
       const { error } = await authClient.changePassword({
@@ -210,7 +232,13 @@ export function createAuth(config: AuthConfig): DenelAuth {
           return { success: false, error: 'Too many attempts — please wait before trying again.' }
         }
         if (error.code === 'INVALID_PASSWORD') {
-          return { success: false, error: 'The password you were given is not correct.' }
+          return {
+            success: false,
+            error:
+              opts?.mode === 'own'
+                ? 'Your current password is not correct.'
+                : 'The password you were given is not correct.',
+          }
         }
         return {
           success: false,

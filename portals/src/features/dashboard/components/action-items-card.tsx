@@ -1,3 +1,4 @@
+import { paymentReminderText } from '@denel/utils'
 import { format, formatDistanceToNow } from 'date-fns'
 import { Bell, BellRing, Cake, CheckCircle2, Loader2, Phone, Send } from 'lucide-react'
 import { useMemo, useState } from 'react'
@@ -36,6 +37,7 @@ import {
 import { Label } from '@/shared/components/ui/label'
 import { Skeleton } from '@/shared/components/ui/skeleton'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
 import { formatCurrency } from '@/shared/utils/currency'
 import type { AppointmentRow } from '../types'
 
@@ -90,9 +92,29 @@ function getOverdueAmount(p: OverduePaymentPlan): number {
   return typeof p.overdueAmount === 'number' ? p.overdueAmount : 0
 }
 
-function buildPaymentMessage(p: OverduePaymentPlan): string {
-  const amount = formatCurrency(getOverdueAmount(p))
-  return `Dear ${p.patient.name}, this is a gentle reminder about your outstanding payment of ${amount}. Please contact Denel Dental Clinic to arrange payment. Thank you!`
+/**
+ * The text the server will send (paymentReminderText, @denel/utils — the same function): the
+ * patient's whole overdue figure over all of their plans on this list, in GHS, signed with the
+ * clinic's Short name. The server works the figure out itself; this only shows it (batch B2, 3-10).
+ * A child's reminder goes to the guardian, so the question shows it addressed to the guardian and
+ * saying whom it is for, as the server sends it (Task 8.9).
+ */
+function buildPaymentMessage(p: OverduePaymentPlan, all: OverduePaymentPlan[], clinicName: string) {
+  return paymentReminderText({
+    patientName: p.patient.name,
+    isChild: p.patient.isChild,
+    guardianName: p.patient.guardianName,
+    guardianPhone: p.patient.guardianPhone,
+    amountInCents: patientOverdueTotal(p, all),
+    clinicName,
+  })
+}
+
+/** What the patient owes overdue across every plan of theirs on this list, in cents — the figure the server states. */
+function patientOverdueTotal(p: OverduePaymentPlan, all: OverduePaymentPlan[]): number {
+  return all
+    .filter((other) => other.patient.id === p.patient.id)
+    .reduce((sum, other) => sum + getOverdueAmount(other), 0)
 }
 
 // ─── Filter pill ──────────────────────────────────────────────────────────────
@@ -144,6 +166,8 @@ export function ActionItemsCard({
 }: Props) {
   const birthdays = birthdaysAndFollowups?.birthdays ?? []
   const { recalls, reminders, unconfirmedAppts } = data
+  // The clinic's name as every patient text says it (Clinic Info's Short name).
+  const clinicName = useClinicSmsName()
 
   // ── Existing state ───────────────────────────────────────────────────────
   const [contactDialog, setContactDialog] = useState<{
@@ -383,13 +407,8 @@ export function ActionItemsCard({
     setConfirmReminder(null)
     setSendingReminderId(p.id)
     try {
-      const result = await sendPaymentReminder({
-        patientName: p.patient.name,
-        patientPhone: p.patient.phone || '',
-        guardianPhone: p.patient.guardianPhone,
-        isChild: p.patient.isChild,
-        amountDue: getOverdueAmount(p),
-      })
+      // The patient only: the server reads the name, the number and the amount itself (3-10).
+      const result = await sendPaymentReminder({ patientId: p.patient.id })
       if (result.success) {
         toast.success('Reminder sent')
         setRemindedIds((prev) => new Set([...prev, p.id]))
@@ -504,13 +523,41 @@ export function ActionItemsCard({
             </Button>
           )
         }
+        // Nothing overdue (a flexible plan, a plan not yet due): the server would refuse "This patient
+        // has nothing outstanding", so Remind is not offered, and the reason is written beside it
+        // (final review R2-5).
+        if (patientOverdueTotal(p, overduePayments) <= 0) {
+          const reasonId = `nothing-overdue-${p.id}`
+          return (
+            <div className="flex shrink-0 items-center gap-2">
+              <span id={reasonId} className="text-xs text-muted-foreground">
+                Nothing is overdue yet.
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                disabled
+                aria-describedby={reasonId}
+              >
+                <Bell className="h-3.5 w-3.5 mr-1" />
+                Remind
+              </Button>
+            </div>
+          )
+        }
         return (
           <Button
             size="sm"
             variant="outline"
             className="h-7 text-xs shrink-0"
             disabled={isSending}
-            onClick={() => setConfirmReminder({ plan: p, message: buildPaymentMessage(p) })}
+            onClick={() =>
+              setConfirmReminder({
+                plan: p,
+                message: buildPaymentMessage(p, overduePayments, clinicName),
+              })
+            }
           >
             {isSending ? (
               <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />

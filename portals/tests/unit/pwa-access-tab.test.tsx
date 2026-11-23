@@ -75,7 +75,7 @@ describe('PwaAccessTab — enabled state', () => {
 
     await waitFor(() => expect(screen.getByText('iPhone Safari')).toBeInTheDocument())
     expect(screen.getByText('10.0.0.5')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Revoke PWA access/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Revoke patient app access/i })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Force re-verification/i })).toBeInTheDocument()
   })
 
@@ -87,10 +87,12 @@ describe('PwaAccessTab — enabled state', () => {
     renderWithRouter(<PwaAccessTab patientId="p-1" patientName="Ama Mensah" pwaEnabled={true} />)
 
     await waitFor(() => expect(screen.getByText(/No active sessions/i)).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /Revoke PWA access/i }))
+    await user.click(screen.getByRole('button', { name: /Revoke patient app access/i }))
 
-    await waitFor(() => expect(screen.getByText(/Revoke PWA — Ama Mensah/)).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /^Revoke PWA$/i }))
+    await waitFor(() =>
+      expect(screen.getByText(/Revoke patient app access — Ama Mensah/)).toBeInTheDocument()
+    )
+    await user.click(screen.getByRole('button', { name: /^Revoke access$/i }))
 
     await waitFor(() => expect(revokePatientPwa).toHaveBeenCalledWith('p-1', undefined))
   })
@@ -123,7 +125,7 @@ describe('PwaAccessTab — error paths', () => {
 
     // Component must not throw — something renders (at minimum the action buttons)
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: /Revoke PWA access/i })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Revoke patient app access/i })).toBeInTheDocument()
     )
   })
 
@@ -133,7 +135,7 @@ describe('PwaAccessTab — error paths', () => {
     renderWithRouter(<PwaAccessTab patientId="p-1" patientName="Ama Mensah" pwaEnabled={true} />)
 
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: /Revoke PWA access/i })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Revoke patient app access/i })).toBeInTheDocument()
     )
   })
 
@@ -159,10 +161,12 @@ describe('PwaAccessTab — error paths', () => {
     renderWithRouter(<PwaAccessTab patientId="p-1" patientName="Ama Mensah" pwaEnabled={true} />)
 
     await waitFor(() => expect(screen.getByText(/No active sessions/i)).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /Revoke PWA access/i }))
+    await user.click(screen.getByRole('button', { name: /Revoke patient app access/i }))
 
-    await waitFor(() => expect(screen.getByText(/Revoke PWA — Ama Mensah/)).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: /^Revoke PWA$/i }))
+    await waitFor(() =>
+      expect(screen.getByText(/Revoke patient app access — Ama Mensah/)).toBeInTheDocument()
+    )
+    await user.click(screen.getByRole('button', { name: /^Revoke access$/i }))
 
     // Component recovers — the revoke dialog should close or show an error,
     // but must not leave the page in an unrecoverable blank/crash state.

@@ -1,3 +1,4 @@
+import { humaniseModuleName } from '@denel/rbac'
 import { Loader2, Save } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
@@ -50,7 +51,7 @@ function EnabledModulesTab() {
     })
     setSaving(false)
     if (res.success) {
-      toast.success('PWA module list saved.')
+      toast.success('Team app module list saved.')
       setDirty(false)
     } else {
       toast.error(res.error ?? 'Failed to save')
@@ -72,7 +73,7 @@ function EnabledModulesTab() {
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <p className="text-sm text-muted-foreground">
-            Disabled modules are completely hidden from the PWA for all roles.
+            Disabled modules are hidden from the Team app for every role.
           </p>
           {disabledCount > 0 && (
             <Badge variant="secondary" className="text-xs">
@@ -80,7 +81,10 @@ function EnabledModulesTab() {
             </Badge>
           )}
           {dirty && (
-            <Badge variant="outline" className="text-xs text-amber-600 border-amber-300">
+            <Badge
+              variant="outline"
+              className="text-xs text-amber-700 dark:text-amber-400 border-amber-300"
+            >
               Unsaved changes
             </Badge>
           )}
@@ -105,6 +109,8 @@ function EnabledModulesTab() {
             </div>
             {group.modules.map((mod) => {
               const isEnabled = enabled.has(mod)
+              // The label a person reads beside the switch is also its name.
+              const label = PWA_MODULE_LABELS[mod] ?? humaniseModuleName(mod)
               return (
                 <div
                   key={mod}
@@ -114,16 +120,18 @@ function EnabledModulesTab() {
                     <p
                       className={`text-sm font-medium ${!isEnabled ? 'text-muted-foreground' : ''}`}
                     >
-                      {PWA_MODULE_LABELS[mod] ?? mod}
+                      {label}
                     </p>
                     {!isEnabled && (
-                      <p className="text-xs text-destructive/70 mt-0.5">Blocked from PWA</p>
+                      <p className="text-xs text-destructive-text mt-0.5">
+                        Hidden from the Team app
+                      </p>
                     )}
                   </div>
                   <Switch
                     checked={isEnabled}
                     onCheckedChange={() => toggle(mod)}
-                    aria-label={`${mod} enabled`}
+                    aria-label={label}
                   />
                 </div>
               )
@@ -138,6 +146,10 @@ function EnabledModulesTab() {
 // ── Page ───────────────────────────────────────────────────────────────────────
 
 type RoleOption = { id: string; name: string }
+
+// Both tabs stay mounted (the one not shown is hidden), so ticks or switches that are not saved are
+// not thrown away by a look at the other tab (UX-11).
+const KEEP_MOUNTED = 'data-[state=inactive]:hidden'
 
 export default function PwaMatrixPage() {
   const [roles, setRoles] = useState<RoleOption[]>([])
@@ -156,7 +168,7 @@ export default function PwaMatrixPage() {
           <TabsTrigger value="enabled-modules">Enabled Modules</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="permissions" className="mt-4">
+        <TabsContent value="permissions" forceMount className={`mt-4 ${KEEP_MOUNTED}`}>
           {roles.length > 0 ? (
             <RolePermissionMatrix roles={roles} scope="pwa" />
           ) : (
@@ -166,7 +178,7 @@ export default function PwaMatrixPage() {
           )}
         </TabsContent>
 
-        <TabsContent value="enabled-modules" className="mt-4">
+        <TabsContent value="enabled-modules" forceMount className={`mt-4 ${KEEP_MOUNTED}`}>
           <EnabledModulesTab />
         </TabsContent>
       </Tabs>

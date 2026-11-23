@@ -114,8 +114,8 @@ export function OperatingHoursSection() {
       <div>
         <h2 className="text-lg font-semibold">Operating Hours</h2>
         <p className="text-xs text-muted-foreground">
-          Clinic hours per day, kept as clinic profile information. Nothing schedules or sends
-          reminders against them yet.
+          Clinic hours per day, for information only. Nothing in the system uses them: they do not
+          limit bookings or decide when reminders are sent.
         </p>
       </div>
 

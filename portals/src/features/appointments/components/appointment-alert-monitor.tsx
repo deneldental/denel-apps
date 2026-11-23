@@ -5,7 +5,10 @@ import { getAppointmentAlertConfig } from '@/lib/actions/settings'
 import { api } from '@/lib/api-client'
 import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
+import { useIsReceptionist } from '@/shared/hooks/use-is-receptionist'
 import { isSameStoredFile } from '@/shared/lib/file-name'
+import { useAppointmentTypeLabel } from '@/shared/utils/appointment-type-label'
+import { withDoctorTitle } from '@/shared/utils/doctor-title'
 
 type AlertAppointment = {
   id: string
@@ -27,6 +30,11 @@ const alerted = new Set<string>()
 export function AppointmentAlertMonitor() {
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const pendingCountRef = useRef(0)
+  // The bell is for the front desk, which prepares for arrivals: the receptionist role and nobody else
+  // (Task 8.18, P2-130). Everything below is asked, polled and shown only for her, and nothing is asked
+  // while her permissions are still being read. The route stays open to every `appointments:read` holder:
+  // the bell is a notification audience, not an access boundary.
+  const { isReceptionist } = useIsReceptionist()
 
   const ensureAudio = useCallback((url: string | null): HTMLAudioElement | null => {
     if (!url) return null
@@ -58,7 +66,7 @@ export function AppointmentAlertMonitor() {
   const configQuery = useApiQuery(
     queryKeys.settings.appointmentAlertConfig(),
     () => getAppointmentAlertConfig(),
-    { refetchInterval: CONFIG_REFRESH_MS }
+    { refetchInterval: CONFIG_REFRESH_MS, enabled: isReceptionist }
   )
   const minutes = configQuery.data?.durationMinutes ?? 30
   const soundDataUrl = configQuery.data?.soundDataUrl ?? null
@@ -74,10 +82,15 @@ export function AppointmentAlertMonitor() {
   const alertsQuery = useApiQuery(
     ['appointments', 'upcoming-alerts', minutes] as const,
     () => api.get<AlertAppointment[]>(`/api/appointments/upcoming-alerts?minutes=${minutes}`),
-    { enabled: alertsEnabled, refetchInterval: POLL_MS }
+    { enabled: alertsEnabled && isReceptionist, refetchInterval: POLL_MS }
   )
+  // The visit's type as the clinic wrote it ("Check-up"), not the stored name (P2-07). Read when the
+  // alerts are, so it is there before the first toast.
+  const typeLabel = useAppointmentTypeLabel({ enabled: alertsEnabled && isReceptionist })
 
   useEffect(() => {
+    // Anyone but the receptionist hears nothing, whatever an earlier read left in the cache.
+    if (!isReceptionist) return
     const list = alertsQuery.data
     if (!list) return
 
@@ -87,7 +100,7 @@ export function AppointmentAlertMonitor() {
       alerted.add(key)
 
       const time = format(new Date(appt.date), 'h:mm a')
-      const doctor = appt.doctorName ? `Dr. ${appt.doctorName.replace(/^Dr\.?\s*/i, '')}` : 'doctor'
+      const doctor = appt.doctorName ? withDoctorTitle(appt.doctorName) : 'doctor'
 
       pendingCountRef.current += 1
       const audio = ensureAudio(soundDataUrl)
@@ -105,7 +118,7 @@ export function AppointmentAlertMonitor() {
       }
 
       toast.warning(`Appointment in ~${minutes} min — ${appt.patientName}`, {
-        description: `${time} with ${doctor} · ${appt.type || 'Consultation'}`,
+        description: `${time} with ${doctor} · ${typeLabel(appt.type)}`,
         duration: Number.POSITIVE_INFINITY,
         dismissible: false,
         action: {
@@ -115,7 +128,7 @@ export function AppointmentAlertMonitor() {
         onDismiss: ack,
       })
     }
-  }, [alertsQuery.data, ensureAudio, soundDataUrl, stopRinging, minutes])
+  }, [alertsQuery.data, ensureAudio, soundDataUrl, stopRinging, minutes, typeLabel, isReceptionist])
 
   useEffect(() => stopRinging, [stopRinging])
 

@@ -1,5 +1,6 @@
+import { BOOKING_TIME_PAST_MESSAGE, isBookingTimePast } from '@denel/utils'
 import { Loader2 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   type BlockTimeLike,
@@ -68,7 +69,6 @@ export function AddAppointmentSheet({
   const { isSubmitting, submit } = useSubmitGuard()
   const [blockTimes, setBlockTimes] = useState<BlockTimeLike[]>([])
   const [sendSMS, setSendSMS] = useState(true)
-  const [sendDoctorEmail, setSendDoctorEmail] = useState(true)
   const [requiresEstimate, setRequiresEstimate] = useState(false)
   const [selectedPatientId, setSelectedPatientId] = useState('')
   const [selectedPatient, setSelectedPatient] = useState<PickerPatient | null>(null)
@@ -76,6 +76,10 @@ export function AddAppointmentSheet({
   const [selectedType, setSelectedType] = useState('')
   const [dateValue, setDateValue] = useState('')
   const [timeValue, setTimeValue] = useState('')
+  // The booking's time has already gone (P2-04): said under the time box after a try, taken away by
+  // the next change to the date or the time.
+  const [timeInPast, setTimeInPast] = useState(false)
+  const timeBox = useRef<HTMLInputElement>(null)
 
   const isControlled = controlledOpen !== undefined
   const open = isControlled ? controlledOpen! : internalOpen
@@ -86,10 +90,10 @@ export function AddAppointmentSheet({
     setSelectedDoctorId('')
     setSelectedType('')
     setSendSMS(true)
-    setSendDoctorEmail(true)
     setRequiresEstimate(false)
     setDateValue('')
     setTimeValue('')
+    setTimeInPast(false)
   }
 
   function closeAndReset() {
@@ -98,6 +102,16 @@ export function AddAppointmentSheet({
     else setInternalOpen(false)
   }
 
+  // The text goes to the patient, or to a child's guardian. A patient with neither has nobody to
+  // text, so the box is off and says why (batch B2, 3-3) — the server would only answer "no phone".
+  const contactPhone = selectedPatient
+    ? selectedPatient.isChild && selectedPatient.guardianPhone
+      ? selectedPatient.guardianPhone
+      : selectedPatient.phone
+    : null
+  const cannotText = selectedPatient !== null && !contactPhone?.trim()
+  const smsAsked = sendSMS && !cannotText
+
   // Dirty only when the user has actively chosen a patient or doctor. Date/time
   // are auto-seeded to today/now on open (see the effect below), so including
   // them here would flag an untouched form as dirty and pop the discard guard on
@@ -105,6 +119,7 @@ export function AddAppointmentSheet({
   const isDirty = selectedPatientId !== '' || selectedDoctorId !== ''
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: closeAndReset,
   })
@@ -192,6 +207,14 @@ export function AddAppointmentSheet({
     const timeStr = fd.get('time') as string
     const dateTime = new Date(`${dateStr}T${timeStr}`)
 
+    // A booking is for a time from now on (at most five minutes back — the form seeds "now"): the same
+    // rule the server holds (`isBookingTimePast`), said here before a request is made (P2-04).
+    if (isBookingTimePast(dateTime)) {
+      setTimeInPast(true)
+      timeBox.current?.focus()
+      return
+    }
+
     await submit(async () => {
       const result = await createAppointment(
         {
@@ -203,20 +226,26 @@ export function AddAppointmentSheet({
           notes: fd.get('notes') as string,
           requiresEstimate,
         } as typeof appointments.$inferInsert,
-        sendSMS,
+        smsAsked,
         dateStr,
-        timeStr,
-        sendDoctorEmail
+        timeStr
       )
 
       if (result.success) {
         closeAndReset()
-        if (result.smsError) {
-          toast.warning(`Appointment scheduled, but SMS failed: ${result.smsError}`)
-        } else {
-          toast.success(
-            result.smsSent ? 'Appointment scheduled. SMS sent.' : 'Appointment scheduled.'
+        // Say only what the server says: "SMS sent." once the text went out; "still being sent" when
+        // its send is running (not a failure, final review R2-2); otherwise the server's own sentence
+        // for why it did not.
+        if (result.smsSent === true) {
+          toast.success('Appointment scheduled. SMS sent.')
+        } else if (result.smsPending === true) {
+          toast.info(
+            'Appointment scheduled. The text is still being sent; check the SMS log in a minute.'
           )
+        } else if (result.smsError) {
+          toast.warning(`Appointment scheduled. ${result.smsError}`)
+        } else {
+          toast.success('Appointment scheduled.')
         }
         onCreated?.()
       } else {
@@ -293,22 +322,6 @@ export function AddAppointmentSheet({
                   No doctors set up yet — add one in Doctors → Add Specialist.
                 </p>
               )}
-              {selectedDoctorId &&
-                (() => {
-                  const doc = doctors.find((d) => d.id === selectedDoctorId)
-                  const email = doc?.user?.email ?? null
-                  return (
-                    <p className="text-xs text-muted-foreground">
-                      {email ? (
-                        <>
-                          <span className="font-medium text-foreground/80">Email:</span> {email}
-                        </>
-                      ) : (
-                        <span className="text-amber-700">No email on file</span>
-                      )}
-                    </p>
-                  )
-                })()}
             </div>
 
             <Separator />
@@ -326,7 +339,10 @@ export function AddAppointmentSheet({
                     required
                     min={localDateISO()}
                     value={dateValue}
-                    onChange={(e) => setDateValue(e.target.value)}
+                    onChange={(e) => {
+                      setDateValue(e.target.value)
+                      setTimeInPast(false)
+                    }}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -336,11 +352,22 @@ export function AddAppointmentSheet({
                     name="time"
                     type="time"
                     required
+                    ref={timeBox}
                     value={timeValue}
-                    onChange={(e) => setTimeValue(e.target.value)}
+                    aria-invalid={timeInPast || undefined}
+                    aria-describedby={timeInPast ? 'time-in-past' : undefined}
+                    onChange={(e) => {
+                      setTimeValue(e.target.value)
+                      setTimeInPast(false)
+                    }}
                   />
                 </div>
               </div>
+              {timeInPast && (
+                <p id="time-in-past" role="alert" className="text-xs text-destructive-text">
+                  {BOOKING_TIME_PAST_MESSAGE}
+                </p>
+              )}
               {blockConflict && (
                 <p className="text-xs text-destructive" role="alert">
                   {doctors.find((d) => d.id === selectedDoctorId)?.user?.name ?? 'Doctor'} is
@@ -389,31 +416,26 @@ export function AddAppointmentSheet({
             <Separator />
 
             {/* SMS toggle */}
-            <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-border px-4 py-3 hover:bg-muted/40">
+            <label
+              className={
+                cannotText
+                  ? 'flex cursor-not-allowed items-center gap-3 rounded-lg border border-border px-4 py-3'
+                  : 'flex cursor-pointer items-center gap-3 rounded-lg border border-border px-4 py-3 hover:bg-muted/40'
+              }
+            >
               <Checkbox
                 id="send-sms"
-                checked={sendSMS}
+                checked={smsAsked}
+                disabled={cannotText}
+                aria-describedby="send-sms-hint"
                 onCheckedChange={(v) => setSendSMS(v === true)}
               />
               <div>
                 <p className="text-sm font-medium">Send SMS notification</p>
-                <p className="text-xs text-muted-foreground">
-                  Patient will receive a booking confirmation via SMS
-                </p>
-              </div>
-            </label>
-
-            {/* Email toggle */}
-            <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-border px-4 py-3 hover:bg-muted/40">
-              <Checkbox
-                id="send-doctor-email"
-                checked={sendDoctorEmail}
-                onCheckedChange={(v) => setSendDoctorEmail(v === true)}
-              />
-              <div>
-                <p className="text-sm font-medium">Send doctor email</p>
-                <p className="text-xs text-muted-foreground">
-                  Doctor will receive a booking confirmation via email
+                <p id="send-sms-hint" className="text-xs text-muted-foreground">
+                  {cannotText
+                    ? 'This patient has no phone number, so no text can be sent.'
+                    : 'Patient will receive a booking confirmation via SMS'}
                 </p>
               </div>
             </label>

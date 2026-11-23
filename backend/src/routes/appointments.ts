@@ -1,18 +1,31 @@
-import { and, asc, eq, gte, lte, sql } from 'drizzle-orm'
+import { isBookingTimePast } from '@denel/utils'
+import { and, asc, eq, gte, inArray, lte, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { type DB, getDb } from '../db'
 import { appointments, patients } from '../db/schema'
-import { handleOnBookingReminders } from '../lib/appointment-reminders-service'
 import {
+  BOOKING_TEXT_ERRORS,
+  type BookingTextResult,
+  handleOnBookingReminders,
+  scheduledAppointmentText,
+} from '../lib/appointment-reminders-service'
+import {
+  BOOKING_TIME_PAST,
   canChangeStatus,
+  estimateFieldsOnCompletion,
   isCreatableStatus,
   isKnownAppointmentStatus,
+  isPreArrivalStatus,
+  NO_SHOW_TOO_EARLY,
+  noShowTooEarly,
+  PRE_ARRIVAL_APPOINTMENT_STATUSES,
   pastDayDecision,
   TERMINAL_APPOINTMENT_STATUSES,
 } from '../lib/appointment-status'
 import { createAuditLog } from '../lib/audit'
 import { checkDoctorAvailable } from '../lib/doctor-availability'
+import { withDoctorTitle } from '../lib/doctor-name'
 import {
   enrichAppointment,
   syncAppointmentCreated,
@@ -21,19 +34,82 @@ import {
 } from '../lib/google-calendar'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { contactPhoneOf } from '../lib/patient-contact'
 import { ensurePendingMedicalRecord } from '../lib/pending-medical-record-service'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
-import { resolveSmsTemplate } from '../lib/sms-templates'
 import type { HonoEnv } from '../lib/types'
 import { isPastAppointmentDate, rejectPastAppointmentDate } from '../lib/validate-date'
+import { isVisitMove, rearmReminderStages } from '../lib/visit-move'
 
 const appointmentsApp = new Hono<HonoEnv>()
 
 const MODULE = MODULES.APPOINTMENTS
 
+/**
+ * The doctor columns the two appointment reads carry (Task 8.18, fix round 1): `GET /api/appointments` and
+ * `GET /api/appointments/:id`. They used to load `doctor: { with: { user: true, specialist: { with: { user:
+ * true } } } }`, so every `appointments:read` holder was sent, for every specialist-made doctor, a whole
+ * `specialists` row (TIN, payout method and the bank or mobile-money account details, commission and
+ * withholding rates, the calendar id, contact details) and a whole `user` row for the login (e-mail, phone,
+ * role, ban state, username...). The Overview's action items call the LIST for tomorrow's visits on every
+ * receptionist and administrator page load, so every one of those browsers received them. The lists are
+ * explicit, so a column added to either table later is not sent by default; they hold exactly what the
+ * screens read (`tests/routes/appointments-reads-named-columns.test.ts` pins both), and a column goes on one
+ * only with a screen that shows it:
+ *
+ *   doctor.user              `id`    the Team app matches its signed-in user (`doctor.user.id === user.id`)
+ *                            `name`  every screen: the portal's calendar, lists, detail and action dialogs,
+ *                                    the Team app's pages, the reports app's table
+ *   doctor.specialist        `name`  no screen reads it as it is: the route builds `doctor.user` from it for a
+ *                                    doctor made by Add specialist, who has no login of his own
+ *   doctor.specialist.user   `id`, `name`  the same, for a specialist who has a login
+ *
+ * No screen reads `doctor.user.email` or `.phone`, so the `user` built for a specialist-made doctor is
+ * `{ id, name }` too. The `patient` rows and the `doctors` row (specialty, licence number, bio, contact number;
+ * the detail dialog shows the specialty) are left as they are.
+ */
+export const APPOINTMENT_DOCTOR_USER_COLUMNS = { id: true, name: true } as const
+export const APPOINTMENT_DOCTOR_SPECIALIST_COLUMNS = { name: true } as const
+
+/** The relations both reads load for a visit's doctor: named columns of his login and of his specialist. */
+const APPOINTMENT_DOCTOR_RELATIONS = {
+  user: { columns: APPOINTMENT_DOCTOR_USER_COLUMNS },
+  specialist: {
+    columns: APPOINTMENT_DOCTOR_SPECIALIST_COLUMNS,
+    with: { user: { columns: APPOINTMENT_DOCTOR_USER_COLUMNS } },
+  },
+} as const
+
+type DoctorLogin = { id: string | null; name: string }
+type LoadedDoctor = {
+  user?: { id: string; name: string } | null
+  specialist?: { name: string; user?: { id: string; name: string } | null } | null
+}
+
+/**
+ * A doctor as the two appointment reads answer him. A doctor is a staff login OR a specialist, so `user` is
+ * normalised: the login's own `{ id, name }`, else the specialist's login's, else the specialist's own name
+ * (`id: null`: no login). The name carries the title once (`withDoctorTitle`).
+ */
+function doctorForAnswer<D extends LoadedDoctor>(
+  doctor: D
+): Omit<D, 'user'> & { user: DoctorLogin | null } {
+  let login: DoctorLogin | null = doctor.user ?? null
+  if (!login && doctor.specialist) {
+    const s = doctor.specialist
+    login = s.user ? { id: s.user.id, name: s.user.name ?? s.name } : { id: null, name: s.name }
+  }
+  return {
+    ...doctor,
+    user: login ? { ...login, name: withDoctorTitle(login.name || 'Unknown') } : null,
+  }
+}
+
 // ── GET /api/appointments/upcoming-alerts?minutes=N ──────────────────────────
 // Returns appointments whose scheduled time falls within the next N minutes.
+// Every visit that has not started counts (final review R2): a moved visit is `rescheduled` and a
+// visit whose patient answered Yes on the reminder link is `confirmed`, and both are still coming.
 // Must be declared BEFORE /:id to avoid "upcoming-alerts" being treated as a UUID.
 appointmentsApp.get('/upcoming-alerts', async (c) => {
   const user = await getCurrentUser(c)
@@ -51,7 +127,7 @@ appointmentsApp.get('/upcoming-alerts', async (c) => {
       where: and(
         gte(appointments.date, now),
         lte(appointments.date, cutoff),
-        eq(appointments.status, 'scheduled')
+        inArray(appointments.status, [...PRE_ARRIVAL_APPOINTMENT_STATUSES])
       ),
       with: {
         patient: true,
@@ -120,54 +196,22 @@ appointmentsApp.get('/', async (c) => {
       where,
       with: {
         patient: true,
-        doctor: {
-          with: {
-            user: true,
-            // Specialist-sourced doctors carry their name/email here instead.
-            specialist: { with: { user: true } },
-          },
-        },
+        // Named columns of the doctor's login and of the specialist (see APPOINTMENT_DOCTOR_RELATIONS):
+        // a specialist-sourced doctor carries his name there instead of on a login.
+        doctor: { with: APPOINTMENT_DOCTOR_RELATIONS },
       },
       orderBy: [asc(appointments.date)],
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
     })
 
-    const dataWithPrefix = data.map((appointment: any) => {
-      // Doctors can be sourced from a staff user OR a specialist. Normalise
-      // both into a `doctor.user` shape so the frontend doesn't need to know.
-      const doc = appointment.doctor
-      if (doc && !doc.user && doc.specialist) {
-        const s = doc.specialist
-        const synthetic = s.user
-          ? {
-              id: s.user.id,
-              name: s.user.name ?? s.name,
-              email: s.user.email ?? s.contactEmail ?? null,
-              phone: s.user.phone ?? s.contactPhone ?? null,
-            }
-          : {
-              id: null,
-              name: s.name,
-              email: s.contactEmail ?? null,
-              phone: s.contactPhone ?? null,
-            }
-        appointment.doctor = { ...doc, user: synthetic }
-      }
-      if (appointment.doctor?.user) {
-        const name = appointment.doctor.user.name || 'Unknown'
-        const prefixedName =
-          name.startsWith('Dr. ') || name.startsWith('Dr ') ? name : `Dr. ${name}`
-        return {
-          ...appointment,
-          doctor: {
-            ...appointment.doctor,
-            user: { ...appointment.doctor.user, name: prefixedName },
-          },
-        }
-      }
-      return appointment
-    })
+    // Doctors can be sourced from a staff user OR a specialist. Normalise both into a `doctor.user` shape
+    // so the frontend doesn't need to know.
+    const dataWithPrefix = data.map((appointment) =>
+      appointment.doctor
+        ? { ...appointment, doctor: doctorForAnswer(appointment.doctor) }
+        : appointment
+    )
 
     if (wantsPaging) {
       const [totalRow] = await db
@@ -196,42 +240,13 @@ appointmentsApp.get('/:id', async (c) => {
     const db = getDb(process.env.DATABASE_URL!)
     const appt = await db.query.appointments.findFirst({
       where: eq(appointments.id, id),
-      with: {
-        patient: true,
-        doctor: { with: { user: true, specialist: { with: { user: true } } } },
-      },
+      with: { patient: true, doctor: { with: APPOINTMENT_DOCTOR_RELATIONS } },
     })
 
     if (!appt) return c.json({ error: 'Not found' }, 404)
 
     // Normalise doctor source (staff user OR specialist) into doctor.user, then prefix.
-    let result: any = appt
-    const doc = (appt as any).doctor
-    if (doc && !doc.user && doc.specialist) {
-      const s = doc.specialist
-      const synthetic = s.user
-        ? {
-            id: s.user.id,
-            name: s.user.name ?? s.name,
-            email: s.user.email ?? s.contactEmail ?? null,
-            phone: s.user.phone ?? s.contactPhone ?? null,
-          }
-        : {
-            id: null,
-            name: s.name,
-            email: s.contactEmail ?? null,
-            phone: s.contactPhone ?? null,
-          }
-      result = { ...appt, doctor: { ...doc, user: synthetic } }
-    }
-    if (result.doctor?.user) {
-      const name = result.doctor.user.name || 'Unknown'
-      const prefixedName = name.startsWith('Dr. ') || name.startsWith('Dr ') ? name : `Dr. ${name}`
-      result = {
-        ...result,
-        doctor: { ...result.doctor, user: { ...result.doctor.user, name: prefixedName } },
-      }
-    }
+    const result = appt.doctor ? { ...appt, doctor: doctorForAnswer(appt.doctor) } : appt
 
     return c.json({ success: true, data: result })
   } catch (error) {
@@ -288,11 +303,18 @@ appointmentsApp.post('/', async (c) => {
       )
     }
 
-    // Hard guard: no booking for dates that have already passed. Same-day
-    // past times are allowed (walk-in documentation). Past dates are not.
+    // Hard guard: no booking for dates that have already passed. Past dates are
+    // refused here; a past TIME today is refused by the next check.
     // (`date` is already a Date — coerced by the schema above.)
     const guard = rejectPastAppointmentDate(appointmentData.date)
     if (guard) return c.json(guard, 400)
+
+    // A booking is for a time from now on: at most five minutes back, because the form seeds "now"
+    // (P2-04). A walk-in who is already here (`checked_in`) is recorded as it happens — the
+    // requires-estimate walk-in posts `date: new Date()` from the browser — and is never time-checked.
+    if (isPreArrivalStatus(appointmentData.status) && isBookingTimePast(appointmentData.date)) {
+      return c.json(BOOKING_TIME_PAST, 400)
+    }
 
     // Hard guard: a doctor who blocked this window, already has another
     // active appointment then, or whose chair is already occupied then,
@@ -341,11 +363,12 @@ appointmentsApp.post('/', async (c) => {
       .then((enriched) => syncAppointmentCreated(enriched))
       .catch((err) => logError(err, { context: '[appointments] gcal sync on create failed' }))
 
-    let smsResult: any = { smsSent: false }
+    // The answer is what really happened to the text (batch B2, 3-3): `smsSent: true` only after it
+    // went out, else `smsError` says why. The booking stands whatever the text does.
+    let smsResult: BookingTextResult | { smsSent: false } = { smsSent: false }
 
     if (shouldSendSMS && newItem.patientId) {
-      await handleOnBookingReminders(db, newItem, user.id)
-      smsResult = { smsSent: true }
+      smsResult = await handleOnBookingReminders(db, newItem, user.id)
     }
 
     return c.json({ success: true, data: newItem, ...smsResult })
@@ -412,6 +435,22 @@ appointmentsApp.patch('/:id', async (c) => {
     })
     if (!existing) return c.json({ error: 'Appointment not found' }, 404)
 
+    // A real move of a CONFIRMED visit returns it to `rescheduled` (Task 8.18, fix round 1, P2-128): the
+    // patient's Yes was for the old time and the move clears it below, so the visit is no longer confirmed,
+    // and the Overview's "unconfirmed tomorrow" list (`scheduled` / `rescheduled`) lists it again. The SERVER
+    // decides, next to the rule that clears the Yes: the portal's Edit form flips only a `scheduled` visit,
+    // and an old tab or any other caller would otherwise leave it `confirmed`. From here it is the status
+    // change it is: the machine allows `confirmed -> rescheduled`, the write is conditional on the stored
+    // status, the audit row shows it and a ticked text says the visit was moved. A request that names some
+    // other status keeps it, and a save that does not move the visit changes nothing.
+    if (
+      existing.status === 'confirmed' &&
+      (updateData.status === undefined || updateData.status === 'confirmed') &&
+      isVisitMove(existing.date, updateData.date, 'confirmed')
+    ) {
+      updateData.status = 'rescheduled'
+    }
+
     // Status changes go through the machine in lib/appointment-status.ts (F19).
     // Saving a visit WITHOUT changing its status (the edit form resends the current
     // one) is not a transition and is never refused here.
@@ -448,6 +487,16 @@ appointmentsApp.patch('/:id', async (c) => {
       )
     }
 
+    // A no-show waits for the visit to start (P2-45): marking one before it is a mistake the cron
+    // that does this by itself (a day later) would never make.
+    if (
+      statusChange &&
+      requestedStatus === 'no_show' &&
+      noShowTooEarly(new Date(existing.date), new Date())
+    ) {
+      return c.json(NO_SHOW_TOO_EARLY, 409)
+    }
+
     // Past-appointment lock (decision D6): history is immutable for non-admins,
     // except that yesterday's visit may be closed out as no-show or completed by a
     // status-only change. Admins can edit anything but must supply a reason, which
@@ -482,6 +531,16 @@ appointmentsApp.patch('/:id', async (c) => {
       )
     }
 
+    // Does this save REALLY move the visit (Task 8.18)? The date differs to the minute and the patient has
+    // still not arrived: the edit form re-sends `date` on every save (seconds dropped), and a walk-in's
+    // stored date has seconds, so a note saved on a late patient's visit is not a move. One test
+    // (lib/visit-move.ts) for the time rule just below and for what a move re-arms further down.
+    const visitMoves = isVisitMove(
+      existing.date,
+      updateData.date,
+      requestedStatus ?? existing.status
+    )
+
     // `date` is already a Date — coerced by the schema above.
     // When date is being changed, the NEW date must not be in the past. The
     // past-appointment-lock above protects the existing-date row; this check
@@ -490,6 +549,12 @@ appointmentsApp.patch('/:id', async (c) => {
     if (updateData.date instanceof Date) {
       const guard = rejectPastAppointmentDate(updateData.date)
       if (guard) return c.json(guard, 400)
+
+      // …and not into a time that has gone today either (P2-04), when the visit really moves. A patient
+      // who has arrived is not being booked, so only a pre-arrival result is checked.
+      if (visitMoves && isBookingTimePast(updateData.date)) {
+        return c.json(BOOKING_TIME_PAST, 400)
+      }
     }
 
     // Conflict guard (block-time, another active appointment for the same
@@ -527,6 +592,21 @@ appointmentsApp.patch('/:id', async (c) => {
       }
     }
 
+    // A visit completed while its estimate was still awaited goes back to reception-direct, as the
+    // workflow's transition does (P2-68); the write below is conditional on that estimate state too, so a
+    // doctor who makes the estimate in the same moment is not overwritten.
+    const clearedEstimate =
+      statusChange && requestedStatus === 'completed' ? estimateFieldsOnCompletion(existing) : null
+    if (clearedEstimate) Object.assign(updateData, clearedEstimate)
+
+    // A real move clears the patient's old answer in the SAME write as the date (P2-128): a Yes or a No on
+    // the reminder link was for the old time, so the Overview lists the moved visit as unconfirmed again.
+    // The link and its token stay (the same link shows the new date and can confirm it) and so does
+    // `confirmationSentAt`, which is history. The audit row below shows the cleared fields.
+    if (visitMoves) {
+      Object.assign(updateData, { confirmationResponse: null, confirmationRespondedAt: null })
+    }
+
     c.set('skipAudit', true)
 
     // The status change is conditional on the status we just checked it against,
@@ -540,7 +620,11 @@ appointmentsApp.patch('/:id', async (c) => {
         .set(updateData)
         .where(
           statusChange
-            ? and(eq(appointments.id, id), eq(appointments.status, existing.status))
+            ? and(
+                eq(appointments.id, id),
+                eq(appointments.status, existing.status),
+                clearedEstimate ? eq(appointments.estimateStatus, 'awaiting_estimate') : undefined
+              )
             : eq(appointments.id, id)
         )
         .returning()
@@ -550,6 +634,12 @@ appointmentsApp.patch('/:id', async (c) => {
           doctorId: rows[0].doctorId,
           appointmentId: id,
         })
+      }
+      // A real move re-arms the visit's reminder stages (P2-97): the "already reminded" ledger is emptied
+      // here, in the transaction of the move and after a write that matched a row, so a move that found
+      // no row (the 409 below) deletes nothing and the stages run for the new time.
+      if (rows.length > 0 && visitMoves) {
+        await rearmReminderStages(tx as unknown as DB, id)
       }
       return rows
     })
@@ -589,7 +679,7 @@ appointmentsApp.patch('/:id', async (c) => {
       .then((enriched) => syncAppointmentUpdated(enriched))
       .catch((err) => logError(err, { context: '[appointments] gcal sync on update failed' }))
 
-    let smsResult: any = { smsSent: false }
+    let smsResult: BookingTextResult | { smsSent: false } = { smsSent: false }
 
     if (shouldSendSMS) {
       const appointment = await db.query.appointments.findFirst({
@@ -597,30 +687,19 @@ appointmentsApp.patch('/:id', async (c) => {
         with: { patient: true },
       })
 
-      if (
-        appointment?.patient &&
-        (appointment.patient.phone ||
-          (appointment.patient.isChild && appointment.patient.guardianPhone))
-      ) {
-        let smsTemplate: string = await resolveSmsTemplate(
-          db,
-          'appointment:scheduled',
-          process.env.APPOINTMENT_SMS ||
-            'Dear {Patientname}, your appointment has been scheduled for {date} at {time}. Please arrive 30 minutes before time'
-        )
-        if (updateData.status === 'rescheduled')
-          smsTemplate = smsTemplate.replace('scheduled', 'rescheduled')
-
-        const appointmentDate = new Date(updatedItem.date || appointment.date)
-        const message = smsTemplate
-          .replace(/{Patientname}/g, appointment.patient.name || 'Patient')
-          .replace(/{date}/g, appointmentDate.toLocaleDateString())
-          .replace(/{time}/g, appointmentDate.toLocaleTimeString())
-
-        const contactPhone =
-          appointment.patient.isChild && appointment.patient.guardianPhone
-            ? appointment.patient.guardianPhone
-            : appointment.patient.phone!
+      // A child is reached through the guardian (contactPhoneOf).
+      const contactPhone = appointment?.patient ? contactPhoneOf(appointment.patient) : null
+      // A ticked box with nobody to text says so (final review R2-3), as the create route does.
+      if (appointment?.patient && !contactPhone) {
+        smsResult = { smsSent: false, smsError: BOOKING_TEXT_ERRORS.noPhone }
+      } else if (appointment?.patient && contactPhone) {
+        // The same text a new booking sends (appointment-reminders-service.ts): the day and time as
+        // every patient text writes them, the clinic's locale and zone, no seconds.
+        const message = await scheduledAppointmentText(db, {
+          patient: appointment.patient,
+          date: updatedItem.date || appointment.date,
+          rescheduled: updateData.status === 'rescheduled',
+        })
 
         const result = await sendSMS(
           [{ phone: contactPhone, message, patientId: appointment.patient.id }],
@@ -629,10 +708,9 @@ appointmentsApp.patch('/:id', async (c) => {
           user.id
         )
 
-        smsResult = {
-          smsSent: result.success,
-          smsError: result.success ? undefined : result.error,
-        }
+        smsResult = result.success
+          ? { smsSent: true }
+          : { smsSent: false, smsError: result.error ?? BOOKING_TEXT_ERRORS.failed }
       }
     }
 

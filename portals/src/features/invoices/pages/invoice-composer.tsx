@@ -5,6 +5,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ViewAuditHistoryLink } from '@/features/audit-logs/components/view-audit-history-link'
 import { IssueCreditNoteDialog } from '@/features/credit-notes/components/issue-credit-note-dialog'
+import { applicableCredit, appliedCreditMessage } from '@/features/invoices/lib/apply-credit-text'
 import { ReceivePaymentDialog } from '@/features/payments/components/receive-payment-dialog'
 import { type Account, listAccounts } from '@/lib/actions/accounting'
 import { type CreditNote, listCreditNotes } from '@/lib/actions/credit-notes'
@@ -240,10 +241,16 @@ export default function InvoiceComposerPage() {
     const res = await applyInvoiceCredit(id)
     setApplyingCredit(false)
     if (!res.success) return toast.error(res.error ?? 'Failed to apply credit')
-    toast.success(
-      `Applied ${res.data?.totalApplied ?? 0} across ${res.data?.applied.length ?? 0} payment(s)`
-    )
-    // Only the header (balance, status) and available credit change.
+    toast.success(appliedCreditMessage(res.data?.totalApplied ?? 0, res.data?.applied.length ?? 0))
+    // The click changed more than this invoice: the patient's ledger (wallet card, outstanding
+    // invoices, transactions) — the key Receive Payment refreshes when it posts — and the payment
+    // lists and plans (the credit came out of payments; a plan's invoice may be the one paid down).
+    if (patientId) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.patients.balance(patientId) })
+    }
+    queryClient.invalidateQueries({ queryKey: queryKeys.payments.all })
+    queryClient.invalidateQueries({ queryKey: queryKeys.paymentPlans.all })
+    // And the header (balance, status) and the available credit of this page.
     await refreshInvoice()
   }
 
@@ -269,19 +276,21 @@ export default function InvoiceComposerPage() {
 
   const isDraft = invoice.status === 'draft'
   const isIssued = invoice.status === 'issued' || invoice.status === 'partially_paid'
+  // What a click on Apply credit can put on THIS invoice: not more than it still owes.
+  const creditToApply = applicableCredit(Number(invoice.balance), availableCredit)
 
   return (
     <div className="p-6 space-y-4 max-w-5xl">
       <header className="flex items-start justify-between">
         <div>
           <h1 className="text-2xl font-semibold">Invoice {invoice.invoiceNumber}</h1>
-          <p className="text-sm text-muted-foreground mt-1">
+          <div className="text-sm text-muted-foreground mt-1">
             <Badge variant={isDraft ? 'outline' : 'default'} className="mr-2">
               {invoice.status}
             </Badge>
             {invoice.currency} · {invoice.issueDate ?? 'no issue date'}
             {invoice.journalEntryId ? ` · posted` : ''}
-          </p>
+          </div>
         </div>
         <div className="flex gap-2">
           <Button variant="ghost" onClick={() => navigate(-1)}>
@@ -304,11 +313,9 @@ export default function InvoiceComposerPage() {
                   variant="outline"
                   onClick={onApplyCredit}
                   disabled={applyingCredit}
-                  title={`Available credit: ${formatCurrency(availableCredit)}`}
+                  title={`Applies ${formatCurrency(creditToApply)} of the patient's ${formatCurrency(availableCredit)} wallet credit to this invoice`}
                 >
-                  {applyingCredit
-                    ? 'Applying…'
-                    : `Apply credit (${formatCurrency(availableCredit)})`}
+                  {applyingCredit ? 'Applying…' : `Apply credit (${formatCurrency(creditToApply)})`}
                 </Button>
               )}
               {/* Credit note + void reduce/cancel the bill — admin-only. */}

@@ -68,6 +68,7 @@ export function CompanyFormSheet({ open, onOpenChange, company, onSaved }: Props
     active !== seedActive
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
+    open,
     isDirty,
     onClose: () => onOpenChange(false),
   })

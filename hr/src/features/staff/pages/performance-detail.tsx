@@ -20,6 +20,7 @@ import {
   getStaffAttendance,
   getStaffMember,
 } from '@/lib/actions/staff'
+import { roleLabel } from '@/lib/modules'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { MonthCalendar, MonthSummaryCard } from '@/shared/components/month-calendar'
@@ -212,7 +213,7 @@ export default function PerformanceDetailPage() {
 
       <div>
         <h1 className="text-3xl font-bold tracking-tight">{staffName ?? 'Performance'}</h1>
-        <p className="text-muted-foreground mt-1 capitalize">{staffRole || ''}</p>
+        <p className="text-muted-foreground mt-1">{staffRole ? roleLabel(staffRole) : ''}</p>
       </div>
 
       <div className="grid gap-3 md:grid-cols-5">

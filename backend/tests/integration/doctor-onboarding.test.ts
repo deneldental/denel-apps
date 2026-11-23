@@ -20,6 +20,7 @@ import { eq, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
+import { TEST_PASSWORD } from './_session'
 import { noDb } from './_setup'
 
 vi.mock('../../src/lib/rbac')
@@ -160,7 +161,7 @@ describe.skipIf(noDb)('POST /api/specialists/onboard', () => {
       specialistType: 'internal',
       name: `${PREFIX}Dr Ama`,
       contactEmail: addr,
-      password: 'a-long-enough-password',
+      password: TEST_PASSWORD,
       employmentType: 'permanent',
     })
 
@@ -231,7 +232,7 @@ describe.skipIf(noDb)('POST /api/specialists/onboard', () => {
       specialistType: 'internal',
       name: `${PREFIX}Dr Rollback`,
       contactEmail: addr,
-      password: 'a-long-enough-password',
+      password: TEST_PASSWORD,
       defaultCommissionRate: 150, // > 100
       employmentType: 'permanent',
     })
@@ -270,7 +271,7 @@ describe.skipIf(noDb)('POST /api/specialists/onboard', () => {
       specialistType: 'internal',
       name: `${PREFIX}Dr First`,
       contactEmail: addr,
-      password: 'a-long-enough-password',
+      password: TEST_PASSWORD,
       employmentType: 'permanent',
     })
     expect(first.res.status).toBe(200)
@@ -279,7 +280,7 @@ describe.skipIf(noDb)('POST /api/specialists/onboard', () => {
       specialistType: 'internal',
       name: `${PREFIX}Dr Second`,
       contactEmail: addr,
-      password: 'a-long-enough-password',
+      password: TEST_PASSWORD,
       employmentType: 'permanent',
     })
     expect(dupe.res.status).toBe(409)

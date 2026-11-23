@@ -20,6 +20,7 @@ import {
   getStaffAttendance,
   upsertAttendanceException,
 } from '@/lib/actions/staff'
+import { roleLabel } from '@/lib/modules'
 import { DataTable } from '@/shared/components/data-table/data-table'
 import { DataTableColumnHeader } from '@/shared/components/data-table/data-table-column-header'
 import { MonthCalendar, MonthSummaryCard } from '@/shared/components/month-calendar'
@@ -237,8 +238,9 @@ export default function AttendanceDetailPage() {
         <h1 className="text-3xl font-bold tracking-tight">
           {data?.staff?.fullName ?? 'Attendance'}
         </h1>
-        <p className="text-muted-foreground mt-1 capitalize">
-          {data?.staff?.role || ''} · {data?.staff?.staffType || ''}
+        <p className="text-muted-foreground mt-1">
+          {data?.staff?.role ? roleLabel(data.staff.role) : ''} ·{' '}
+          <span className="capitalize">{data?.staff?.staffType || ''}</span>
         </p>
       </div>
 

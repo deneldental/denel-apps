@@ -11,8 +11,8 @@
  *  - WhoCanDoSheet opens on button click
  *  - API failure is handled gracefully (no crash, list stays empty)
  */
-import { fireEvent, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // ── Module mocks ──────────────────────────────────────────────────────────────
 
@@ -54,7 +54,9 @@ vi.mock('@/features/staff/__mock__/team-members', () => ({
 // ── Imports ───────────────────────────────────────────────────────────────────
 
 import AccessManagementOverviewPage from '@/features/access-management/pages/index'
+import { whoCanDo } from '@/lib/actions/access-management'
 import { api } from '@/lib/api-client'
+import { installRadixPolyfills } from './_service-lines-kit'
 import { renderWithRouter } from './_test-utils'
 
 const mockApiGet = vi.mocked(api.get)
@@ -155,9 +157,10 @@ describe('AccessManagementOverviewPage — staff list rendering', () => {
 
   it('renders role badges for staff with roles', async () => {
     renderPage()
+    // The badge says the role's one name ("Doctor"), not the stored id dressed up by CSS.
     await waitFor(() => {
-      expect(screen.getByText('doctor')).toBeInTheDocument()
-      expect(screen.getByText('receptionist')).toBeInTheDocument()
+      expect(screen.getByText('Doctor')).toBeInTheDocument()
+      expect(screen.getByText('Receptionist')).toBeInTheDocument()
     })
   })
 
@@ -343,5 +346,88 @@ describe('AccessManagementOverviewPage — API failure handling', () => {
     await waitFor(() => {
       expect(screen.getByText(/no staff match/i)).toBeInTheDocument()
     })
+  })
+})
+
+// UX-21 / UX-23 (fix batch F2a): "Who can do X?" printed raw ids and developer words — role ids such
+// as `hr_admin`, module and action ids in its pickers, "Banned", "Admins bypass this check via the
+// admin-role short-circuit." It speaks in the clinic's words now.
+describe('AccessManagementOverviewPage — Who can do X? in the clinic’s words', () => {
+  const mockWhoCanDo = vi.mocked(whoCanDo)
+
+  beforeAll(installRadixPolyfills)
+
+  beforeEach(() => {
+    mockApiGet.mockResolvedValue({ success: true, data: { staff: STAFF_LIST } })
+  })
+
+  afterEach(() => {
+    vi.clearAllMocks()
+  })
+
+  async function openSheet() {
+    renderPage()
+    fireEvent.click(screen.getByRole('button', { name: /run audit/i }))
+    return await screen.findByRole('dialog')
+  }
+
+  it('the module picker lists modules by their names, in order, and the action picker by plain words', async () => {
+    const dialog = await openSheet()
+
+    fireEvent.click(within(dialog).getByRole('combobox', { name: 'Module' }))
+    const modules = (await screen.findAllByRole('option')).map((o) => o.textContent)
+    expect(modules).toContain('Access Management')
+    expect(modules).toContain('Financial Records')
+    expect(modules).toContain('SMS')
+    expect(modules).toContain('X-rays')
+    expect(modules.some((m) => m?.includes('_'))).toBe(false)
+    expect(modules).toEqual([...modules].sort((a, b) => (a ?? '').localeCompare(b ?? '')))
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+
+    fireEvent.click(within(dialog).getByRole('combobox', { name: 'Action' }))
+    const actions = (await screen.findAllByRole('option')).map((o) => o.textContent)
+    expect(actions).toEqual(['View', 'Add', 'Edit', 'Delete'])
+  })
+
+  it('the answer names the roles, marks deactivated people, and says administrators are not checked', async () => {
+    mockWhoCanDo.mockResolvedValue({
+      success: true,
+      data: {
+        module: 'access_management',
+        action: 'read',
+        viaRoles: ['hr_admin', 'receptionist', 'front_desk_lead'],
+        users: [
+          {
+            id: 'u-1',
+            name: 'Ama Owusu',
+            email: 'ama@clinic.test',
+            roleId: 'hr_admin',
+            banned: true,
+          },
+          {
+            id: 'u-2',
+            name: 'Kofi Mensah',
+            email: 'kofi@clinic.test',
+            roleId: 'receptionist',
+            banned: false,
+          },
+        ],
+        adminBypass: true,
+      },
+    } as never)
+    const dialog = await openSheet()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Run lookup' }))
+
+    expect(await within(dialog).findByText('HR Administrator')).toBeInTheDocument()
+    expect(within(dialog).getByText('Receptionist')).toBeInTheDocument()
+    expect(within(dialog).getByText('Front Desk Lead')).toBeInTheDocument()
+    expect(
+      within(dialog).getByText('Administrators are not checked: they can do everything.')
+    ).toBeInTheDocument()
+    // One person is deactivated; the other is not marked.
+    expect(within(dialog).getAllByText('Deactivated')).toHaveLength(1)
+
+    const text = dialog.textContent ?? ''
+    expect(text).not.toMatch(/hr_admin|front_desk_lead|banned|bypass|short-circuit/i)
   })
 })

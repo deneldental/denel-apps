@@ -5,7 +5,10 @@
  * in the next 3 days and creates a `scheduled_reminders` row per plan. The
  * existing 15-minute `scheduler-tick` then dispatches the SMS at the right
  * time. Idempotent: we skip plans that already have a pending
- * scheduled_reminders row covering the same alert date.
+ * scheduled_reminders row covering the same alert date. A recall is outreach:
+ * a plan of a patient who opted out or is archived queues nothing and stays
+ * pending (`contactablePatientsWhere()`; Task 8.12) — the scheduler also closes
+ * such a row at send time when the patient is archived after it was queued.
  *
  * Why this layering: the recare plan owns the *when* + *template* and may
  * recur; the scheduled_reminders row is one concrete SMS to send. Mixing
@@ -18,6 +21,7 @@ import { getDb } from '../../../db'
 import { recarePlans } from '../../../db/schema/clinical'
 import { reminderTemplates, scheduledReminders } from '../../../db/schema/comms'
 import { patients } from '../../../db/schema/patients'
+import { contactablePatientsWhere } from '../../comms-consent'
 import type { JobContext, JobRunResult } from '../types'
 
 export async function runRecareBatch(_ctx: JobContext): Promise<JobRunResult> {
@@ -25,7 +29,9 @@ export async function runRecareBatch(_ctx: JobContext): Promise<JobRunResult> {
   const now = new Date()
   const horizon = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000)
 
-  // 1. Eligible plans: active, status='pending', nextAlertDate in [now, +3d].
+  // 1. Eligible plans: active, status='pending', nextAlertDate in [now, +3d], of a patient who may
+  //    be texted (not opted out, not archived: Task 8.12). A plan that is left out is not touched —
+  //    it stays 'pending', so a patient who is restored is queued by the next run.
   const plans = await db
     .select({
       id: recarePlans.id,
@@ -35,17 +41,21 @@ export async function runRecareBatch(_ctx: JobContext): Promise<JobRunResult> {
       customMessage: recarePlans.customMessage,
     })
     .from(recarePlans)
+    .innerJoin(patients, eq(recarePlans.patientId, patients.id))
     .where(
       and(
         eq(recarePlans.isActive, true),
         eq(recarePlans.status, 'pending'),
         gte(recarePlans.nextAlertDate, now),
-        lte(recarePlans.nextAlertDate, horizon)
+        lte(recarePlans.nextAlertDate, horizon),
+        contactablePatientsWhere()
       )
     )
 
+  // The query already leaves out the plans of patients who opted out or are archived, and counting
+  // them would take another query, so "none" is said for the patients who may be texted.
   if (plans.length === 0) {
-    return { summary: 'no recare plans due in the next 3 days' }
+    return { summary: 'no recare plans due in the next 3 days for patients who may be texted' }
   }
 
   // 2. Idempotency check: any existing pending scheduled_reminders for the

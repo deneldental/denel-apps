@@ -1,11 +1,13 @@
-import { format, formatDistanceToNow } from 'date-fns'
+import { formatDistanceToNow } from 'date-fns'
 import { Calendar, CheckCircle2, FileText, Stethoscope, Users } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { NotAvailable } from '@/features/dashboard/components/not-available'
+import { UpcomingAppointmentsCard } from '@/features/dashboard/components/upcoming-appointments-card'
 import type { AppointmentRow, DoctorStats, RecentMedicalRecord } from '@/features/dashboard/types'
+import { stageLabel } from '@/features/patient-cases/stage-labels'
 import { authClient } from '@/lib/auth-client'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
-import { Badge } from '@/shared/components/ui/badge'
 import {
   Card,
   CardContent,
@@ -24,8 +26,20 @@ function getInitials(name: string) {
     .slice(0, 2)
 }
 
+/**
+ * "Presenting Complaint · Toothache": the stage's name, then what it says. A row from a backend older than
+ * Task 8.15 (the old medical-records shape) has no stage type: it reads "Medical record", with its own
+ * diagnosis or complaint when it has one, and never throws.
+ */
+function recordLine(record: RecentMedicalRecord): string {
+  const kind = record.stageType ? stageLabel(record.stageType) : 'Medical record'
+  const text = record.summary ?? record.diagnosis ?? record.complaint ?? null
+  return text ? `${kind} · ${text}` : kind
+}
+
 type DoctorDashboardContentProps = {
-  stats: DoctorStats
+  /** `null` when the figures could not be read: the four cards say so instead of showing zeros. */
+  stats: DoctorStats | null
   upcomingAppointments: AppointmentRow[]
   recentMedicalRecords: RecentMedicalRecord[]
 }
@@ -75,7 +89,7 @@ export function DoctorDashboardContent({
           <div className="space-y-2">
             <p className="text-sm font-medium text-blue-700 dark:text-blue-400">New patients/day</p>
             <p className="text-3xl font-bold text-blue-900 dark:text-blue-100">
-              {formatCompactNumber(stats.newPatients)}
+              {stats ? formatCompactNumber(stats.newPatients) : <NotAvailable />}
             </p>
             <p className="text-xs font-medium text-blue-800 dark:text-blue-300">Registered today</p>
           </div>
@@ -86,16 +100,16 @@ export function DoctorDashboardContent({
           </div>
         </div>
 
-        {/* Pending Medical Records — green */}
+        {/* Notes to write — green: this doctor's own open notes (a visit's note is written by saving a stage) */}
         <div className="rounded-xl bg-gradient-to-br from-green-100/70 to-green-50/40 dark:from-green-900/30 dark:to-green-800/10 p-5 flex items-start justify-between border border-green-200/60 dark:border-green-800/40">
           <div className="space-y-2">
-            <p className="text-sm font-medium text-green-700 dark:text-green-400">
-              Pending Medical Records
-            </p>
+            <p className="text-sm font-medium text-green-700 dark:text-green-400">Notes to write</p>
             <p className="text-3xl font-bold text-green-900 dark:text-green-100">
-              {formatCompactNumber(stats.pendingMedicalRecords)}
+              {stats ? formatCompactNumber(stats.pendingMedicalRecords) : <NotAvailable />}
             </p>
-            <p className="text-xs font-medium text-green-800 dark:text-green-300">Pending today</p>
+            <p className="text-xs font-medium text-green-800 dark:text-green-300">
+              Waiting for a note
+            </p>
           </div>
           <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-green-700 text-white shadow-sm shrink-0">
             <FileText className="h-5 w-5" />
@@ -109,7 +123,7 @@ export function DoctorDashboardContent({
               Booked Appointments
             </p>
             <p className="text-3xl font-bold text-orange-900 dark:text-orange-100">
-              {stats.todayBooked}
+              {stats ? stats.todayBooked : <NotAvailable />}
             </p>
             <p className="text-xs font-medium text-orange-800 dark:text-orange-300">
               Total booked today
@@ -120,14 +134,12 @@ export function DoctorDashboardContent({
           </div>
         </div>
 
-        {/* Checkedin Appointments — purple */}
+        {/* Checked in — purple */}
         <div className="rounded-xl bg-gradient-to-br from-purple-100/70 to-purple-50/40 dark:from-purple-900/30 dark:to-purple-800/10 p-5 flex items-start justify-between border border-purple-200/60 dark:border-purple-800/40">
           <div className="space-y-2">
-            <p className="text-sm font-medium text-purple-700 dark:text-purple-400">
-              Checkedin Appointments
-            </p>
+            <p className="text-sm font-medium text-purple-700 dark:text-purple-400">Checked in</p>
             <p className="text-3xl font-bold text-purple-900 dark:text-purple-100">
-              {stats.todayCheckedIn}
+              {stats ? stats.todayCheckedIn : <NotAvailable />}
             </p>
             <p className="text-xs font-medium text-purple-800 dark:text-purple-300">
               Checked-in today
@@ -141,56 +153,13 @@ export function DoctorDashboardContent({
 
       {/* Third row: Content Grid (6/12 columns) */}
       <div className="grid gap-4 md:grid-cols-2">
-        {/* Pending Appointments = max of 5 */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Calendar className="h-5 w-5" />
-              Pending Appointments
-            </CardTitle>
-            <CardDescription>Your scheduled appointments</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {upcomingAppointments.length === 0 ? (
-              <div className="text-center py-8 text-muted-foreground">No upcoming appointments</div>
-            ) : (
-              <div className="space-y-3">
-                {upcomingAppointments.slice(0, 5).map((appointment) => (
-                  <Link
-                    key={appointment.id}
-                    to={`/patients/${appointment.patient.id}`}
-                    className="flex items-center justify-between p-3 rounded-lg border hover:bg-muted/50 transition-colors"
-                  >
-                    <div className="flex items-center gap-3">
-                      <Avatar className="h-10 w-10">
-                        {appointment.patient?.profileImage ? (
-                          <AvatarImage src={appointment.patient.profileImage} />
-                        ) : (
-                          <AvatarFallback>
-                            {getInitials(appointment.patient?.name ?? '?')}
-                          </AvatarFallback>
-                        )}
-                      </Avatar>
-                      <div>
-                        <p className="font-medium">
-                          {appointment.patient?.name ?? 'Unknown patient'}
-                        </p>
-                        <p className="text-sm text-muted-foreground">
-                          {format(new Date(appointment.date), "MMM d, yyyy 'at' h:mm a")}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Badge variant={appointment.status === 'completed' ? 'default' : 'secondary'}>
-                        {appointment.status}
-                      </Badge>
-                    </div>
-                  </Link>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
+        {/* Pending Appointments = max of 5 (the card the receptionist's Overview draws too) */}
+        <UpcomingAppointmentsCard
+          appointments={upcomingAppointments}
+          title="Pending Appointments"
+          description="Your scheduled appointments"
+          emptyText="No upcoming appointments"
+        />
 
         {/* Recent Medical Records */}
         <Card>
@@ -199,7 +168,7 @@ export function DoctorDashboardContent({
               <Stethoscope className="h-5 w-5" />
               Recent Medical Records
             </CardTitle>
-            <CardDescription>Recently submitted medical records</CardDescription>
+            <CardDescription>The stages you saved most recently</CardDescription>
           </CardHeader>
           <CardContent>
             {recentMedicalRecords.length === 0 ? (
@@ -207,9 +176,15 @@ export function DoctorDashboardContent({
             ) : (
               <div className="space-y-3">
                 {recentMedicalRecords.slice(0, 5).map((record) => (
+                  // Each opens the case the stage was written in, on the patient's page (a row from a
+                  // backend older than Task 8.15 names no case: it opens the patient).
                   <Link
                     key={record.id}
-                    to={`/medical-records/${record.id}`}
+                    to={
+                      record.caseId
+                        ? `/patients/${record.patient.id}/cases/${record.caseId}`
+                        : `/patients/${record.patient.id}`
+                    }
                     className="flex items-center justify-between p-3 rounded-lg border hover:bg-muted/50 transition-colors"
                   >
                     <div className="flex items-center gap-3">
@@ -225,7 +200,7 @@ export function DoctorDashboardContent({
                       <div className="flex-1 min-w-0">
                         <p className="font-medium">{record.patient?.name ?? 'Unknown patient'}</p>
                         <p className="text-sm text-muted-foreground truncate">
-                          {record.diagnosis || record.complaint || 'No diagnosis'}
+                          {recordLine(record)}
                         </p>
                       </div>
                     </div>
@@ -233,9 +208,9 @@ export function DoctorDashboardContent({
                       <p className="text-sm text-muted-foreground">
                         {formatDistanceToNow(new Date(record.createdAt), { addSuffix: true })}
                       </p>
-                      <p className="text-xs text-muted-foreground">
-                        Dr. {record.doctor?.user?.name ?? 'Unknown'}
-                      </p>
+                      {record.caseNumber && (
+                        <p className="text-xs text-muted-foreground">{record.caseNumber}</p>
+                      )}
                     </div>
                   </Link>
                 ))}

@@ -1,3 +1,4 @@
+import { isArrivedAppointmentStatus } from '@denel/utils'
 import { FlaskConical, PackagePlus, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
@@ -10,10 +11,11 @@ import {
   type LabExpenseReadyCase,
 } from '@/lib/actions/labs'
 import { getPatients } from '@/lib/actions/patients'
-import { getPayments } from '@/lib/actions/payments'
 import {
   type DailyExpenseTotal,
+  type DailyPayments,
   getDailyExpenseTotal,
+  getDailyPayments,
   getRestockDrafts,
   type RestockDraft,
   removeRestockDraft,
@@ -44,6 +46,7 @@ type BalanceEntry = {
 // `query-keys.ts` shaped for an unfiltered/date-scoped read.
 const SALES_KEY = ['sales', 'list'] as const
 const dailyExpenseTotalKey = (date: string) => ['reports', 'daily-expense-total', date] as const
+const dailyPaymentsKey = (date: string) => ['reports', 'daily-payments', date] as const
 const restockDraftsKey = (date: string) => ['reports', 'restock-drafts', date] as const
 // Shares the `labs` prefix so a `queryKeys.labs.all` invalidation elsewhere
 // (e.g. after a lab-case status change) also refreshes this list.
@@ -83,16 +86,6 @@ export function DailyReportForm({
 }) {
   const [selectedDate, setSelectedDate] = useState(localDateISO())
   const [adminNote, setAdminNote] = useState('')
-  interface Payment {
-    id: string
-    amount: number
-    createdAt: Date | string
-    method?: string | null
-    patient?: {
-      name: string
-    } | null
-    [key: string]: unknown
-  }
   interface Expense {
     id: string
     amount: number
@@ -129,13 +122,19 @@ export function DailyReportForm({
   // Drives only the itemised list below — the total is fetched separately.
   const canReadExpenses = useCan('expenses', 'read')
 
-  const paymentsQuery = useApiQuery<Payment[]>(queryKeys.payments.list(), () => getPayments())
-  const payments = paymentsQuery.data ?? []
+  // The day's money received, from the books (GET /api/reports/daily-payments): the same definition
+  // as the digest and the dashboards, for the day picked here and not for the first 100 payments the
+  // browser can list. `null` while it is loading and after it failed, so a failed load is never read
+  // as "no payments" or GHS 0.00.
+  const dailyPaymentsQuery = useApiQuery<DailyPayments>(dailyPaymentsKey(selectedDate), () =>
+    getDailyPayments(selectedDate)
+  )
+  const dailyPayments = dailyPaymentsQuery.data ?? null
   useEffect(() => {
-    if (paymentsQuery.isError) {
-      surfaceApiError({ error: paymentsQuery.error?.message }, 'Failed to load payments')
+    if (dailyPaymentsQuery.isError) {
+      surfaceApiError({ error: dailyPaymentsQuery.error?.message }, 'Failed to load payments')
     }
-  }, [paymentsQuery.isError, paymentsQuery.error])
+  }, [dailyPaymentsQuery.isError, dailyPaymentsQuery.error])
 
   // Skipped entirely without `expenses:read` — firing it would 403 and log a
   // console error for a list this role is never shown. The total comes from
@@ -192,10 +191,17 @@ export function DailyReportForm({
   )
   const restockDrafts = restockDraftsQuery.data ?? []
 
-  const labReadyCasesQuery = useApiQuery<LabExpenseReadyCase[]>(LAB_EXPENSE_READY_CASES_KEY, () =>
-    getLabExpenseReadyCases()
+  // The lab bills are shown only to a role that can read labs (asking would 403 for the others).
+  const canReadLabs = useCan('labs', 'read')
+  const labReadyCasesQuery = useApiQuery<LabExpenseReadyCase[]>(
+    LAB_EXPENSE_READY_CASES_KEY,
+    () => getLabExpenseReadyCases(),
+    { enabled: canReadLabs }
   )
   const labReadyCases = labReadyCasesQuery.data ?? []
+  // The list is informational (nothing waits on it), but a list that could not be read is not "none".
+  const labBillsUnread = labReadyCasesQuery.isError
+  const labBillsLoading = !labBillsUnread && labReadyCasesQuery.data === undefined
 
   const removeRestockMutation = useApiMutation<void, string>(removeRestockDraft, {
     invalidates: [restockDraftsKey(selectedDate)],
@@ -267,14 +273,6 @@ export function DailyReportForm({
     })
   }, [allSales, selectedDate])
 
-  const dailyPayments = useMemo(() => {
-    const target = parseLocalDate(selectedDate)
-    return payments.filter((payment) => {
-      const createdAt = new Date(payment.createdAt)
-      return isSameLocalDay(createdAt, target)
-    })
-  }, [payments, selectedDate])
-
   const dailyExpenses = useMemo(() => {
     const target = parseLocalDate(selectedDate)
     return expenses.filter((expense) => {
@@ -291,16 +289,17 @@ export function DailyReportForm({
     })
   }, [patients, selectedDate])
 
+  // The patients who ARRIVED that day (checked in, in the chair, or done): the same definition as the
+  // Overview's "checked in" (`@denel/utils` appointment-day-statuses). It used to count completed visits
+  // only, so a day whose patients were still in the clinic read 0.
   const dailyCheckedInPatients = useMemo(() => {
     const target = parseLocalDate(selectedDate)
     return appointments.filter((appointment) => {
-      if (appointment.status !== 'completed') return false
+      if (!isArrivedAppointmentStatus(appointment.status ?? '')) return false
       const appointmentDate = new Date(appointment.date)
       return isSameLocalDay(appointmentDate, target)
     })
   }, [appointments, selectedDate])
-
-  const totalPayments = dailyPayments.reduce((sum, p) => sum + (p.amount || 0), 0)
 
   // Authoritative expense total for the selected day, from an aggregate endpoint
   // gated on `reports:create`. Reception has no `expenses:read`, so summing
@@ -308,8 +307,28 @@ export function DailyReportForm({
   // balance. The itemised list below is best-effort and stays empty for roles
   // that cannot read individual expenses.
   const totalExpenses = dailyExpenseTotal ?? 0
-  const totalBalance = totalPayments - totalExpenses
-  const isOverspent = totalExpenses > totalPayments
+
+  // The figures the report is made of, once every one of them has been READ (a figure that could not
+  // be read is never zero, and a report is never made from one). `totalBalance` is what should be in
+  // the till: the money received, less the refunds paid back out of it, less what was spent.
+  const figures =
+    dailyPayments && dailyExpenseTotal !== null
+      ? {
+          totalPayments: dailyPayments.totalPayments,
+          refundsTotal: dailyPayments.refundsTotal,
+          totalExpenses: dailyExpenseTotal,
+          totalBalance:
+            dailyPayments.totalPayments - dailyPayments.refundsTotal - dailyExpenseTotal,
+        }
+      : null
+  const isOverspent = figures !== null && figures.totalBalance < 0
+
+  // Pull the day's figures again (after the server said they moved, or a load failed).
+  const reloadFigures = () => {
+    void dailyPaymentsQuery.refetch()
+    void dailyExpenseTotalQuery.refetch()
+    if (canReadLabs) void labReadyCasesQuery.refetch()
+  }
 
   const addBalanceRow = () => {
     setBalances((prev) => [...prev, { id: crypto.randomUUID(), method: '', amount: '' }])
@@ -322,6 +341,12 @@ export function DailyReportForm({
   const handleSubmit = () => {
     if (!onSubmit) return
 
+    // The button is off until the day's payments and expenses have been read; this holds the line.
+    if (!figures) {
+      toast.error('The day’s payments and expenses have not loaded yet. Press Reload figures.')
+      return
+    }
+
     // Missed reports (past dates) require admin permission + a reason note.
     if (isMissedReport) {
       if (!isAdmin) {
@@ -332,15 +357,6 @@ export function DailyReportForm({
         toast.error('Please record why this report is being submitted late.')
         return
       }
-    }
-
-    // Lab cases that have crossed the patient-payment threshold must be paid
-    // out to the lab and recorded as expenses before the report can submit.
-    if (labReadyCases.length > 0) {
-      toast.error(
-        `${labReadyCases.length} lab case${labReadyCases.length === 1 ? '' : 's'} must be cleared before submission.`
-      )
-      return
     }
 
     const restockedItems = restockDrafts.map((d) => ({
@@ -372,8 +388,8 @@ export function DailyReportForm({
         reportDate: parseLocalDate(selectedDate),
         checkedInCount: dailyCheckedInPatients.length,
         newPatientsCount: dailyNewPatients.length,
-        totalPayments,
-        totalExpenses,
+        totalPayments: figures.totalPayments,
+        totalExpenses: figures.totalExpenses,
         balances: [], // No balances when overspent
         inventoryUsed: selectedInventory,
         productsSold: deduplicatedProducts,
@@ -405,12 +421,17 @@ export function DailyReportForm({
       return
     }
 
-    // Validate that total balances equal the calculated total balance
-    const balancesSum = cleanedBalances.reduce((sum, b) => sum + b.amount, 0)
-    const expectedBalance = totalBalance
+    if (cleanedBalances.some((row) => row.amount < 0)) {
+      toast.error('Balance amounts cannot be negative.')
+      return
+    }
 
-    if (Math.abs(balancesSum - expectedBalance) > 0.01) {
-      // Allow GHS 0.01 tolerance for decimal rounding only
+    // What was counted per method has to add up to what should be in the till: the money received,
+    // less the refunds paid out of it, less the expenses (whole pesewas on both sides).
+    const balancesSum = cleanedBalances.reduce((sum, b) => sum + b.amount, 0)
+    const expectedBalance = figures.totalBalance
+
+    if (balancesSum !== expectedBalance) {
       toast.error(
         `Balance amounts must add up to ${formatCurrency(expectedBalance)}. Current sum: ${formatCurrency(balancesSum)}`
       )
@@ -421,8 +442,8 @@ export function DailyReportForm({
       reportDate: parseLocalDate(selectedDate),
       checkedInCount: dailyCheckedInPatients.length,
       newPatientsCount: dailyNewPatients.length,
-      totalPayments,
-      totalExpenses,
+      totalPayments: figures.totalPayments,
+      totalExpenses: figures.totalExpenses,
       balances: cleanedBalances,
       inventoryUsed: selectedInventory,
       productsSold: deduplicatedProducts,
@@ -449,6 +470,9 @@ export function DailyReportForm({
             onChange={(e) => setSelectedDate(e.target.value)}
             className="max-w-[220px]"
           />
+          <Button type="button" variant="outline" size="sm" onClick={reloadFigures}>
+            Reload figures
+          </Button>
         </div>
       </div>
 
@@ -504,39 +528,65 @@ export function DailyReportForm({
         <div className="flex items-center justify-between">
           <h2 className="text-xl font-semibold">Total payment received</h2>
           <span className="text-sm font-semibold text-green-600">
-            {formatCurrency(totalPayments)}
+            {dailyPayments ? formatCurrency(dailyPayments.totalPayments) : '—'}
+          </span>
+        </div>
+        {/* Paid back to patients out of the till (a deposit refund): not "received", but it lowers
+            what should be in the till, so it has its own line. */}
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-medium text-muted-foreground">Refunds paid out</h3>
+          <span className="text-sm font-semibold text-red-600">
+            {dailyPayments ? formatCurrency(dailyPayments.refundsTotal) : '—'}
           </span>
         </div>
         <div className="grid gap-3 md:grid-cols-2">
-          {dailyPayments.map((payment) => (
-            <Card key={payment.id}>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-semibold">
-                  {payment.patient?.name || 'Walk-in'}
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="text-sm text-muted-foreground">
-                <div className="flex items-center justify-between">
-                  <span>{payment.method?.replace('_', ' ') || 'Payment'}</span>
-                  <span className="font-semibold text-foreground">
-                    {formatCurrency(payment.amount)}
-                  </span>
-                </div>
-                <div className="mt-1 text-xs">
-                  {new Date(payment.createdAt).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
-                </div>
+          {dailyPayments === null ? (
+            <Card>
+              <CardContent className="text-sm text-muted-foreground py-6">
+                {dailyPaymentsQuery.isError
+                  ? 'The payments for this date could not be loaded. Press Reload figures to try again.'
+                  : 'Loading the payments for this date…'}
               </CardContent>
             </Card>
-          ))}
-          {dailyPayments.length === 0 && (
+          ) : dailyPayments.paymentsHidden ? (
+            <Card>
+              <CardContent className="text-sm text-muted-foreground py-6">
+                {/* The total is authoritative even when the list is withheld, so don't claim there
+                    were no payments. */}
+                The list of payments is not shown to your role. The total above is included in this
+                report.
+              </CardContent>
+            </Card>
+          ) : dailyPayments.payments.length === 0 ? (
             <Card>
               <CardContent className="text-sm text-muted-foreground py-6">
                 No payments recorded for this date.
               </CardContent>
             </Card>
+          ) : (
+            dailyPayments.payments.map((payment) => (
+              <Card key={payment.id}>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm font-semibold">
+                    {payment.patientName || 'Walk-in'}
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="text-sm text-muted-foreground">
+                  <div className="flex items-center justify-between">
+                    <span>{payment.methodLabel}</span>
+                    <span className="font-semibold text-foreground">
+                      {formatCurrency(payment.amount)}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-xs">
+                    {new Date(payment.at).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </div>
+                </CardContent>
+              </Card>
+            ))
           )}
         </div>
       </div>
@@ -571,10 +621,14 @@ export function DailyReportForm({
             <Card>
               <CardContent className="text-sm text-muted-foreground py-6">
                 {/* The total is authoritative even when the itemised list is
- withheld, so don't claim there were no expenses. */}
-                {totalExpenses > 0
-                  ? 'Itemised expenses are not visible to your role. The total above is included in this report.'
-                  : 'No expenses recorded for this date.'}
+ withheld, so don't claim there were no expenses. A total that could not be read is not "none". */}
+                {dailyExpenseTotal === null
+                  ? dailyExpenseTotalQuery.isError
+                    ? 'The expenses for this date could not be loaded. Press Reload figures to try again.'
+                    : 'Loading the expenses for this date…'
+                  : totalExpenses > 0
+                    ? 'Itemised expenses are not visible to your role. The total above is included in this report.'
+                    : 'No expenses recorded for this date.'}
               </CardContent>
             </Card>
           )}
@@ -673,47 +727,59 @@ export function DailyReportForm({
         )}
       </div>
 
-      {/* Lab Expenses to Clear — gates report submission. */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xl font-semibold flex items-center gap-2">
-            <FlaskConical className="h-5 w-5" />
-            Lab Expenses to Clear
-          </h2>
-          <span
-            className={`text-xs ${labReadyCases.length > 0 ? 'text-red-600 font-semibold' : 'text-muted-foreground'}`}
-          >
-            {labReadyCases.length} case{labReadyCases.length === 1 ? '' : 's'} pending
-          </span>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          Patient has covered the lab cost on these cases. Pay the lab and record each as an expense
-          before submitting the report.
-        </p>
-        {labReadyCases.length === 0 ? (
-          <Card>
-            <CardContent className="text-sm text-muted-foreground py-6">
-              No lab expenses pending clearance.
-            </CardContent>
-          </Card>
-        ) : (
-          <div className="rounded-md border divide-y">
-            {labReadyCases.map((c) => (
-              <LabExpenseRow
-                key={c.id}
-                labCase={c}
-                clearing={
-                  clearLabExpenseMutation.isPending &&
-                  clearLabExpenseMutation.variables?.caseId === c.id
-                }
-                onClear={(amount, paymentMethod) =>
-                  handleClearLabExpense(c.id, amount, paymentMethod)
-                }
-              />
-            ))}
+      {/* Lab bills to pay — a list, never a gate: a lab case's cost is booked when it is ordered, so the
+          report does not wait for the lab to be paid. */}
+      {canReadLabs && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xl font-semibold flex items-center gap-2">
+              <FlaskConical className="h-5 w-5" />
+              Lab bills to pay
+            </h2>
+            <span className="text-xs text-muted-foreground">
+              {labBillsUnread || labBillsLoading
+                ? '—'
+                : `${labReadyCases.length} bill${labReadyCases.length === 1 ? '' : 's'} to pay`}
+            </span>
           </div>
-        )}
-      </div>
+          <p className="text-xs text-muted-foreground">
+            The cost of these lab cases is already on the books. When you pay the lab, check the
+            amount, choose how you paid and press Record. You can submit the report with bills still
+            unpaid.
+          </p>
+          {labBillsUnread || labBillsLoading ? (
+            <Card>
+              <CardContent className="text-sm text-muted-foreground py-6">
+                {labBillsUnread
+                  ? 'The lab bills could not be loaded. Press Reload figures to try again.'
+                  : 'Loading the lab bills…'}
+              </CardContent>
+            </Card>
+          ) : labReadyCases.length === 0 ? (
+            <Card>
+              <CardContent className="text-sm text-muted-foreground py-6">
+                No lab bills waiting to be paid.
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="rounded-md border divide-y">
+              {labReadyCases.map((c) => (
+                <LabExpenseRow
+                  key={c.id}
+                  labCase={c}
+                  clearing={
+                    clearLabExpenseMutation.isPending &&
+                    clearLabExpenseMutation.variables?.caseId === c.id
+                  }
+                  onClear={(amount, paymentMethod) =>
+                    handleClearLabExpense(c.id, amount, paymentMethod)
+                  }
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="space-y-3">
         <div className="flex items-center justify-between">
@@ -721,15 +787,16 @@ export function DailyReportForm({
             {isOverspent ? 'Outstanding Amount (Deficit)' : 'Balance'}
           </h2>
           <span className={`text-lg font-bold ${isOverspent ? 'text-red-600' : 'text-green-600'}`}>
-            {formatCurrency(Math.abs(totalBalance))}
+            {figures ? formatCurrency(Math.abs(figures.totalBalance)) : '—'}
             {isOverspent && ' (DEFICIT)'}
           </span>
         </div>
 
-        {isOverspent ? (
+        {figures && isOverspent ? (
           <div className="rounded-lg border border-red-200 bg-red-50 p-4">
             <p className="text-sm font-medium text-red-800 mb-2">
-              ⚠️ Expenses exceed payments by {formatCurrency(Math.abs(totalBalance))}
+              ⚠️ {figures.refundsTotal > 0 ? 'Expenses and refunds' : 'Expenses'} exceed payments by{' '}
+              {formatCurrency(Math.abs(figures.totalBalance))}
             </p>
             <p className="text-xs text-red-600 mb-3">
               Since expenses are higher than payments, please provide details about the outstanding
@@ -752,14 +819,21 @@ export function DailyReportForm({
         ) : (
           <>
             <p className="text-sm text-muted-foreground">
-              Note: Individual balances must add up to {formatCurrency(totalBalance)}
+              {figures
+                ? `Note: Individual balances must add up to ${formatCurrency(figures.totalBalance)} (payments received, less refunds paid out and expenses)`
+                : 'Note: The balances can be counted once the day’s payments and expenses have loaded.'}
             </p>
             <div className="space-y-3">
               {balances.map((row) => (
                 <div key={row.id} className="grid gap-3 md:grid-cols-[1fr_1fr_auto] items-end">
                   <div className="space-y-2">
                     <Label>Payment Method</Label>
+                    {/* The till holds money RECEIVED. The day's total these balances must add up to
+                        counts a payment whose method is Insurance (once the clinic has Insurance
+                        switched on, so the row follows that switch like any picker where money
+                        arrives) and never one paid from Wallet credit, so Wallet is left out. */}
                     <PaymentMethodSelect
+                      excludeMethods={['wallet']}
                       value={row.method}
                       onValueChange={(value) =>
                         setBalances((prev) =>
@@ -808,16 +882,13 @@ export function DailyReportForm({
       </div>
 
       {onSubmit && (
-        <div className="flex items-center justify-end">
-          <Button
-            onClick={handleSubmit}
-            disabled={isSubmitting || labReadyCases.length > 0}
-            title={
-              labReadyCases.length > 0
-                ? `Clear ${labReadyCases.length} pending lab expense(s) first`
-                : undefined
-            }
-          >
+        <div className="flex items-center justify-end gap-3">
+          {!figures && (
+            <p className="text-xs text-muted-foreground">
+              Submit is available once the day’s payments and expenses have loaded.
+            </p>
+          )}
+          <Button onClick={handleSubmit} disabled={isSubmitting || !figures}>
             {isSubmitting ? 'Submitting...' : 'Submit Report'}
           </Button>
         </div>
@@ -826,8 +897,8 @@ export function DailyReportForm({
   )
 }
 
-// ── Lab expense row ──────────────────────────────────────────────────────────
-// Inline payment-method picker + amount field per pending lab case. The
+// ── Lab bill row ─────────────────────────────────────────────────────────────
+// Inline payment-method picker + amount field per lab bill still to pay. The
 // amount defaults to the case's labCost; receptionist confirms (or adjusts)
 // and clicks Record to fire clearLabExpense().
 
@@ -883,6 +954,9 @@ function LabExpenseRow({
       <PaymentMethodSelect
         value={method}
         onValueChange={setMethod}
+        // A lab is paid out of the till or the bank: the server refuses Wallet credit and Insurance
+        // after Record, so they are not offered.
+        purpose="cash_methods"
         className="h-8 text-sm"
         placeholder="Method"
       />

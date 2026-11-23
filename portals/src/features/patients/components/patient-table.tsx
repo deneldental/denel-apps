@@ -335,6 +335,13 @@ interface PatientTableProps {
   data: PatientRow[]
   onReload?: () => void
   loading?: boolean
+  /**
+   * The list could not be read. An empty table then says so, with a Retry, instead of one of the
+   * empty-list sentences ("No archived patients.") for a list nobody read (final-fix V-6).
+   */
+  loadError?: boolean
+  /** Asks for the list again; the error shows a Retry button when it is given. */
+  onRetry?: () => void
   hideSearch?: boolean
   /** Server-driven mode: parent owns pagination + search state. */
   manualPagination?: boolean
@@ -362,6 +369,8 @@ export function PatientTable({
   data,
   onReload,
   loading = false,
+  loadError = false,
+  onRetry,
   hideSearch = false,
   manualPagination = false,
   pageIndex,
@@ -449,10 +458,15 @@ export function PatientTable({
         },
   })
 
+  // An empty Archived list says whether a search or a tag is the reason (nothing hides archived patients
+  // from anyone who may read patients; a filter left over from the other tab did).
+  const filtered = filterValue.trim() !== '' || selectedTagIds.length > 0
   const emptyMessage = loading
     ? 'Loading patients…'
     : view === 'archived'
-      ? 'No archived patients.'
+      ? filtered
+        ? 'No archived patients match your search.'
+        : 'No archived patients.'
       : 'No patients found.'
 
   return (
@@ -556,7 +570,20 @@ export function PatientTable({
                   colSpan={columns.length}
                   className="h-24 text-center text-muted-foreground"
                 >
-                  {emptyMessage}
+                  {loadError && !loading ? (
+                    <div role="alert" className="flex flex-col items-center gap-2">
+                      <p className="text-sm font-medium text-destructive-text">
+                        Could not load patients. Try again.
+                      </p>
+                      {onRetry && (
+                        <Button variant="outline" size="sm" onClick={onRetry}>
+                          Retry
+                        </Button>
+                      )}
+                    </div>
+                  ) : (
+                    emptyMessage
+                  )}
                 </TableCell>
               </TableRow>
             )}

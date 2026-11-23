@@ -1,9 +1,13 @@
+import { chartTeethAsFdi } from '@denel/utils'
 import { ChevronLeft, ChevronRight as ChevronRightIcon, X } from 'lucide-react'
 import { useState } from 'react'
 import { Odontogram } from 'react-odontogram'
+import { ODONTOGRAM_NOTATION } from '@/features/clinical/preferences'
+import { useToothNotation } from '@/features/clinical/use-clinical-preferences'
 import { Badge } from '@/shared/components/ui/badge'
 import type { LookupSelection } from '@/shared/components/ui/lookup-multiselect'
 import { formatAmount } from '@/shared/utils/currency'
+import { stageLabel } from '../stage-labels'
 import type { CaseStage } from './case-detail-sheet'
 
 // ─── Shared image gallery ─────────────────────────────────────────────────────
@@ -116,63 +120,6 @@ function ImageGallery({ images }: { images: Array<{ name: string; dataUrl: strin
       )}
     </>
   )
-}
-
-const UNIVERSAL_TO_INTERNAL: Record<string, string> = {
-  '1': 'teeth-18',
-  '2': 'teeth-17',
-  '3': 'teeth-16',
-  '4': 'teeth-15',
-  '5': 'teeth-14',
-  '6': 'teeth-13',
-  '7': 'teeth-12',
-  '8': 'teeth-11',
-  '9': 'teeth-21',
-  '10': 'teeth-22',
-  '11': 'teeth-23',
-  '12': 'teeth-24',
-  '13': 'teeth-25',
-  '14': 'teeth-26',
-  '15': 'teeth-27',
-  '16': 'teeth-28',
-  '17': 'teeth-38',
-  '18': 'teeth-37',
-  '19': 'teeth-36',
-  '20': 'teeth-35',
-  '21': 'teeth-34',
-  '22': 'teeth-33',
-  '23': 'teeth-32',
-  '24': 'teeth-31',
-  '25': 'teeth-41',
-  '26': 'teeth-42',
-  '27': 'teeth-43',
-  '28': 'teeth-44',
-  '29': 'teeth-45',
-  '30': 'teeth-46',
-  '31': 'teeth-47',
-  '32': 'teeth-48',
-}
-
-// ─── Stage label map ──────────────────────────────────────────────────────────
-
-export const STAGE_LABEL: Record<string, string> = {
-  // v1 legacy
-  patient_concern: 'Patient Concern',
-  oral_health: 'Oral Health',
-  // v2
-  presenting_complaint: 'Presenting Complaint',
-  history_of_presenting_complaint: 'History of Presenting Complaints',
-  past_medical_surgical_history: 'Past Medical & Surgical History',
-  drug_history_allergies: 'Drug History & Allergies',
-  social_history: 'Social History',
-  diagnosis: 'Diagnosis',
-  examination: 'Examination',
-  treatment_plan: 'Treatment Plan',
-  prescription: 'Prescription',
-  // §2.5 — merged Review stage; legacy entries kept readable
-  review: 'Review',
-  dental_review: 'Dental Review',
-  ortho_review: 'Ortho Review',
 }
 
 // ─── Renderers ────────────────────────────────────────────────────────────────
@@ -304,20 +251,27 @@ function OralHealthDetail({ data }: { data: Record<string, unknown> }) {
 }
 
 function ExaminationDetail({ data }: { data: Record<string, unknown> }) {
+  const { notation, toothLabel } = useToothNotation()
   if (data.subType === 'chart') {
-    const conditions =
-      (data.conditions as Array<{ label: string; color: string; teeth: string[] }>) ?? []
+    // The chart stores FDI and carries `notation: 'fdi'`; one saved before has no marker and holds
+    // Universal numbers. `chartTeethAsFdi` reads both (the case page, the print sheet and the
+    // patient app all go through it); the clinic's notation only labels the teeth.
+    const conditions = (
+      Array.isArray(data.conditions)
+        ? (data.conditions as Array<{ label: string; color: string; teeth: string[] }>)
+        : []
+    ).map((c) => ({ ...c, fdi: chartTeethAsFdi(data, c.teeth) }))
     const teethConditions = conditions.map((c) => ({
       label: c.label,
       fillColor: c.color,
       outlineColor: c.color,
-      teeth: c.teeth.map((u) => UNIVERSAL_TO_INTERNAL[u]).filter(Boolean),
+      teeth: c.fdi.map((tooth) => `teeth-${tooth}`),
     }))
     return (
       <div className="space-y-3">
         <div className="pointer-events-none">
           <Odontogram
-            notation="Universal"
+            notation={ODONTOGRAM_NOTATION[notation]}
             layout="square"
             onChange={() => {}}
             teethConditions={teethConditions}
@@ -337,7 +291,9 @@ function ExaminationDetail({ data }: { data: Record<string, unknown> }) {
                   style={{ background: c.color }}
                 />
                 <span className="font-medium">{c.label}</span>
-                <span className="text-muted-foreground font-mono">— {c.teeth.join(', ')}</span>
+                <span className="text-muted-foreground font-mono">
+                  — {c.fdi.map(toothLabel).join(', ')}
+                </span>
               </div>
             ))}
           </div>
@@ -454,53 +410,81 @@ function TreatmentPlanDetail({ data }: { data: Record<string, unknown> }) {
   )
 }
 
-function PrescriptionDetail({ data }: { data: Record<string, unknown> }) {
-  const Prescriptions = data.Prescriptions as
-    | Array<{
-        Prescription?: string
-        dosage?: string
-        frequency?: string
-        duration?: string
-        inventoryItemId?: string | null
-        quantity?: number
-      }>
-    | undefined
+/** A prescription drug as a stage may hold it, whichever shape it was saved in. */
+type StoredDrug = {
+  medication?: string
+  /** The capitalised key an older save used for the drug's name. */
+  Prescription?: string
+  dosage?: string
+  frequency?: string
+  duration?: string
+  inventoryItemId?: string | null
+  quantity?: number
+  notes?: string
+}
 
-  if (Prescriptions && Prescriptions.length > 0) {
+// The prescription form saves `medications`, each drug `{ medication, dosage, frequency, duration,
+// quantity, inventoryItemId, notes }` (Task 8.16: this reader looked for `Prescriptions` / `Prescription`,
+// so the card of a stage the form had just saved was empty). An older save kept the list under
+// `Prescriptions`, and the oldest held ONE drug in the stage's own keys; both still read.
+function PrescriptionDetail({ data }: { data: Record<string, unknown> }) {
+  const listed = (data.medications ?? data.Prescriptions) as StoredDrug[] | undefined
+  const single = (data.medication ?? data.Prescription) as string | undefined
+  const drugs: StoredDrug[] =
+    Array.isArray(listed) && listed.length > 0
+      ? listed
+      : single
+        ? [
+            {
+              medication: single,
+              dosage: data.dosage as string | undefined,
+              frequency: data.frequency as string | undefined,
+              duration: data.duration as string | undefined,
+            },
+          ]
+        : []
+
+  if (drugs.length === 0) {
     return (
-      <div className="space-y-4">
-        {Prescriptions.map((drug, idx) => (
-          // biome-ignore lint/suspicious/noArrayIndexKey: JSON blob Prescriptions have no stable id
+      <div className="space-y-3">
+        <p className="text-sm text-muted-foreground">No prescriptions recorded.</p>
+        <Field label="Notes" value={data.notes as string} />
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      {drugs.map((drug, idx) => {
+        // The quantity to dispense is the doctor's instruction for every drug; only an inventory drug
+        // also takes that much from stock.
+        const quantity =
+          typeof drug.quantity === 'number' && drug.quantity > 0 ? drug.quantity : null
+        return (
+          // biome-ignore lint/suspicious/noArrayIndexKey: JSON blob medications have no stable id
           <div key={idx} className="rounded-md border border-border bg-muted/20 p-3 space-y-1.5">
             <div className="flex items-start justify-between gap-2">
-              <p className="text-xs font-semibold">{drug.Prescription || `Drug ${idx + 1}`}</p>
+              <p className="text-xs font-semibold">
+                {drug.medication || drug.Prescription || `Drug ${idx + 1}`}
+              </p>
               {drug.inventoryItemId ? (
                 <Badge variant="outline" className="text-[10px]">
-                  Inventory · qty {drug.quantity ?? 1}
+                  Inventory · qty {quantity ?? 1}
                 </Badge>
               ) : (
                 <Badge variant="outline" className="text-[10px] text-muted-foreground">
-                  Free text
+                  {quantity ? `Free text · qty ${quantity}` : 'Free text'}
                 </Badge>
               )}
             </div>
             <Field label="Dosage" value={drug.dosage} />
             <Field label="Frequency" value={drug.frequency} />
             <Field label="Duration" value={drug.duration} />
+            {drug.notes ? <Field label="Notes" value={drug.notes} /> : null}
           </div>
-        ))}
-        {data.notes != null && <Field label="General notes" value={data.notes as string} />}
-      </div>
-    )
-  }
-
-  return (
-    <div className="space-y-3">
-      <Field label="Prescription" value={data.Prescription as string} />
-      <Field label="Dosage" value={data.dosage as string} />
-      <Field label="Frequency" value={data.frequency as string} />
-      <Field label="Duration" value={data.duration as string} />
-      <Field label="Notes" value={data.notes as string} />
+        )
+      })}
+      {data.notes != null && <Field label="General notes" value={data.notes as string} />}
     </div>
   )
 }
@@ -574,6 +558,8 @@ function StageBody({ stage }: { stage: CaseStage }) {
     case 'ortho_review':
       return <OrthoReviewDetail data={data} />
     default:
-      return <p className="text-sm text-muted-foreground">No renderer for {stageType}.</p>
+      return (
+        <p className="text-sm text-muted-foreground">No renderer for {stageLabel(stageType)}.</p>
+      )
   }
 }

@@ -4,6 +4,7 @@ import { api } from '@/lib/api-client'
 import { SheetFormLayout } from '@/shared/components/sheet-form-layout'
 import { Button } from '@/shared/components/ui/button'
 import { linePriceReading } from '@/shared/utils/invoice-line-display'
+import { DoctorNote } from './doctor-note'
 import { ghs } from './shared'
 
 type EstimateLine = {
@@ -22,6 +23,8 @@ type Estimate = {
   invoiceNumber?: string | null
   status?: string | null
   total?: number | string | null
+  /** The doctor's own note (`invoices.internal_note`): for the clinic, never on the invoice. */
+  note?: string | null
   lines?: EstimateLine[]
 }
 
@@ -128,6 +131,7 @@ export function ViewEstimateSheet({ estimateInvoiceId, patientName, open, onOpen
         </div>
       ) : (
         <>
+          <DoctorNote note={estimate?.note} className="mb-3" />
           {lines.length === 0 ? (
             <p className="rounded-md border border-dashed py-8 text-center text-sm text-muted-foreground">
               No lines on this estimate.

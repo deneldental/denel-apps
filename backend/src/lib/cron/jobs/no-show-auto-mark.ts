@@ -3,7 +3,9 @@
  *
  * Sets `appointments.status='no_show'` for appointments where:
  *   - the scheduled date is more than 24 hours in the past
- *   - the current status is still one of: scheduled, booked, confirmed, unconfirmed
+ *   - the current status is still one the patient has not arrived for: scheduled, confirmed,
+ *     rescheduled (a moved visit), and the two legacy statuses booked and unconfirmed
+ *     (`PRE_ARRIVAL_APPOINTMENT_STATUSES`)
  *
  * Does NOT delete — the row stays so reports surface "patient X no-showed
  * on Y". The receptionist can still flip it to 'completed' or 'cancelled'
@@ -14,9 +16,13 @@ import { and, inArray, lt } from 'drizzle-orm'
 import { env } from '../../../config/env'
 import { getDb } from '../../../db'
 import { appointments } from '../../../db/schema/clinical'
+import { PRE_ARRIVAL_APPOINTMENT_STATUSES } from '../../appointment-status'
 import type { JobContext, JobRunResult } from '../types'
 
-const STILL_OPEN_STATUSES = ['scheduled', 'booked', 'confirmed', 'unconfirmed']
+// The shared pre-arrival set, so the list cannot drift from the rest of the code again: it used to be
+// written out here and left out `rescheduled`, so a moved visit nobody attended stayed `rescheduled` for
+// ever (final-fix V-2).
+const STILL_OPEN_STATUSES = [...PRE_ARRIVAL_APPOINTMENT_STATUSES]
 
 export async function runNoShowAutoMark(_ctx: JobContext): Promise<JobRunResult> {
   const db = getDb(env.DATABASE_URL)

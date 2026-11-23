@@ -34,7 +34,7 @@ export const queryKeys = {
     tags: (id: string) => ['patients', id, 'tags'] as const,
     /** Archived invoices + payment plans, combined (archived-tab.tsx). */
     archived: (id: string) => ['patients', id, 'archived'] as const,
-    /** `getPatientCredit()`'s unallocated-deposit balance — shared by
+    /** `getPatientCredit()`'s figure, the patient's wallet credit — shared by
      *  invoice-composer.tsx (apply-credit button) and refund-dialog.tsx. */
     credit: (id: string) => ['patients', id, 'credit'] as const,
   },
@@ -50,6 +50,8 @@ export const queryKeys = {
     all: ['appointments'] as const,
     list: (filters?: Record<string, unknown>) => ['appointments', 'list', filters] as const,
     detail: (id: string) => ['appointments', id] as const,
+    /** What was received for a visit (`getVisitPaidTotal`): read by the two cancel dialogs. */
+    paidTotal: (id: string) => ['appointments', id, 'paid-total'] as const,
     unavailability: (doctorId?: string) =>
       ['appointments', 'unavailability', doctorId ?? null] as const,
   },
@@ -359,6 +361,8 @@ export const queryKeys = {
   settings: {
     all: ['settings'] as const,
     branding: () => ['settings', 'branding'] as const,
+    /** The branding a signed-out visitor may read (`/api/integrations/branding/public`). */
+    brandingPublic: () => ['settings', 'branding', 'public'] as const,
     locks: () => ['settings', 'locks'] as const,
     /** One clinic-settings KV entry — `GET/PUT /api/settings/kv/:key`. */
     kv: (key: string) => ['settings', 'kv', key] as const,

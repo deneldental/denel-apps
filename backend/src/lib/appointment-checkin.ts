@@ -13,12 +13,19 @@
  * is answered as "already checked in" and takes no money: there is no way for a
  * second request to charge the patient again.
  *
+ * The payment is an invoice, paid (Task 8.1): the services it is for (`lines`) are priced
+ * on the server, an invoice is issued for them and the payment settles it, so the fee is
+ * income at once and nothing lands on 2200 Patient Deposits (`lib/visit-invoice.ts`). The
+ * invoice is NOT linked to the visit through `invoices.appointmentId`: that slot belongs to
+ * the doctor's estimate, and linking it would hide the visit from a later one. If anything
+ * after the invoice fails (the doctor's note, say) it goes with the rest.
+ *
  * Audit entries, the calendar sync and the receipt SMS are NOT in the transaction:
  * a failed statement would poison it, and none of them may undo a check-in.
  */
 import { DrizzleQueryError, eq } from 'drizzle-orm'
 import type { DB } from '../db'
-import { appointments, type payments } from '../db/schema'
+import { appointments, type invoices, type payments } from '../db/schema'
 import {
   canChangeStatus,
   isPreArrivalStatus,
@@ -27,8 +34,10 @@ import {
 } from './appointment-status'
 import type { PaymentMethod } from './channel-accounts'
 import { errMessage } from './error-message'
-import { recordLegacyPayment } from './payment-service'
+import type { EstimateLineInput } from './estimate-service'
 import { ensurePendingMedicalRecord } from './pending-medical-record-service'
+import { invoiceAndPay } from './visit-invoice'
+import { noteAuthor, visitNoteLine } from './visit-note'
 
 export class CheckInError extends Error {
   constructor(
@@ -41,10 +50,16 @@ export class CheckInError extends Error {
 }
 
 export interface CheckInPaymentInput {
-  /** Integer cents. */
+  /**
+   * Integer cents: the total the cashier read off the screen. A CHECK VALUE only — the server prices the
+   * services (`lines`) itself and posts that; this must equal it, or the check-in is refused naming both.
+   */
   amount: number
   method: string
+  /** The services the fee is for. The server issues an invoice for them and pays it. */
+  lines: EstimateLineInput[]
   description?: string | null
+  /** Ignored: what the payment was for is rebuilt from the invoice's own lines. */
   treatments?: unknown
   sendNotification?: boolean
   transactionId?: string | null
@@ -54,7 +69,8 @@ export interface CheckInPaymentInput {
 
 export interface CheckInInput {
   appointmentId: string
-  user: { id: string; roleId?: string | null }
+  /** `name` is whose first name the visit's note carries ("Checked in without payment: … (Sarah, 10 Nov 18:42)"). */
+  user: { id: string; roleId?: string | null; name?: string | null }
   /** Take a one-time payment as part of the check-in. */
   payment?: CheckInPaymentInput
   /** Check in without taking money; the reason is kept on the visit. */
@@ -69,6 +85,8 @@ export interface CheckInInput {
 export interface CheckInResult {
   appointment: typeof appointments.$inferSelect
   payment: typeof payments.$inferSelect | null
+  /** The paid invoice the payment settled; null when no payment was taken. */
+  invoice: typeof invoices.$inferSelect | null
   /** True when the visit was already checked in: nothing was changed or charged. */
   alreadyCheckedIn: boolean
   /** The reason an admin gave for changing a past visit, when one was needed. */
@@ -98,7 +116,13 @@ export async function checkInAppointment(db: DB, input: CheckInInput): Promise<C
     // Already here: a retry, a double-click, or a colleague got there first. Answer
     // success and take nothing.
     if (appt.status === 'checked_in' || appt.status === 'in_chair') {
-      return { appointment: appt, payment: null, alreadyCheckedIn: true, pastDayReason: null }
+      return {
+        appointment: appt,
+        payment: null,
+        invoice: null,
+        alreadyCheckedIn: true,
+        pastDayReason: null,
+      }
     }
 
     if (TERMINAL_APPOINTMENT_STATUSES.has(appt.status)) {
@@ -136,30 +160,42 @@ export async function checkInAppointment(db: DB, input: CheckInInput): Promise<C
       })
     }
 
-    // The money. The patient is the visit's own, never whatever the request names.
+    // The money: an invoice for the services, paid. The patient is the visit's own, never whatever the
+    // request names.
     let payment: typeof payments.$inferSelect | null = null
+    let invoice: typeof invoices.$inferSelect | null = null
     if (input.payment) {
       try {
-        const recorded = await recordLegacyPayment(
+        const recorded = await invoiceAndPay(
           tx,
           {
             patientId: appt.patientId,
-            amount: input.payment.amount,
-            // Methods are admin-defined lookup slugs, so callers cast at this boundary; the
-            // ledger refuses one nobody has set up (D23), which comes back as a 400 below.
-            method: input.payment.method as PaymentMethod,
-            paymentDate: input.payment.paymentDate,
-            description: input.payment.description ?? null,
+            // Locked (again), checked, and named on the payment; NOT linked: see the header.
             appointmentId: appt.id,
+            linkToVisit: false,
+            lines: input.payment.lines,
+            sources: [
+              {
+                // Methods are admin-defined lookup slugs, so callers cast at this boundary; the
+                // ledger refuses one nobody has set up (D23), which comes back as a 400 below.
+                method: input.payment.method as PaymentMethod,
+                // The cashier's total: it must equal what the services come to ('exact').
+                amount: input.payment.amount,
+                externalReference:
+                  input.payment.transactionId || input.payment.externalReference || null,
+              },
+            ],
+            coverage: 'exact',
+            description: input.payment.description ?? null,
+            paymentDate: input.payment.paymentDate,
             transactionId: input.payment.transactionId ?? null,
-            externalReference: input.payment.externalReference ?? null,
-            treatments: input.payment.treatments,
             sendNotification: input.payment.sendNotification,
           },
           user.id
         )
         // Check-in takes exactly one payment, so there is exactly one row.
         payment = recorded.payments[0].payment
+        invoice = recorded.invoice
       } catch (err) {
         // A database fault (deadlock, dropped connection, constraint) is ours, not
         // the cashier's: let it through to the generic 500. Its message carries the
@@ -181,8 +217,14 @@ export async function checkInAppointment(db: DB, input: CheckInInput): Promise<C
     // A requires-estimate visit enters the doctor's estimate queue on check-in.
     if (appt.requiresEstimate && !appt.estimateStatus) updates.estimateStatus = 'awaiting_estimate'
     if (input.noPaymentReason) {
-      const stamp = `[checked_in ${now.toISOString()}]: Checked in without payment — ${input.noPaymentReason.trim()}`
-      updates.notes = appt.notes ? `${appt.notes}\n${stamp}` : stamp
+      // One line a person reads, with who wrote it and when (P2-29), not a raw ISO string.
+      const line = visitNoteLine({
+        label: 'Checked in without payment',
+        text: input.noPaymentReason.trim(),
+        by: noteAuthor(user.name),
+        at: now,
+      })
+      updates.notes = appt.notes ? `${appt.notes}\n${line}` : line
     }
 
     const [updated] = await rawTx
@@ -201,6 +243,7 @@ export async function checkInAppointment(db: DB, input: CheckInInput): Promise<C
     return {
       appointment: updated,
       payment,
+      invoice,
       alreadyCheckedIn: false,
       pastDayReason: decision === 'needs_reason' ? overrideReason : null,
     }

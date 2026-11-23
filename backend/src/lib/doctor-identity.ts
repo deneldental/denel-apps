@@ -21,7 +21,7 @@
  * cannot drift apart again.
  */
 
-import { eq } from 'drizzle-orm'
+import { asc, eq } from 'drizzle-orm'
 import type { DB } from '../db'
 import { doctors, specialists } from '../db/schema'
 
@@ -87,4 +87,41 @@ export async function resolveLoginUserIdForDoctor(
 /** Convenience wrapper for callers that only need the id. */
 export async function resolveDoctorIdForUser(db: DB, userId: string): Promise<string | null> {
   return (await resolveDoctorForUser(db, userId))?.id ?? null
+}
+
+/**
+ * The specialist a login owns (`specialists.userId`), or null. A login that owns none is not a doctor
+ * as far as the money goes: nothing is credited to it, and no commission is paid.
+ *
+ * Nothing makes `specialists.userId` unique, so the oldest specialist wins, the same one every time.
+ */
+export async function resolveSpecialistIdForUser(db: DB, userId: string): Promise<string | null> {
+  const specialist = await db.query.specialists.findFirst({
+    where: eq(specialists.userId, userId),
+    columns: { id: true },
+    orderBy: [asc(specialists.createdAt), asc(specialists.id)],
+  })
+  return specialist?.id ?? null
+}
+
+/**
+ * The specialist a `doctors` row stands for: the one it is sourced from (`doctors.specialistId`), else
+ * the specialist of the login it is sourced from (`doctors.userId`). Null when it has neither.
+ *
+ * A visit's doctor (`appointments.doctorId`) is a `doctors.id`, but invoice lines, commissions and
+ * balances are keyed on the SPECIALIST, so this is the bridge between the visit and the money. The
+ * opposite direction, `resolveLoginUserIdForDoctor`, is above.
+ */
+export async function resolveSpecialistIdForDoctor(
+  db: DB,
+  doctorId: string
+): Promise<string | null> {
+  const doctor = await db.query.doctors.findFirst({
+    where: eq(doctors.id, doctorId),
+    columns: { userId: true, specialistId: true },
+  })
+  if (!doctor) return null
+  if (doctor.specialistId) return doctor.specialistId
+  if (!doctor.userId) return null
+  return resolveSpecialistIdForUser(db, doctor.userId)
 }
