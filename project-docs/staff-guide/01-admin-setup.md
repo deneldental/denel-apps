@@ -387,9 +387,10 @@ Insurance is hidden, only an administrator can open its pages.
    ![Variants and prices](screenshots/ch01-26-service-price-matrix.png)
 
 4. Step 3, **Assign doctors**, is optional: the doctor of a visit is credited with every service of
-   the visit automatically, at the doctor's usual rate, except the consultation, X-ray and lab
-   services, which earn nothing whatever is linked. Open it only to give a doctor a different rate
-   for a service that pays commission (section 11). Press **Done**.
+   the visit automatically, at the doctor's usual rate, except a service whose switch **Pays doctor
+   commission** is off (the consultation, X-ray and lab services; section 24), which earns nothing
+   whatever is linked. Open it only to give a doctor a different rate for a service that pays
+   commission (section 11). Press **Done**.
 5. To change a service later, open its row's menu (the three dots) and choose **Edit**. Pressing
    **Save & next** on step 1 saves your change.
 
@@ -560,7 +561,8 @@ at the chair. They are filled in. Leave them.
    ![Access tab](screenshots/ch01-25-specialist-access.png)
 
 7. A doctor earns their usual rate on every service of a visit they are the doctor of, so nothing
-   has to be linked (the consultation, X-ray and lab services earn nothing, whatever is linked). Link
+   has to be linked (a service whose switch **Pays doctor commission** is off, normally the
+   consultation, X-ray and lab services, earns nothing whatever is linked: section 24). Link
    the doctor to a service only when they should earn something different on it:
    in **Services**, open a service's menu → **Edit** → **Save & next** → **Next**, to step 3
    **Assign doctors**. Press **Add doctor** and choose the doctor. Leave **Commission %** empty to
