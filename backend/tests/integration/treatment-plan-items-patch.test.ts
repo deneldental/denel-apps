@@ -17,6 +17,10 @@
  *  - the total is the SUM of the final items, read back; a status that CHANGES to a delivery status goes
  *    through the treatment payment gate; the whole replace is ONE transaction.
  *
+ * Fix round 2: a NEW item that arrives `scheduled` or `completed` is gated too (F-1), and
+ * `PATCH /api/treatment-plans/items/:itemId` finds the item through its plan with the archived-patient
+ * condition and audits a change of status (F-2).
+ *
  * Real stack: the real app, real signed-in roles, a real database. The gate is the real one wrapped in a spy
  * (its mode is the owner's setting and is never changed here); only SMS is stubbed.
  *
@@ -27,7 +31,7 @@
  *   cd backend && node ../.superpowers/sdd/production-walkthrough-plan/db-serial.cjs -- node scripts/dev-local.mjs vitest run tests/integration/treatment-plan-items-patch.test.ts
  */
 import { randomUUID } from 'node:crypto'
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../src/lib/sms', () => ({
@@ -42,6 +46,7 @@ vi.mock('../../src/lib/treatment-gate', async (importOriginal) => {
 
 import type { DB } from '../../src/db'
 import {
+  auditLogs,
   caseStages,
   patientCases,
   patients,
@@ -584,6 +589,163 @@ describe.skipIf(skip)(
 
         expect(res.status, JSON.stringify(res.json)).toBe(200)
         expect(gateByPlan).not.toHaveBeenCalled()
+      })
+    })
+
+    describe('a NEW item with a delivery status is gated like an edit to one (fix round 2, F-1)', () => {
+      const block = {
+        error: 'Estimate INV-IT-2 is unpaid (GH₵730.00 outstanding).',
+        reason: 'unfunded' as const,
+        invoiceNumber: 'INV-IT-2',
+        balance: 73000,
+        overridable: true as const,
+      }
+
+      it('a refusal of the gate for a new completed item is a 402 and NOTHING changes: no insert, no edit, no delete', async () => {
+        const patientId = await newPatient('fresh-refused')
+        const { plan, first } = await makePlan(patientId)
+        const before = await itemsOf(plan.id)
+        const planBefore = await planRow(plan.id)
+        vi.mocked(gateByPlan).mockResolvedValueOnce({ blocked: true, status: 402, body: block })
+        const loaded = await loadedItems(doctorCookie, plan.id)
+
+        // One item edited, the other left out (it would be deleted), one new item that arrives completed.
+        const res = await patchPlan(doctorCookie, plan.id, {
+          items: [
+            ...asLoaded([loaded[0]], { [first.id]: { notes: 'changed' } }),
+            { serviceId: filling.serviceId, status: 'completed' },
+          ],
+        })
+
+        expect(res.status, JSON.stringify(res.json)).toBe(402)
+        expect(res.json).toEqual(block)
+        expect(gateByPlan).toHaveBeenCalledWith(
+          expect.objectContaining({
+            userId: doctorUser,
+            isAdmin: false,
+            action: 'plan_item:completed',
+            entityId: plan.id,
+          }),
+          plan.id
+        )
+        const after = await itemsOf(plan.id)
+        expect(after).toEqual(before)
+        expect(after).toHaveLength(2)
+        expect((await planRow(plan.id)).totalEstimated).toBe(planBefore.totalEstimated)
+      })
+
+      it('a new scheduled item goes through the gate with the plan as the entity and is stored scheduled', async () => {
+        const patientId = await newPatient('fresh-scheduled')
+        const { plan } = await makePlan(patientId)
+        const loaded = await loadedItems(doctorCookie, plan.id)
+
+        const res = await patchPlan(doctorCookie, plan.id, {
+          items: [...asLoaded(loaded), { serviceId: extraction.serviceId, status: 'scheduled' }],
+        })
+
+        expect(res.status, JSON.stringify(res.json)).toBe(200)
+        expect(gateByPlan).toHaveBeenCalledTimes(1)
+        expect(gateByPlan).toHaveBeenCalledWith(
+          expect.objectContaining({ action: 'plan_item:scheduled', entityId: plan.id }),
+          plan.id
+        )
+        const items = await itemsOf(plan.id)
+        expect(items).toHaveLength(3)
+        expect(items[2].status).toBe('scheduled')
+      })
+
+      it('a new pending item is not gated and is stored as before', async () => {
+        const patientId = await newPatient('fresh-pending')
+        const { plan } = await makePlan(patientId)
+        const loaded = await loadedItems(doctorCookie, plan.id)
+
+        const res = await patchPlan(doctorCookie, plan.id, {
+          items: [...asLoaded(loaded), { serviceId: extraction.serviceId }],
+        })
+
+        expect(res.status, JSON.stringify(res.json)).toBe(200)
+        expect(gateByPlan).not.toHaveBeenCalled()
+        const items = await itemsOf(plan.id)
+        expect(items).toHaveLength(3)
+        expect(items[2].status).toBe('pending')
+      })
+    })
+
+    describe('the item route finds the item through its plan (fix round 2, F-2)', () => {
+      const itemRoute = (cookie: string, itemId: string, body: unknown) =>
+        callAs(app, 'portal', cookie, 'PATCH', `/api/treatment-plans/items/${itemId}`, body)
+
+      const archive = (patientId: string) =>
+        db.update(patients).set({ archived: true }).where(eq(patients.id, patientId))
+
+      /** What the audit rows that say "an item's status changed" hold (the `changes` of each), oldest first. */
+      async function statusRowsOf(planId: string) {
+        const rows = await db
+          .select()
+          .from(auditLogs)
+          .where(and(eq(auditLogs.entityId, planId), eq(auditLogs.module, 'medical_records')))
+          .orderBy(auditLogs.createdAt)
+        return rows
+          .map((r) => r.changes as Record<string, unknown> | null)
+          .filter((changes) => changes && 'itemId' in changes)
+      }
+
+      it('an archived patient’s item is the 404 of a missing item to a doctor: nothing is written, the gate is not asked, no audit row', async () => {
+        const patientId = await newPatient('archived-item')
+        const { plan, first } = await makePlan(patientId)
+        await archive(patientId)
+        const before = await itemsOf(plan.id)
+
+        for (const status of ['completed', 'cancelled']) {
+          const res = await itemRoute(doctorCookie, first.id, { status })
+          expect(res.status, JSON.stringify(res.json)).toBe(404)
+          expect(res.json).toEqual({ error: 'Item not found' })
+        }
+
+        expect(gateByPlan).not.toHaveBeenCalled()
+        expect(await itemsOf(plan.id)).toEqual(before)
+        expect(await statusRowsOf(plan.id)).toEqual([])
+      })
+
+      it('a missing id answers the very same 404', async () => {
+        const hidden = await newPatient('archived-item-same')
+        const { first } = await makePlan(hidden)
+        await archive(hidden)
+
+        const archivedAnswer = await itemRoute(doctorCookie, first.id, { status: 'completed' })
+        const missingAnswer = await itemRoute(doctorCookie, randomUUID(), { status: 'completed' })
+
+        expect(missingAnswer.status).toBe(archivedAnswer.status)
+        expect(missingAnswer.json).toEqual(archivedAnswer.json)
+      })
+
+      it('the Administrator still changes an archived patient’s item, and ONE audit row names the plan', async () => {
+        const patientId = await newPatient('archived-item-admin')
+        const { plan, first } = await makePlan(patientId)
+        await archive(patientId)
+
+        const res = await itemRoute(adminCookie, first.id, { status: 'scheduled' })
+
+        expect(res.status, JSON.stringify(res.json)).toBe(200)
+        expect((await itemsOf(plan.id))[0].status).toBe('scheduled')
+        expect(await statusRowsOf(plan.id)).toEqual([
+          { itemId: first.id, status: { from: 'pending', to: 'scheduled' } },
+        ])
+      })
+
+      it('a visible patient’s item is changed as before; one audit row, and none for a status it already has', async () => {
+        const patientId = await newPatient('visible-item')
+        const { plan, first } = await makePlan(patientId)
+
+        const changed = await itemRoute(doctorCookie, first.id, { status: 'cancelled' })
+        const again = await itemRoute(doctorCookie, first.id, { status: 'cancelled' })
+
+        expect(changed.status, JSON.stringify(changed.json)).toBe(200)
+        expect(again.status, JSON.stringify(again.json)).toBe(200)
+        expect((await itemsOf(plan.id))[0].status).toBe('cancelled')
+        expect(await statusRowsOf(plan.id)).toEqual([
+          { itemId: first.id, status: { from: 'pending', to: 'cancelled' } },
+        ])
       })
     })
 

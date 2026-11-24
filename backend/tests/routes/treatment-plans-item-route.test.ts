@@ -6,6 +6,13 @@
  * item can have (`pending`, `scheduled`, `completed`, `cancelled`) are accepted, anything else is a 400 before
  * the gate or the database is touched, and a change stamps `updatedAt`. The treatment payment gate for
  * `scheduled` and `completed` is as it was (the same call, the same 402).
+ *
+ * Fix round 2 (F-2): the item is resolved through its PLAN with the archived-patient condition of the plan's own
+ * routes (`patientVisibleSql(treatmentPlans.patientId, user)`) BEFORE the gate or the update: for anyone but an
+ * Administrator an archived patient's item is the 404 of an item that does not exist, with nothing written and
+ * the gate not consulted; the update's own WHERE carries the same condition (a row that became hidden between
+ * the read and the write is not written); and a real change of status writes ONE audit row naming the plan
+ * (ids and the old and new status only).
  */
 import { Hono } from 'hono'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -34,10 +41,11 @@ vi.mock('../../src/lib/logger', () => ({
 }))
 vi.mock('../../src/lib/treatment-gate', () => ({ gateByPlan: vi.fn(async () => null) }))
 
+import { createAuditLog } from '../../src/lib/audit'
 import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
 import { gateByPlan } from '../../src/lib/treatment-gate'
 import { treatmentPlansApp } from '../../src/routes/treatment-plans'
-import { fakeDb, resetSeen, seen } from './_archived-recording-db'
+import { fakeDb, resetSeen, seen, sqlOf } from './_archived-recording-db'
 
 const app = new Hono<HonoEnv>().route('/api/treatment-plans', treatmentPlansApp)
 
@@ -50,12 +58,29 @@ const csrf = {
 
 const PLAN_ID = '11111111-1111-4111-8111-111111111111'
 const ITEM_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+const PLAN_TITLE = 'Plan from Estimate INV-2026-00020'
 
-/** What the database holds: the item's plan (read for the gate) and the item as the update answers. */
-function holds(opts: { item?: boolean } = {}) {
+/**
+ * What the database holds: the item as the route reads it through its plan (the plan's id and title and the
+ * item's status as it is now) and the item as the update answers. `item: false` is a row the read does not
+ * find: an item that does not exist, or one whose patient is archived and the caller may not see.
+ */
+function holds(opts: { item?: boolean; status?: string } = {}) {
   const found = opts.item ?? true
-  seen.answers['select:treatment_plan_items'] = found ? [{ planId: PLAN_ID }] : []
+  seen.answers['select:treatment_plan_items'] = found
+    ? [{ planId: PLAN_ID, status: opts.status ?? 'pending', planTitle: PLAN_TITLE }]
+    : []
   seen.answers['update:treatment_plan_items'] = found ? [{ id: ITEM_ID, planId: PLAN_ID }] : []
+}
+
+function signInAsAdmin() {
+  vi.mocked(getCurrentUser).mockResolvedValue({
+    id: 'u-admin',
+    email: 'admin@deneldental.com',
+    name: 'Admin',
+    role: null,
+    roleId: 'admin',
+  } as never)
 }
 
 beforeEach(() => {
@@ -198,5 +223,209 @@ describe('the treatment payment gate is as it was', () => {
     const plain = await patchItem({ status: 'pending' })
     expect(plain.status).toBe(404)
     expect(((await plain.json()) as { error: string }).error).toBe('Item not found')
+  })
+})
+
+const itemReads = () => seen.reads.filter((r) => r.via === 'select:treatment_plan_items')
+const ARCHIVED_CONDITION = 'archived_patient'
+
+describe('the item is resolved through its plan, with the archived-patient condition (fix round 2, F-2)', () => {
+  it('a non-administrator reads the item joined to its plan, and the read carries the condition', async () => {
+    holds()
+
+    const res = await patchItem({ status: 'completed' })
+
+    expect(res.status).toBe(200)
+    expect(itemReads()).toHaveLength(1)
+    const text = sqlOf(itemReads()[0].where)
+    expect(text).toContain('"treatment_plan_items"."id" = $')
+    expect(text).toContain(ARCHIVED_CONDITION)
+    expect(text).toContain('"treatment_plans"."patientId"')
+  })
+
+  it('the Administrator’s read carries no such condition, and the Administrator still changes the item', async () => {
+    signInAsAdmin()
+    holds()
+
+    const res = await patchItem({ status: 'completed' })
+
+    expect(res.status).toBe(200)
+    expect(sqlOf(itemReads()[0].where)).not.toContain(ARCHIVED_CONDITION)
+    expect(updates()).toHaveLength(1)
+    expect(updates()[0].values).toEqual({ status: 'completed', updatedAt: expect.any(Date) })
+  })
+
+  it.each([
+    'pending',
+    'scheduled',
+    'completed',
+    'cancelled',
+  ])('an archived patient’s item (%s) is the 404 of a missing item: nothing is written and the gate is not asked', async (status) => {
+    holds({ item: false })
+
+    const res = await patchItem({ status })
+
+    expect(res.status).toBe(404)
+    expect(await res.json()).toEqual({ error: 'Item not found' })
+    expect(writes()).toEqual([])
+    expect(gateByPlan).not.toHaveBeenCalled()
+    expect(createAuditLog).not.toHaveBeenCalled()
+  })
+
+  it('a missing item and a hidden one answer identically (the stand-in cannot tell them apart, and neither can the route)', async () => {
+    holds({ item: false })
+    const hidden = await patchItem({ status: 'completed' })
+    const hiddenBody = await hidden.json()
+
+    resetSeen()
+    holds({ item: false })
+    const missing = await patchItem({ status: 'completed' })
+
+    expect(missing.status).toBe(hidden.status)
+    expect(await missing.json()).toEqual(hiddenBody)
+  })
+
+  it('the item is looked up BEFORE the gate: the gate is asked after the read and before the update', async () => {
+    holds()
+    let readsWhenAsked = -1
+    let writesWhenAsked = -1
+    vi.mocked(gateByPlan).mockImplementationOnce(async () => {
+      readsWhenAsked = itemReads().length
+      writesWhenAsked = writes().length
+      return null
+    })
+
+    await patchItem({ status: 'completed' })
+
+    expect(readsWhenAsked).toBe(1)
+    expect(writesWhenAsked).toBe(0)
+  })
+
+  it('a body with no valid field is still “No valid fields”, answered before the item is looked up', async () => {
+    holds()
+
+    const res = await patchItem({ notes: 'x' })
+
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: 'No valid fields' })
+    expect(seen.reads).toEqual([])
+  })
+})
+
+describe('the update’s own WHERE carries the same condition (fix round 2, F-2)', () => {
+  it('for a non-administrator: the item AND its plan’s patient not archived, in one statement', async () => {
+    holds()
+
+    await patchItem({ status: 'cancelled' })
+
+    const text = sqlOf(updates()[0].where)
+    expect(text).toContain('"treatment_plan_items"."id" = $')
+    expect(text).toContain('exists (select 1 from "treatment_plans"')
+    expect(text).toContain('"treatment_plans"."id" = "treatment_plan_items"."planId"')
+    expect(text).toContain(ARCHIVED_CONDITION)
+  })
+
+  it('for the Administrator: the item alone', async () => {
+    signInAsAdmin()
+    holds()
+
+    await patchItem({ status: 'cancelled' })
+
+    const text = sqlOf(updates()[0].where)
+    expect(text).toContain('"treatment_plan_items"."id" = $')
+    expect(text).not.toContain(ARCHIVED_CONDITION)
+    expect(text).not.toContain('exists')
+  })
+
+  it('a row that became hidden between the read and the write matches no row: 404, and no audit row', async () => {
+    holds()
+    seen.answers['update:treatment_plan_items'] = []
+
+    const res = await patchItem({ status: 'cancelled' })
+
+    expect(res.status).toBe(404)
+    expect(await res.json()).toEqual({ error: 'Item not found' })
+    expect(createAuditLog).not.toHaveBeenCalled()
+  })
+})
+
+describe('a real change of status writes ONE audit row naming the plan (fix round 2, F-2)', () => {
+  it('module medical_records, action update, the plan as the entity; ids and the old and new status only', async () => {
+    holds({ status: 'pending' })
+
+    const res = await patchItem({ status: 'completed' })
+
+    expect(res.status).toBe(200)
+    expect(createAuditLog).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(createAuditLog).mock.calls[0][1]).toEqual({
+      userId: 'u-doctor',
+      action: 'update',
+      module: 'medical_records',
+      entityId: PLAN_ID,
+      entityName: `Treatment Plan: ${PLAN_TITLE}`,
+      changes: { itemId: ITEM_ID, status: { from: 'pending', to: 'completed' } },
+    })
+  })
+
+  it('is written after the update, never before it', async () => {
+    holds({ status: 'scheduled' })
+    let writesWhenWritten = -1
+    vi.mocked(createAuditLog).mockImplementationOnce(async () => {
+      writesWhenWritten = updates().length
+      return null as never
+    })
+
+    await patchItem({ status: 'cancelled' })
+
+    expect(writesWhenWritten).toBe(1)
+  })
+
+  it('names the Administrator when an Administrator made the change', async () => {
+    signInAsAdmin()
+    holds({ status: 'pending' })
+
+    await patchItem({ status: 'scheduled' })
+
+    expect(vi.mocked(createAuditLog).mock.calls[0][1]).toEqual(
+      expect.objectContaining({ userId: 'u-admin' })
+    )
+  })
+
+  it('a status the item already has is not a change: the update is made, no audit row is written', async () => {
+    holds({ status: 'pending' })
+
+    const res = await patchItem({ status: 'pending' })
+
+    expect(res.status).toBe(200)
+    expect(createAuditLog).not.toHaveBeenCalled()
+  })
+
+  it('a refused change (the gate’s 402) writes no audit row', async () => {
+    holds()
+    vi.mocked(gateByPlan).mockResolvedValueOnce({
+      blocked: true,
+      status: 402,
+      body: {
+        error: 'Estimate INV-2026-00020 is unpaid (GH₵730.00 outstanding).',
+        reason: 'unfunded',
+        invoiceNumber: 'INV-2026-00020',
+        balance: 73000,
+        overridable: true,
+      },
+    })
+
+    const res = await patchItem({ status: 'completed' })
+
+    expect(res.status).toBe(402)
+    expect(createAuditLog).not.toHaveBeenCalled()
+  })
+
+  it('carries no patient and no procedure name: the row holds the item id and two statuses', async () => {
+    holds({ status: 'pending' })
+
+    await patchItem({ status: 'completed' })
+
+    const row = vi.mocked(createAuditLog).mock.calls[0][1] as { changes: Record<string, unknown> }
+    expect(Object.keys(row.changes).sort()).toEqual(['itemId', 'status'])
   })
 })

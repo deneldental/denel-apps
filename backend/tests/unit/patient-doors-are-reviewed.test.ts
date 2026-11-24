@@ -231,7 +231,7 @@ const DOORS: Record<string, FileDoors> = {
   },
   'treatment-plans.ts': {
     classes: ['guarded', 'body-keyed', 'list-filtered'],
-    why: 'GET /patient/:patientId is guarded; POST / takes patientId in the body; GET / lists every patient’s plans and estimates, and GET, PATCH and DELETE /:id find a plan by its own id: all leave an archived patient to the Administrator, a hidden plan being the route’s own 404 (B2b)',
+    why: 'GET /patient/:patientId is guarded; POST / takes patientId in the body; GET / lists every patient’s plans and estimates, and GET, PATCH and DELETE /:id find a plan by its own id: all leave an archived patient to the Administrator, a hidden plan being the route’s own 404 (B2b); PATCH /items/:itemId finds the item through its plan with the same condition, in the read and in the UPDATE WHERE, so an archived patient plan item is the same 404 (Task 8.21-B fix round 2)',
   },
   'walk-in.ts': {
     classes: ['body-keyed'],
@@ -940,7 +940,8 @@ const READS_PATIENTS: Record<string, ReadsPatients> = {
   },
   'routes/treatment-plans.ts': {
     class: 'filtered',
-    reason: 'the plans and estimates list and a plan by its id ask patientVisibleSql',
+    reason:
+      'the plans and estimates list, a plan by its id and a plan item by its id ask patientVisibleSql',
   },
   'routes/website-bookings.ts': {
     class: 'filtered',

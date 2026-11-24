@@ -35,6 +35,24 @@ const DELIVERY_ITEM_STATUSES = ['scheduled', 'completed']
 
 const treatmentPlansApp = new Hono<HonoEnv>()
 
+type Viewer = Parameters<typeof patientVisibleSql>[1]
+
+/**
+ * The plan item with this id, if the caller may touch it: the item AND its plan's patient not archived (an
+ * Administrator sees every plan). The item has no patient column of its own, so the condition of the plan's
+ * routes (`patientVisibleSql(treatmentPlans.patientId, user)`) is asked of its plan in a subquery, which lets
+ * the UPDATE's own WHERE carry it too (Task 8.21-B, fix round 2, F-2).
+ */
+function itemOfVisiblePlan(itemId: string, user: Viewer) {
+  const visible = patientVisibleSql(treatmentPlans.patientId, user)
+  return and(
+    eq(treatmentPlanItems.id, itemId),
+    visible
+      ? sql`exists (select 1 from ${treatmentPlans} where ${treatmentPlans.id} = ${treatmentPlanItems.planId} and ${visible})`
+      : undefined
+  )
+}
+
 const VALID_PLAN_STATUS = [
   'draft',
   'presented',
@@ -163,7 +181,10 @@ function itemEdit(
  *   - an item of the plan the body does not mention is deleted, unless a live case stage points at it (its
  *     "Related Plan Item"): 409 PLAN_ITEM_IN_USE, nothing changed;
  *   - a status that CHANGES to a delivery status goes through the treatment payment gate exactly as
- *     `PATCH /items/:itemId` does (the same arguments), before anything is written;
+ *     `PATCH /items/:itemId` does (the same arguments), before anything is written; so does a NEW item that
+ *     arrives already `scheduled` or `completed` (fix round 2, F-1: `resolveCatalogPlanItems` keeps the status
+ *     the body names, so adding an item was a way round the gate), with the PLAN as the entity because the
+ *     item has no id yet;
  *   - the plan's total is the SUM of the final items, read back from the database.
  *
  * Every refusal is thrown before the first write of this function.
@@ -234,6 +255,10 @@ async function replacePlanItems(
     }
   }
 
+  // §6.3 — a NEW item takes its name and cost from the catalogue where it names a service. Resolved here (a
+  // read) and not at the insert, so the status it will be stored with is known to the gate below.
+  const resolvedFresh = fresh.length > 0 ? await resolveCatalogPlanItems(tx, fresh) : []
+
   // Treatment payment gate: moving an item to a delivery status IS treatment delivery, as on the item route.
   for (const [itemId, edit] of edits) {
     if (!edit.status || !DELIVERY_ITEM_STATUSES.includes(edit.status)) continue
@@ -246,6 +271,24 @@ async function replacePlanItems(
         overrideReason: args.overrideReason,
         action: `plan_item:${edit.status}`,
         entityId: itemId,
+      },
+      args.planId
+    )
+    if (gate) throw new PlanItemsRefusal(gate.status, gate.body)
+  }
+  // A NEW item that arrives already `scheduled` or `completed` is treatment delivery added in one step: gated the
+  // same way, one call each, with the plan as the entity (it has no id yet), before the first write.
+  for (const item of resolvedFresh) {
+    if (!DELIVERY_ITEM_STATUSES.includes(item.status)) continue
+    const gate = await gateByPlan(
+      {
+        db: tx,
+        userId: args.user.id,
+        isAdmin: args.user.roleId === 'admin',
+        override: args.override,
+        overrideReason: args.overrideReason,
+        action: `plan_item:${item.status}`,
+        entityId: args.planId,
       },
       args.planId
     )
@@ -273,9 +316,7 @@ async function replacePlanItems(
       )
     )
   }
-  if (fresh.length > 0) {
-    // §6.3 — a NEW item takes its name and cost from the catalogue where it names a service.
-    const resolved = await resolveCatalogPlanItems(tx, fresh)
+  if (resolvedFresh.length > 0) {
     const lastKept = Math.max(
       -1,
       ...current
@@ -284,7 +325,9 @@ async function replacePlanItems(
     )
     await tx
       .insert(treatmentPlanItems)
-      .values(resolved.map((r, k) => ({ ...r, planId: args.planId, sortOrder: lastKept + 1 + k })))
+      .values(
+        resolvedFresh.map((r, k) => ({ ...r, planId: args.planId, sortOrder: lastKept + 1 + k }))
+      )
   }
 
   const [sum] = await tx
@@ -1121,19 +1164,32 @@ treatmentPlansApp.patch('/items/:itemId', async (c) => {
       }
       updates.status = body.status
     }
+    if (Object.keys(updates).length === 0) return c.json({ error: 'No valid fields' }, 400)
+
+    // The item is found through its PLAN, with the archived-patient condition of the plan's own routes, BEFORE
+    // the gate or the update (Task 8.21-B, fix round 2, F-2): for anyone but an Administrator an archived
+    // patient's item is the 404 of an item that does not exist, so nothing says "archived" and nothing is
+    // written or gated. The plan's id and title and the item's status as it is now come with it, for the gate
+    // and the audit row.
+    const [item] = await db
+      .select({
+        planId: treatmentPlanItems.planId,
+        status: treatmentPlanItems.status,
+        planTitle: treatmentPlans.title,
+      })
+      .from(treatmentPlanItems)
+      .innerJoin(treatmentPlans, eq(treatmentPlans.id, treatmentPlanItems.planId))
+      .where(
+        and(eq(treatmentPlanItems.id, itemId), patientVisibleSql(treatmentPlans.patientId, user))
+      )
+      .limit(1)
+    if (!item) return c.json({ error: 'Item not found' }, 404)
 
     // ── Treatment payment gate ──────────────────────────────────────────────
     // Moving an item to `scheduled` or `completed` IS treatment delivery — the
     // money-critical boundary. `pending` and `cancelled` are always allowed:
     // planning and backing out cost nothing.
     if (DELIVERY_ITEM_STATUSES.includes(body.status)) {
-      const [item] = await db
-        .select({ planId: treatmentPlanItems.planId })
-        .from(treatmentPlanItems)
-        .where(eq(treatmentPlanItems.id, itemId))
-        .limit(1)
-      if (!item) return c.json({ error: 'Item not found' }, 404)
-
       const gate = await gateByPlan(
         {
           db,
@@ -1149,16 +1205,28 @@ treatmentPlansApp.patch('/items/:itemId', async (c) => {
       if (gate) return c.json(gate.body, gate.status)
     }
 
-    if (Object.keys(updates).length > 0) {
-      const [updated] = await db
-        .update(treatmentPlanItems)
-        .set({ ...updates, updatedAt: new Date() })
-        .where(eq(treatmentPlanItems.id, itemId))
-        .returning()
-      if (!updated) return c.json({ error: 'Item not found' }, 404)
-      return c.json({ success: true, data: updated })
+    // The update's own WHERE carries the same condition: a row that became hidden between the read and the write
+    // matches nothing and is not written.
+    const [updated] = await db
+      .update(treatmentPlanItems)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(itemOfVisiblePlan(itemId, user))
+      .returning()
+    if (!updated) return c.json({ error: 'Item not found' }, 404)
+
+    // A real change of status is audited, once, after the write: the PLAN is the entity (as in the plan's own
+    // PATCH), and the row holds the item's id and the old and new status, no names.
+    if (item.status !== updates.status) {
+      await createAuditLog(db, {
+        userId: user.id,
+        action: 'update',
+        module: 'medical_records',
+        entityId: item.planId,
+        entityName: `Treatment Plan: ${item.planTitle}`,
+        changes: { itemId, status: { from: item.status, to: updates.status } },
+      })
     }
-    return c.json({ error: 'No valid fields' }, 400)
+    return c.json({ success: true, data: updated })
   } catch (_error: unknown) {
     return c.json({ error: 'Failed' }, 500)
   }

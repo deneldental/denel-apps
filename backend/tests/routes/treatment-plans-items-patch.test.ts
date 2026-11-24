@@ -17,6 +17,11 @@
  * of a value beyond the column); a failure of the transaction is logged (`logError`) and still answered with
  * the same bare sentence.
  *
+ * Fix round 2 (F-1): a NEW item (no id) whose status is a delivery status (`scheduled`, `completed`) is gated
+ * exactly like an edit to one, with the plan as the entity (the item has no id yet), before anything is written:
+ * it used to be inserted through `resolveCatalogPlanItems`, which keeps the status, so a caller could add an
+ * already-completed item to an unfunded plan.
+ *
  * Here the database is a stand-in that records every read and write (tests/routes/_archived-recording-db.ts)
  * and answers the reads a test queued; the same rules run against a real Postgres in
  * tests/integration/treatment-plan-items-patch.test.ts, which proves the ROWS.
@@ -602,6 +607,195 @@ describe('the treatment payment gate guards a status that CHANGES to a delivery 
     expect(back.status).toBe(200)
 
     expect(gateByPlan).not.toHaveBeenCalled()
+  })
+})
+
+describe('a NEW item with a delivery status is gated like an edit to one (fix round 2, F-1)', () => {
+  const BLOCK = {
+    error: 'Estimate INV-2026-00020 is unpaid (GH₵730.00 outstanding).',
+    reason: 'unfunded' as const,
+    invoiceNumber: 'INV-2026-00020',
+    balance: 73000,
+    overridable: true as const,
+  }
+  const fresh = (status?: string) => ({
+    serviceId: 'svc-scaling',
+    procedureName: 'typed',
+    estimatedCost: 1,
+    ...(status === undefined ? {} : { status }),
+  })
+
+  it.each([
+    'scheduled',
+    'completed',
+  ])('a new %s item goes through gateByPlan with the edit’s arguments, the PLAN as the entity', async (status) => {
+    signInAs('doctor')
+    holds({ total: 85000 })
+
+    const res = await patch({ items: [{ id: ITEM_A }, { id: ITEM_B }, fresh(status)] })
+
+    expect(res.status).toBe(200)
+    expect(gateByPlan).toHaveBeenCalledTimes(1)
+    expect(gateByPlan).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'u-doctor',
+        isAdmin: false,
+        override: false,
+        overrideReason: null,
+        action: `plan_item:${status}`,
+        entityId: PLAN_ID,
+      }),
+      PLAN_ID
+    )
+    // A funded plan lets it through, with the status it asked for.
+    expect(writesTo('insert')[0].values).toEqual([expect.objectContaining({ status })])
+  })
+
+  it('an unfunded plan refuses a new completed item with the gate’s 402 and NOTHING is written', async () => {
+    signInAs('doctor')
+    holds({ total: 85000 })
+    vi.mocked(gateByPlan).mockResolvedValueOnce({ blocked: true, status: 402, body: BLOCK })
+
+    // The body also edits one item and leaves the other out (which would delete it): none of it may be written.
+    const res = await patch({
+      items: [{ id: ITEM_A, notes: 'upper left' }, fresh('completed')],
+    })
+
+    expect(res.status).toBe(402)
+    expect(await res.json()).toEqual(BLOCK)
+    expect(anyWrite()).toEqual([])
+    expect(writesTo('insert')).toEqual([])
+    expect(writesTo('update')).toEqual([])
+    expect(writesTo('delete')).toEqual([])
+    expect(writesTo('update', 'treatment_plans')).toEqual([])
+    expect(createAuditLog).not.toHaveBeenCalled()
+  })
+
+  it('the gate is asked before the first write', async () => {
+    signInAs('doctor')
+    holds({ total: 85000 })
+    let writesWhenAsked = -1
+    vi.mocked(gateByPlan).mockImplementationOnce(async () => {
+      writesWhenAsked = anyWrite().length
+      return null
+    })
+
+    await patch({ items: [{ id: ITEM_A, notes: 'upper left' }, fresh('scheduled')] })
+
+    expect(writesWhenAsked).toBe(0)
+  })
+
+  it.each([
+    ['pending'],
+    ['cancelled'],
+    [undefined],
+    ['bogus'],
+    [7],
+    [null],
+  ])('a new item whose status is %j is never gated (it is stored as pending or cancelled)', async (status) => {
+    signInAs('doctor')
+    holds({ total: 85000 })
+
+    const res = await patch({
+      items: [{ id: ITEM_A }, { id: ITEM_B }, { ...fresh(), status }],
+    })
+
+    expect(res.status).toBe(200)
+    expect(gateByPlan).not.toHaveBeenCalled()
+    expect(writesTo('insert')).toHaveLength(1)
+  })
+
+  it('an administrator’s override and its reason are read from the body, as for an edit', async () => {
+    signInAs('admin')
+    holds({ total: 85000 })
+
+    const res = await patch({
+      items: [{ id: ITEM_A }, { id: ITEM_B }, fresh('completed')],
+      override: true,
+      overrideReason: 'Emergency: the patient is in pain',
+    })
+
+    expect(res.status).toBe(200)
+    expect(gateByPlan).toHaveBeenCalledWith(
+      expect.objectContaining({
+        isAdmin: true,
+        override: true,
+        overrideReason: 'Emergency: the patient is in pain',
+        action: 'plan_item:completed',
+        entityId: PLAN_ID,
+      }),
+      PLAN_ID
+    )
+    expect(writesTo('insert')).toHaveLength(1)
+  })
+
+  it('a doctor’s override is not an override: the gate is told they are not an administrator', async () => {
+    signInAs('doctor')
+    holds({ total: 85000 })
+
+    await patch({
+      items: [{ id: ITEM_A }, { id: ITEM_B }, fresh('completed')],
+      override: true,
+      overrideReason: 'Emergency',
+    })
+
+    expect(gateByPlan).toHaveBeenCalledWith(
+      expect.objectContaining({ isAdmin: false, override: true }),
+      PLAN_ID
+    )
+  })
+
+  it('each new delivery item is gated on its own; a refusal of the second leaves nothing written', async () => {
+    signInAs('doctor')
+    holds({ total: 97000 })
+    vi.mocked(gateByPlan)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ blocked: true, status: 402, body: BLOCK })
+
+    const res = await patch({
+      items: [
+        { id: ITEM_A },
+        { id: ITEM_B },
+        fresh('scheduled'),
+        fresh('pending'),
+        fresh('completed'),
+      ],
+    })
+
+    expect(res.status).toBe(402)
+    expect(gateByPlan).toHaveBeenCalledTimes(2)
+    expect(anyWrite()).toEqual([])
+  })
+
+  it('is asked after the in-use refusal, so a refused replace leaves no override record', async () => {
+    signInAs('admin')
+    holds({ usedBy: [ITEM_B], total: 85000 })
+
+    const res = await patch({
+      items: [{ id: ITEM_A }, fresh('completed')],
+      override: true,
+      overrideReason: 'Emergency',
+    })
+
+    expect(res.status).toBe(409)
+    expect(gateByPlan).not.toHaveBeenCalled()
+    expect(anyWrite()).toEqual([])
+  })
+
+  it('an edit to a delivery status AND a new delivery item are both gated, the edit first', async () => {
+    signInAs('doctor')
+    holds({ total: 85000 })
+
+    const res = await patch({
+      items: [{ id: ITEM_A, status: 'completed' }, { id: ITEM_B }, fresh('scheduled')],
+    })
+
+    expect(res.status).toBe(200)
+    const calls = vi.mocked(gateByPlan).mock.calls
+    expect(calls.map(([ctx]) => [ctx.action, ctx.entityId])).toEqual([
+      ['plan_item:completed', ITEM_A],
+      ['plan_item:scheduled', PLAN_ID],
+    ])
   })
 })
 
