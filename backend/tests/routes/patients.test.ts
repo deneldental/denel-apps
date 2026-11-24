@@ -48,8 +48,10 @@ vi.mock('../../src/lib/branding', () => ({
 
 import { SMS_TEMPLATE_REGISTRY } from '@denel/utils'
 import { getTableName } from 'drizzle-orm'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { getDb } from '../../src/db'
 import { verifyAdminPassword } from '../../src/lib/archive'
+import { recordDiffAudit } from '../../src/lib/audit'
 import { insertPatientWithUniqueId } from '../../src/lib/patient-id'
 import { checkPermission, getCurrentUser, isAdmin } from '../../src/lib/rbac'
 import { sendSMS } from '../../src/lib/sms'
@@ -740,5 +742,263 @@ describe('POST /api/patients/:id/enable-pwa — the invitation text', () => {
     expect(vi.mocked(sendSMS).mock.calls[0][0][0].message).toBe(
       "Hello Ama Mensah, your Smile Dental patient app access is now active. Open https://app.example.test and sign in with this phone number - we'll text you a one-time code."
     )
+  })
+})
+
+// ── The Archived view, and archive / restore, are the Administrator's (Task 8.20-B1) ──────────────
+// The owner's rule of 2026-11-23: an archived patient is visible only to an Administrator. The guard in
+// app.ts closes the patient-keyed doors (tests/unit/archived-patient-guard.test.ts, and
+// tests/integration/archived-patient-visibility.test.ts through the real app); these three are the
+// patients route's own: the Archived view, and the two doors that make a patient archived or not.
+
+describe('GET /api/patients?archived=true — the Archived view (Task 8.20-B1)', () => {
+  const dialect = new PgDialect()
+  const ARCHIVED_VIEW_REFUSAL = {
+    error: 'Only an administrator can see archived patients.',
+    code: 'ADMINISTRATOR_ONLY',
+  }
+
+  /**
+   * Just enough database for the paged list: it answers nothing and records the conditions the route
+   * builds, the list's own and the one the tag chips' join to `patients` carries.
+   */
+  function listDb() {
+    const seen = { listWhere: [] as unknown[], chipJoin: [] as unknown[] }
+    const answer = (rows: unknown[], table: string) => {
+      const query: Record<string, unknown> = {
+        where: (condition: unknown) => {
+          if (table === 'patients') seen.listWhere.push(condition)
+          return query
+        },
+        leftJoin: (joined: unknown, on: unknown) => {
+          if (getTableName(joined as never) === 'patients') seen.chipJoin.push(on)
+          return query
+        },
+        innerJoin: () => query,
+        orderBy: () => query,
+        limit: () => query,
+        offset: () => query,
+        groupBy: () => query,
+        // biome-ignore lint/suspicious/noThenProperty: a fake Drizzle query — awaitable as well as chainable.
+        then: (res: (v: unknown[]) => unknown, rej?: (e: unknown) => unknown) =>
+          Promise.resolve(rows).then(res, rej),
+      }
+      return query
+    }
+    const db = {
+      select: (fields?: Record<string, unknown>) => ({
+        from: (table: unknown) => {
+          const name = getTableName(table as never)
+          // The head count selects `{ count }` from patients; the list selects every column of it.
+          return name === 'patients' ? answer(fields ? [{ count: 0 }] : [], name) : answer([], name)
+        },
+      }),
+    }
+    return { db: db as unknown as ReturnType<typeof getDb>, seen }
+  }
+
+  const render = (condition: unknown) => dialect.sqlToQuery(condition as never)
+
+  beforeEach(() => mockCheckPermission.mockResolvedValue(true))
+  afterEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(getDb).mockReturnValue({} as never)
+  })
+
+  it.each([
+    ['receptionist', receptionistUser],
+    ['doctor', { ...receptionistUser, id: 'u-doc', roleId: 'doctor' }],
+    ['a custom role', { ...receptionistUser, id: 'u-custom', roleId: 'practice_manager' }],
+    ['a login with no role', { ...receptionistUser, id: 'u-none', roleId: null }],
+  ])('refuses %s with ADMINISTRATOR_ONLY before anything is read', async (_who, user) => {
+    mockGetCurrentUser.mockResolvedValue(user)
+
+    for (const query of [
+      'archived=true',
+      'archived=true&limit=20&offset=0',
+      'archived=true&q=ama',
+    ]) {
+      const res = await makeApp().request(`/api/patients?${query}`)
+      expect(res.status, query).toBe(403)
+      expect(await res.json(), query).toEqual(ARCHIVED_VIEW_REFUSAL)
+    }
+    // Refused before the route reaches for the database.
+    expect(getDb).not.toHaveBeenCalled()
+  })
+
+  it('answers an unauthenticated caller 401 and a caller without patients:read 403, as before (the permission comes first)', async () => {
+    mockGetCurrentUser.mockResolvedValue(null)
+    expect((await makeApp().request('/api/patients?archived=true')).status).toBe(401)
+
+    mockGetCurrentUser.mockResolvedValue(receptionistUser)
+    mockCheckPermission.mockResolvedValue(false)
+    const res = await makeApp().request('/api/patients?archived=true')
+    expect(res.status).toBe(403)
+    expect(await res.json()).toEqual({ error: 'Unauthorized' })
+  })
+
+  it('an Administrator gets the Archived view: the list and the tag chips both ask for ARCHIVED patients', async () => {
+    mockGetCurrentUser.mockResolvedValue(adminUser)
+    const { db, seen } = listDb()
+    vi.mocked(getDb).mockReturnValue(db)
+
+    const res = await makeApp().request('/api/patients?archived=true&limit=20')
+    expect(res.status).toBe(200)
+
+    // Two queries read patients with the list's condition (the rows and the head count).
+    expect(seen.listWhere).toHaveLength(2)
+    for (const condition of seen.listWhere) {
+      const { sql, params } = render(condition)
+      expect(sql).toMatch(/"patients"\."archived" = \$\d/)
+      expect(params).toEqual([true])
+    }
+    // The chips' join to patients carries the same condition: it counted archived patients on the Active
+    // tab too, because only the search text was in it.
+    expect(seen.chipJoin).toHaveLength(1)
+    const chips = render(seen.chipJoin[0])
+    expect(chips.sql).toMatch(/"patients"\."archived" = \$\d/)
+    expect(chips.params).toEqual([true])
+  })
+
+  it.each([
+    ['an Administrator', adminUser],
+    ['a receptionist', receptionistUser],
+  ])('%s on the Active view: the list and the tag chips ask for ACTIVE patients only', async (_who, user) => {
+    mockGetCurrentUser.mockResolvedValue(user)
+
+    for (const query of ['limit=20', 'archived=false&limit=20', 'q=ama']) {
+      const { db, seen } = listDb()
+      vi.mocked(getDb).mockReturnValue(db)
+
+      const res = await makeApp().request(`/api/patients?${query}`)
+      expect(res.status, query).toBe(200)
+
+      for (const condition of [...seen.listWhere, ...seen.chipJoin]) {
+        const { sql, params } = render(condition)
+        expect(sql, query).toMatch(/"patients"\."archived" = \$\d/)
+        expect(params, query).toContain(false)
+        expect(params, query).not.toContain(true)
+      }
+      expect(seen.chipJoin, query).toHaveLength(1)
+    }
+  })
+
+  it('only the exact value true is the Archived view, and the refusal tracks that: archived=1 and archived=TRUE are the Active list', async () => {
+    mockGetCurrentUser.mockResolvedValue(receptionistUser)
+
+    for (const value of ['1', 'TRUE', 'yes', '']) {
+      const { db, seen } = listDb()
+      vi.mocked(getDb).mockReturnValue(db)
+      const res = await makeApp().request(`/api/patients?archived=${value}`)
+      expect(res.status, `archived=${value}`).toBe(200)
+      expect(render(seen.listWhere[0]).params, `archived=${value}`).toEqual([false])
+    }
+  })
+})
+
+describe('archive and restore are the Administrator’s, whoever holds patients:delete (Task 8.20-B1, ruling 8)', () => {
+  const ARCHIVE_REFUSAL = {
+    error: 'Only an administrator can archive a patient.',
+    code: 'ADMINISTRATOR_ONLY',
+  }
+  const RESTORE_REFUSAL = {
+    error: 'Only an administrator can restore an archived patient.',
+    code: 'ADMINISTRATOR_ONLY',
+  }
+  // A custom role (a practice manager) that was handed patients:delete: it passes the permission check.
+  const delegate = { ...receptionistUser, id: 'u-delegate', roleId: 'practice_manager' }
+
+  /** The patient, and a database that finds it and records the update. */
+  function patientDb(archived: boolean) {
+    const existing = { id: 'p-1', name: 'Ama Mensah', archived }
+    const updates: Array<Record<string, unknown>> = []
+    const db = {
+      query: { patients: { findFirst: async () => existing } },
+      update: () => ({
+        set: (values: Record<string, unknown>) => {
+          updates.push(values)
+          return { where: () => ({ returning: async () => [{ ...existing, ...values }] }) }
+        },
+      }),
+    }
+    return { db: db as unknown as ReturnType<typeof getDb>, updates }
+  }
+
+  const post = (door: 'archive' | 'unarchive') =>
+    makeApp().request(`/api/patients/p-1/${door}`, { method: 'POST', headers: csrfHeaders() })
+
+  afterEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(getDb).mockReturnValue({} as never)
+  })
+
+  it.each([
+    ['archive', ARCHIVE_REFUSAL],
+    ['unarchive', RESTORE_REFUSAL],
+  ] as const)('%s: a non-admin who holds patients:delete is refused with ADMINISTRATOR_ONLY, and nothing is read or written', async (door, refusal) => {
+    mockGetCurrentUser.mockResolvedValue(delegate)
+    mockCheckPermission.mockResolvedValue(true)
+
+    const res = await post(door)
+
+    expect(res.status).toBe(403)
+    expect(await res.json()).toEqual(refusal)
+    // It stands beside the permission check, which was asked first and for patients:delete...
+    expect(mockCheckPermission).toHaveBeenCalledWith(
+      expect.anything(),
+      'u-delegate',
+      'patients',
+      'delete'
+    )
+    // ...and the refusal comes before the patient is read, so nothing is written or audited.
+    expect(getDb).not.toHaveBeenCalled()
+    expect(recordDiffAudit).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    'archive',
+    'unarchive',
+  ] as const)('%s: without patients:delete the answer is still the plain permission refusal, whoever asks', async (door) => {
+    mockGetCurrentUser.mockResolvedValue(delegate)
+    mockCheckPermission.mockResolvedValue(false)
+
+    const res = await post(door)
+
+    expect(res.status).toBe(403)
+    expect(await res.json()).toEqual({ error: 'Unauthorized' })
+  })
+
+  it('an Administrator archives a patient as before', async () => {
+    mockGetCurrentUser.mockResolvedValue(adminUser)
+    mockCheckPermission.mockResolvedValue(true)
+    const { db, updates } = patientDb(false)
+    vi.mocked(getDb).mockReturnValue(db)
+
+    const res = await post('archive')
+
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { data: { archived: boolean } }).data.archived).toBe(true)
+    expect(updates).toHaveLength(1)
+    expect(updates[0]).toMatchObject({ archived: true, archivedBy: 'u-admin' })
+    expect(recordDiffAudit).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(recordDiffAudit).mock.calls[0][1]).toMatchObject({
+      module: 'patients',
+      entityId: 'p-1',
+      reason: 'archive',
+    })
+  })
+
+  it('an Administrator restores a patient as before', async () => {
+    mockGetCurrentUser.mockResolvedValue(adminUser)
+    mockCheckPermission.mockResolvedValue(true)
+    const { db, updates } = patientDb(true)
+    vi.mocked(getDb).mockReturnValue(db)
+
+    const res = await post('unarchive')
+
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { data: { archived: boolean } }).data.archived).toBe(false)
+    expect(updates[0]).toMatchObject({ archived: false, archivedAt: null, archivedBy: null })
+    expect(vi.mocked(recordDiffAudit).mock.calls[0][1]).toMatchObject({ reason: 'unarchive' })
   })
 })

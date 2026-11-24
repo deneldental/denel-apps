@@ -27,6 +27,7 @@ import {
 import { getWalletBalance, writeTimeline } from '../lib/ledger-service'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { redactArchivedPatient } from '../lib/patient-visibility'
 import { applyCreditToInvoice } from '../lib/payment-service'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
@@ -130,7 +131,12 @@ invoicesApp.get('/:id', async (c) => {
   })
 
   if (!data) return c.json({ error: 'Not found' }, 404)
-  return c.json({ success: true, data })
+  // An invoice is a money row and keeps its patient's name; an ARCHIVED patient is cut down to its name and
+  // code for anyone but an Administrator, not sent whole (Task 8.20-B2b, review M-2).
+  return c.json({
+    success: true,
+    data: { ...data, patient: redactArchivedPatient(data.patient, user) },
+  })
 })
 
 // GET /api/invoices — all invoices (paginated, for clinic ledger)
@@ -150,11 +156,14 @@ invoicesApp.get('/', async (c) => {
   const offset = (page - 1) * limit
 
   const whereClause = status ? sql`status = ${status}` : undefined
-  const [data, countRows] = await Promise.all([
+  const [rows, countRows] = await Promise.all([
     db.query.invoices.findMany({
       where: whereClause,
       with: {
-        patient: { columns: { id: true, name: true, patientId: true, phone: true } },
+        // `archived` is asked to tell an archived patient from an active one: see below (Task 8.20-B2b).
+        patient: {
+          columns: { id: true, name: true, patientId: true, phone: true, archived: true },
+        },
         plan: { columns: { id: true, type: true } },
       },
       orderBy: [desc(invoices.createdAt)],
@@ -168,6 +177,8 @@ invoicesApp.get('/', async (c) => {
   ])
 
   const total = countRows[0]?.total ?? 0
+  // Money rows keep the patient's name; an ARCHIVED patient shows a non-administrator its name and code only.
+  const data = rows.map((row) => ({ ...row, patient: redactArchivedPatient(row.patient, user) }))
   return c.json({ success: true, data, total, limit, page })
 })
 

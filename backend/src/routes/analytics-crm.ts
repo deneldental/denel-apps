@@ -15,6 +15,7 @@ import { logAnalyticsAccess } from '../lib/analytics-audit'
 import { parsePeriod } from '../lib/analytics-period'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { activePatientsOnly, patientVisibleSql } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -205,11 +206,16 @@ analyticsCrmApp.get('/crm', async (c) => {
         )
         .groupBy(scheduledReminders.status),
 
+      // The patient-app funnel is a figure of the CURRENT patient population: every stage counts active patients
+      // only, for everyone, the Administrator included (Task 8.20-B2b, Fix round 1). The "active in period" stage
+      // counts sessions (activity) but stays on the same footing as the stage it comes from, so an archived
+      // patient's recent session cannot make it larger than "enabled".
+
       // PWA enabled
       db
         .select({ count: sql<number>`COUNT(*)::int` })
         .from(patients)
-        .where(eq(patients.pwaAccessEnabled, true)),
+        .where(and(eq(patients.pwaAccessEnabled, true), activePatientsOnly())),
 
       // PWA active in period (distinct patient sessions with recent activity)
       db
@@ -220,12 +226,13 @@ analyticsCrmApp.get('/crm', async (c) => {
         .where(
           and(
             gte(patientSessions.lastUsedAt, activeWindowStart),
-            sql`${patientSessions.lastUsedAt} < ${activeWindowEnd}`
+            sql`${patientSessions.lastUsedAt} < ${activeWindowEnd}`,
+            patientVisibleSql(patientSessions.patientId, null)
           )
         ),
 
       // Total patients (denominator for PWA enabled%)
-      db.select({ count: sql<number>`COUNT(*)::int` }).from(patients),
+      db.select({ count: sql<number>`COUNT(*)::int` }).from(patients).where(activePatientsOnly()),
 
       // Active staff push subscriptions
       db

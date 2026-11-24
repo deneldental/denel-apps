@@ -846,8 +846,8 @@ importers:
         specifier: ^5.5.7
         version: 5.5.7(react-dom@19.2.5(react@19.2.5))(react@19.2.5)
       react-odontogram:
-        specifier: ^0.5.6
-        version: 0.5.6(react-dom@19.2.5(react@19.2.5))(react@19.2.5)
+        specifier: ^0.6.0
+        version: 0.6.0(react-dom@19.2.5(react@19.2.5))(react@19.2.5)
       react-pdf:
         specifier: ^10.4.1
         version: 10.4.1(@types/react@19.2.14)(react-dom@19.2.5(react@19.2.5))(react@19.2.5)
@@ -9432,8 +9432,8 @@ packages:
       react: 19.2.5
       react-dom: 19.2.5
 
-  react-odontogram@0.5.6:
-    resolution: {integrity: sha512-dEjxMcCdW3ZgqEFC3tc8xtx+4BRJ7EoV1ZNMEgoWvj7cFlId7+QR2jdSaLG7Y1a/DUPnVGR+Ybou6fe9hxAXfw==}
+  react-odontogram@0.6.0:
+    resolution: {integrity: sha512-Y1BS1BhLQWMzofMu5RPILg8J87NsaCXOr9V7laEbgOSp7qqVXn6qURTv3PXRwPH7jGQWaVg+B+tL1SYI0xTibg==}
     engines: {node: '>=18.0.0'}
     peerDependencies:
       react: 19.2.5
@@ -19787,7 +19787,7 @@ snapshots:
       react: 19.2.5
       react-dom: 19.2.5(react@19.2.5)
 
-  react-odontogram@0.5.6(react-dom@19.2.5(react@19.2.5))(react@19.2.5):
+  react-odontogram@0.6.0(react-dom@19.2.5(react@19.2.5))(react@19.2.5):
     dependencies:
       react: 19.2.5
       react-dom: 19.2.5(react@19.2.5)

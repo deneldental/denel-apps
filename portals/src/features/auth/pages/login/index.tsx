@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
@@ -11,6 +12,7 @@ import { login } from './actions'
 
 export default function LoginPage() {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const { isSubmitting, submit } = useSubmitGuard()
   const [error, setError] = useState<string | undefined>()
 
@@ -25,6 +27,9 @@ export default function LoginPage() {
       if (result.error) {
         setError(result.error)
       } else if (result.redirectPath) {
+        // This page navigates instead of reloading, so the cache would carry what the last person on this tab
+        // read (an archived record an administrator had open) to the next one. Only a successful sign-in empties it.
+        queryClient.clear()
         navigate(result.redirectPath)
       } else {
         setError('Sign-in failed. Please try again.')

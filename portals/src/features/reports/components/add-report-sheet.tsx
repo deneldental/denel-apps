@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useState } from 'react'
 import { toast } from 'sonner'
 import { todaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
 import { DailyReportForm } from '@/features/reports/components/daily-report-form'
@@ -32,23 +32,18 @@ export function AddReportSheet({
 }: AddReportSheetProps) {
   const { isSubmitting, submit } = useSubmitGuard()
 
-  // Track whether the user has interacted with the form since it opened.
-  // We set this true on first open and clear it on successful submit so the
-  // dirty-guard only fires when there is genuinely unsaved work.
-  const isDirtyRef = useRef(false)
-  // When the sheet opens, mark it dirty (form loads pre-filled data immediately).
-  if (open && !isDirtyRef.current) {
-    isDirtyRef.current = true
-  }
+  // Whether the person has put anything into the form that closing would lose (P2-147). The form says
+  // so through `onDirtyChange`: it knows what it starts as (the figures it loads and the products the
+  // sales cart fills in), so a sheet that was only opened asks nothing.
+  const [hasWork, setHasWork] = useState(false)
+  // A closed sheet holds nothing, however it was closed: the next one starts clean. State that follows a
+  // prop is adjusted while rendering (React's documented way), not in an effect.
+  if (!open && hasWork) setHasWork(false)
 
   const { guardedOnOpenChange, confirmOpen, confirmDiscard, cancelDiscard } = useFormDirtyGuard({
     open,
-    isDirty: open ? isDirtyRef.current : false,
-    onClose: () => {
-      isDirtyRef.current = false
-      onOpenChange(false)
-    },
-    warnOnBrowserUnload: false,
+    isDirty: open && hasWork,
+    onClose: () => onOpenChange(false),
   })
 
   // Also block close while a submit is in-flight.
@@ -84,7 +79,7 @@ export function AddReportSheet({
         toast.success('Report submitted successfully.')
         // Today's-sales cart is now persisted in DB as part of the report — flush it.
         todaySalesCart.clear()
-        isDirtyRef.current = false
+        setHasWork(false)
         onOpenChange(false)
         onSuccess?.()
       } else {
@@ -113,6 +108,7 @@ export function AddReportSheet({
               onSubmit={handleSubmit}
               isSubmitting={isSubmitting}
               isAdmin={isAdmin}
+              onDirtyChange={setHasWork}
             />
           </div>
         </SheetContent>

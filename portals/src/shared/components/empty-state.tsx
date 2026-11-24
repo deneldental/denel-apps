@@ -33,6 +33,7 @@ import { Button } from '@/shared/components/ui/button'
 export function EmptyState({
   icon: Icon = Inbox,
   title,
+  titleAs: Title = 'p',
   description,
   action,
   children,
@@ -40,6 +41,11 @@ export function EmptyState({
 }: {
   icon?: LucideIcon
   title: string
+  /**
+   * The element that draws the title: a paragraph unless asked. A route whose only content is this state
+   * passes `h1`, so assistive technology finds a heading there.
+   */
+  titleAs?: 'p' | 'h1' | 'h2' | 'h3'
   description?: string
   action?: {
     label: string
@@ -57,7 +63,7 @@ export function EmptyState({
       <div className="rounded-full bg-muted p-3">
         <Icon className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
       </div>
-      <p className="text-sm font-medium text-foreground">{title}</p>
+      <Title className="text-sm font-medium text-foreground">{title}</Title>
       {description && <p className="max-w-sm text-xs text-muted-foreground">{description}</p>}
       {action && (
         <Button

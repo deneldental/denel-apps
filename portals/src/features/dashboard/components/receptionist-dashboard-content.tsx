@@ -159,7 +159,7 @@ export function ReceptionistDashboardContent({
                 {stats ? stats.totalPatients : <NotAvailable />}
               </p>
               <p className="text-xs font-medium text-blue-800 dark:text-blue-300">
-                All registered patients
+                Active patients
               </p>
             </div>
             <div className="flex flex-col items-end gap-2">

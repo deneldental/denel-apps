@@ -6,7 +6,7 @@
  * hit the database — getCurrentUser and checkPermission are mocked.
  */
 import { Hono } from 'hono'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HonoEnv } from '../../src/lib/types'
 
 // ── Module mocks ──────────────────────────────────────────────────────────────
@@ -54,6 +54,14 @@ import {
 } from '../../src/lib/login-suspension'
 import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
 import { accessManagementApp } from '../../src/routes/access-management'
+import {
+  ACTIVE_PATIENT,
+  NO_ARCHIVED_CONDITION,
+  whereOf as recordedWhere,
+  wheresOf as recordedWheres,
+  fakeDb as recordingDb,
+  resetSeen as resetRecording,
+} from './_archived-recording-db'
 
 const mockGetCurrentUser = vi.mocked(getCurrentUser)
 const mockCheckPermission = vi.mocked(checkPermission)
@@ -1034,5 +1042,106 @@ describe('role assignment — a login with no role but access of its own', () =>
       expect(await res.json()).toEqual(REFUSED)
       expect(seen.writes).toEqual([])
     })
+  })
+})
+
+// Task 8.20-B2b (review M-3a of B1) — the patient app's access list names patients (name, phone, e-mail), and
+// an archived patient is the Administrator's, here as in every list of patients.
+describe('GET /api/access-management/patients — an archived patient is the Administrator’s', () => {
+  beforeEach(() => resetRecording())
+  afterEach(() => vi.clearAllMocks())
+
+  function signedInAs(roleId: string) {
+    mockGetCurrentUser.mockResolvedValue({ ...fakeUser, id: `user-${roleId}`, roleId })
+    mockCheckPermission.mockResolvedValue(true)
+    vi.mocked(getDb).mockReturnValue(recordingDb())
+  }
+
+  it.each([
+    'hr_admin',
+    'receptionist',
+    'practice_manager',
+  ])('leaves archived patients out of the list and of its total for %s (a role that holds access_management:read)', async (roleId) => {
+    signedInAs(roleId)
+
+    const res = await makeApp().request('/api/access-management/patients?search=ama')
+
+    expect(res.status).toBe(200)
+    // The list and its total are two reads of `patients`; each asks for active patients, beside the search.
+    const reads = recordedWheres('select:patients')
+    expect(reads).toHaveLength(2)
+    for (const where of reads) {
+      expect(where).toMatch(ACTIVE_PATIENT)
+      expect(where).toContain('"patients"."pwaAccessEnabled" = $')
+      expect(where).toContain('"patients"."name" like $')
+    }
+  })
+
+  it('without a search the condition is still there', async () => {
+    signedInAs('hr_admin')
+
+    await makeApp().request('/api/access-management/patients')
+
+    for (const where of recordedWheres('select:patients')) expect(where).toMatch(ACTIVE_PATIENT)
+  })
+
+  it('keeps every patient with app access for the Administrator, and its total', async () => {
+    signedInAs('admin')
+
+    const res = await makeApp().request('/api/access-management/patients')
+
+    expect(res.status).toBe(200)
+    expect(recordedWheres('select:patients')).toHaveLength(2)
+    expect(recordedWhere('select:patients')).toContain('"patients"."pwaAccessEnabled" = $')
+    expect(recordedWhere('select:patients')).not.toMatch(NO_ARCHIVED_CONDITION)
+  })
+})
+
+// Task 8.20-B2b, Fix round 1 (I-3) — the combined table (`GET /api/access-management`) is the sibling of
+// `/patients`: same file, same `access_management:read`, and it listed EVERY patient with name, phone, e-mail and
+// code (`data.patients`) because the one filtered list was the other route.
+describe('GET /api/access-management — the combined table lists no archived patient to a non-administrator', () => {
+  beforeEach(() => resetRecording())
+  afterEach(() => vi.clearAllMocks())
+
+  function signedInAs(roleId: string) {
+    mockGetCurrentUser.mockResolvedValue({ ...fakeUser, id: `user-${roleId}`, roleId })
+    mockCheckPermission.mockResolvedValue(true)
+    vi.mocked(getDb).mockReturnValue(recordingDb())
+  }
+
+  it.each([
+    'hr_admin',
+    'receptionist',
+    'practice_manager',
+  ])('leaves archived patients out of the patient rows for %s (a role that holds access_management:read)', async (roleId) => {
+    signedInAs(roleId)
+
+    const res = await makeApp().request('/api/access-management')
+
+    expect(res.status).toBe(200)
+    expect(recordedWheres('select:patients')).toHaveLength(1)
+    expect(recordedWhere('select:patients')).toMatch(ACTIVE_PATIENT)
+    // The staff read is made beside it and is not a patient read.
+    expect(recordedWheres('select:user')).toHaveLength(1)
+  })
+
+  it('keeps every patient for the Administrator, whose read is made', async () => {
+    signedInAs('admin')
+
+    const res = await makeApp().request('/api/access-management')
+
+    expect(res.status).toBe(200)
+    expect(recordedWheres('select:patients')).toHaveLength(1)
+    expect(recordedWhere('select:patients')).not.toMatch(NO_ARCHIVED_CONDITION)
+    expect(recordedWheres('select:user')).toHaveLength(1)
+  })
+
+  it('keeps the answer’s shape: staff and patients', async () => {
+    signedInAs('hr_admin')
+
+    const res = await makeApp().request('/api/access-management')
+
+    expect(((await res.json()) as { data: object }).data).toEqual({ staff: [], patients: [] })
   })
 })

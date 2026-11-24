@@ -137,9 +137,8 @@ export function DayView({
                         className="w-2 h-2 rounded-full"
                         style={{ backgroundColor: colour.border ?? colour.text }}
                       />
-                      {format(event.date, 'h:mm a')} - {colour.label ?? event.title}
+                      {format(event.date, 'h:mm a')} - {event.title}
                     </div>
-                    <div className="text-xs opacity-75 mt-1">Blocked</div>
                   </div>
                 )
               }

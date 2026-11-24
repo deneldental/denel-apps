@@ -192,6 +192,19 @@ describe('the receptionist role', () => {
     expect(fetchActionItems).toHaveBeenCalledWith(false)
   })
 
+  // Task 8.20-B3: an archived patient is the administrator's, and the server's "Total Patients" figure now
+  // counts active patients only, so the card must not call it "All registered patients".
+  it('the Total Patients card says it counts active patients', async () => {
+    signInAs({ roleId: 'receptionist', roleName: 'Receptionist', granted: RECEPTIONIST_GRANTS })
+
+    renderWithRouter(<DashboardPage />)
+
+    expect(await screen.findByText('Total Patients')).toBeInTheDocument()
+    expect(screen.getByText('45')).toBeInTheDocument()
+    expect(screen.getByText('Active patients')).toBeInTheDocument()
+    expect(screen.queryByText('All registered patients')).not.toBeInTheDocument()
+  })
+
   it('still gets her overview when she has also been given another permission', async () => {
     signInAs({
       roleId: 'receptionist',

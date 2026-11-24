@@ -6,6 +6,7 @@ import { scheduledReminders } from '../db/schema'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import {
   reminderAppointmentRefusal,
@@ -43,7 +44,10 @@ scheduledRemindersApp.get('/', async (c) => {
     // round-trip per row. Without these joins the frontend's nested-shape
     // expectation (`r.patient.name`, `r.template.name`) silently rendered
     // empty cells for every reminder.
+    // An archived patient's reminders are the Administrator's; a reminder with no patient (a NULL id) stays
+    // (Task 8.20-B2b).
     const data = await db.query.scheduledReminders.findMany({
+      where: patientVisibleSql(scheduledReminders.patientId, user),
       with: {
         patient: { columns: { id: true, name: true, patientId: true } },
         template: { columns: { id: true, name: true } },

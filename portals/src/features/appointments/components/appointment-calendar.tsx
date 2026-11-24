@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
+import { blockChipTitle } from '@/features/appointments/block-doctor'
 import { cn } from '@/lib/utils'
 import { useLookup } from '@/shared/hooks/use-lookup'
 import { CalendarHeader } from './calendar/calendar-header'
@@ -22,6 +23,8 @@ interface Unavailability {
   id: string
   startTime: Date | string
   endTime: Date | string
+  /** The block's doctor, as the list answers it: `user` is built for every sort of doctor (P2-151). */
+  doctor?: { user?: { name?: string | null } | null } | null
   [key: string]: unknown
 }
 
@@ -93,7 +96,8 @@ export function AppointmentCalendar({
         })),
       ...unavailability.map((u) => ({
         id: u.id,
-        title: 'Doctor Blocked',
+        // The chip says whose time it is: "Dr. Mathias Elorm · Blocked" ("Doctor Blocked" when nobody is named).
+        title: blockChipTitle(u),
         date: new Date(u.startTime),
         type: 'unavailability' as const,
         unavailability: u,

@@ -22,6 +22,7 @@ import { type LoginFacts, resolveLoginRoles } from '../lib/login-guard'
 import { OFFBOARDED_BAN_REASON, suspensionSentence } from '../lib/login-suspension'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { revokeAllDevices } from '../lib/patient-trusted-device'
+import { visiblePatientsWhere } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 import { resolveUserPermissions } from '../rbac/engine/BundleResolver'
@@ -167,6 +168,9 @@ accessManagementApp.get('/', async (c) => {
           createdAt: patients.createdAt,
         })
         .from(patients)
+        // An archived patient is the Administrator's alone (Task 8.20-B2b, Fix round 1 I-3): this table names
+        // every patient, like GET /patients below.
+        .where(visiblePatientsWhere(authUser))
         .orderBy(patients.name),
     ])
 
@@ -1068,6 +1072,9 @@ accessManagementApp.get('/patients', async (c) => {
   const offset = (page - 1) * limit
 
   try {
+    // An archived patient is the Administrator's, here as in every list of patients (Task 8.20-B2b). The
+    // page's total counts through the same condition.
+    const visible = visiblePatientsWhere(authUser)
     const whereExpr = search
       ? and(
           eq(patients.pwaAccessEnabled, true),
@@ -1075,9 +1082,10 @@ accessManagementApp.get('/patients', async (c) => {
             like(patients.name, `%${search}%`),
             like(patients.patientId, `%${search}%`),
             like(patients.phone, `%${search}%`)
-          )
+          ),
+          visible
         )
-      : eq(patients.pwaAccessEnabled, true)
+      : and(eq(patients.pwaAccessEnabled, true), visible)
 
     const [rows, totalRows] = await Promise.all([
       db

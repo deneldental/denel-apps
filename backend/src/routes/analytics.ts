@@ -44,6 +44,7 @@ import { parsePeriod } from '../lib/analytics-period'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { hasOrthoTag } from '../lib/patient-tags-query'
+import { activePatientsOnly, patientVisibleSql } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { dayKey, paymentDay, receivedBetween, receivedOn } from '../lib/received-payments'
 import { denyUnless } from '../lib/route-access'
@@ -543,13 +544,15 @@ analyticsApp.get('/executive-overview', async (c) => {
           AND "syncedAt" >= NOW() - INTERVAL '24 hours'
       `),
 
-      // Data completeness — proportion of patients with phone + email
+      // Data completeness — proportion of patients with phone + email. A figure of the CURRENT patient population:
+      // archived patients are left out for everyone, the Administrator included (Task 8.20-B2b, Fix round 1).
       db.execute(sql`
         SELECT
           COUNT(*)::int AS total,
           COUNT(*) FILTER (WHERE phone IS NOT NULL AND phone <> '')::int AS with_phone,
           COUNT(*) FILTER (WHERE email IS NOT NULL AND email <> '')::int AS with_email
-        FROM patients
+        FROM patients p
+        WHERE ${patientVisibleSql(sql`p.id`, null)}
       `),
     ])
 
@@ -1303,6 +1306,12 @@ analyticsApp.get('/patient', async (c) => {
   const trendWindowStart = period?.from ?? twelveMonthsAgo
   const trendWindowEnd = period?.to ?? new Date(startOfToday.getTime() + 24 * 60 * 60 * 1000)
 
+  // Every figure on this page is about the clinic's ACTIVE patients, for everyone, the Administrator included
+  // (Task 8.20-B2b): an aggregate is no place to read an archived patient, and the Administrator reaches one
+  // from Patient Records. `activePatientsOnly()` is the condition for a read of `patients`; the reads of a
+  // child table and the raw inactive list ask the same rule through `patientVisibleSql(column, null)`.
+  const activeOnly = activePatientsOnly()
+
   try {
     const [
       totalPatientsRow,
@@ -1321,13 +1330,17 @@ analyticsApp.get('/patient', async (c) => {
       inactivePatients,
       lastVisitMap,
     ] = await Promise.all([
-      db.select({ count: sql<number>`COUNT(*)::int` }).from(patients),
+      db.select({ count: sql<number>`COUNT(*)::int` }).from(patients).where(activeOnly),
 
       db
         .select({ count: sql<number>`COUNT(*)::int` })
         .from(patients)
         .where(
-          and(gte(patients.createdAt, newWindowStart), sql`${patients.createdAt} < ${newWindowEnd}`)
+          and(
+            gte(patients.createdAt, newWindowStart),
+            sql`${patients.createdAt} < ${newWindowEnd}`,
+            activeOnly
+          )
         ),
 
       // Acquisition trend over period (or trailing 12 months default)
@@ -1340,7 +1353,8 @@ analyticsApp.get('/patient', async (c) => {
         .where(
           and(
             gte(patients.createdAt, trendWindowStart),
-            sql`${patients.createdAt} < ${trendWindowEnd}`
+            sql`${patients.createdAt} < ${trendWindowEnd}`,
+            activeOnly
           )
         )
         .groupBy(sql`DATE_TRUNC('month', "createdAt")`)
@@ -1356,7 +1370,7 @@ analyticsApp.get('/patient', async (c) => {
           total: sql<number>`COALESCE(SUM(amount), 0)::float`,
         })
         .from(payments)
-        .where(eq(payments.status, 'posted'))
+        .where(and(eq(payments.status, 'posted'), patientVisibleSql(payments.patientId, null)))
         .groupBy(payments.patientId),
 
       // Age in whole years for every patient with a dob
@@ -1364,7 +1378,8 @@ analyticsApp.get('/patient', async (c) => {
         .select({
           age: sql<number>`EXTRACT(YEAR FROM AGE(${patients.dob}))::int`,
         })
-        .from(patients),
+        .from(patients)
+        .where(activeOnly),
 
       db
         .select({
@@ -1372,6 +1387,7 @@ analyticsApp.get('/patient', async (c) => {
           count: sql<number>`COUNT(*)::int`,
         })
         .from(patients)
+        .where(activeOnly)
         .groupBy(patients.gender),
 
       db
@@ -1380,6 +1396,7 @@ analyticsApp.get('/patient', async (c) => {
           count: sql<number>`COUNT(*)::int`,
         })
         .from(patients)
+        .where(activeOnly)
         .groupBy(patients.category),
 
       // §2.7: ortho membership is derived from the 'Ortho' patient tag (EXISTS on
@@ -1391,23 +1408,23 @@ analyticsApp.get('/patient', async (c) => {
       db
         .select({ count: sql<number>`COUNT(*)::int` })
         .from(patients)
-        .where(hasOrthoTag(patients.id)),
+        .where(and(hasOrthoTag(patients.id), activeOnly)),
 
       db
         .select({ count: sql<number>`COUNT(*)::int` })
         .from(patients)
-        .where(eq(patients.isChild, true)),
+        .where(and(eq(patients.isChild, true), activeOnly)),
 
       db
         .select({ count: sql<number>`COUNT(*)::int` })
         .from(patients)
-        .where(and(hasOrthoTag(patients.id), eq(patients.isChild, true))),
+        .where(and(hasOrthoTag(patients.id), eq(patients.isChild, true), activeOnly)),
 
       // PWA: patients who have access enabled
       db
         .select({ count: sql<number>`COUNT(*)::int` })
         .from(patients)
-        .where(eq(patients.pwaAccessEnabled, true)),
+        .where(and(eq(patients.pwaAccessEnabled, true), activeOnly)),
 
       // PWA active in period (or trailing 30d default)
       db
@@ -1418,7 +1435,8 @@ analyticsApp.get('/patient', async (c) => {
         .where(
           and(
             gte(patientSessions.lastUsedAt, activityWindowStart),
-            sql`${patientSessions.lastUsedAt} < ${activityWindowEnd}`
+            sql`${patientSessions.lastUsedAt} < ${activityWindowEnd}`,
+            patientVisibleSql(patientSessions.patientId, null)
           )
         ),
 
@@ -1433,13 +1451,15 @@ analyticsApp.get('/patient', async (c) => {
           and(
             eq(appointments.status, 'completed'),
             gte(appointments.date, activityWindowStart),
-            sql`${appointments.date} < ${activityWindowEnd}`
+            sql`${appointments.date} < ${activityWindowEnd}`,
+            patientVisibleSql(appointments.patientId, null)
           )
         ),
 
       // Inactive list: patients with no completed appointment in the last 12
       // months. Limit to 25 for the UI; the full list can be exported via the
-      // Data Inject CSV path later.
+      // Data Inject CSV path later. An archived patient is left out of the list and of
+      // its total (the rule, written over `patients p`).
       db.execute(sql`
         SELECT
           p.id,
@@ -1451,6 +1471,7 @@ analyticsApp.get('/patient', async (c) => {
           MAX(a.date) AS last_visit
         FROM ${patients} p
         LEFT JOIN ${appointments} a ON a."patientId" = p.id AND a.status = 'completed'
+        WHERE ${patientVisibleSql(sql`p.id`, null)}
         GROUP BY p.id, p."patientId", p.name, p.email, p.phone, p."createdAt"
         HAVING MAX(a.date) IS NULL OR MAX(a.date) < ${oneYearAgo}
         ORDER BY MAX(a.date) ASC NULLS LAST
@@ -1465,6 +1486,7 @@ analyticsApp.get('/patient', async (c) => {
           SELECT p.id
           FROM ${patients} p
           LEFT JOIN ${appointments} a ON a."patientId" = p.id AND a.status = 'completed'
+          WHERE ${patientVisibleSql(sql`p.id`, null)}
           GROUP BY p.id
           HAVING MAX(a.date) IS NULL OR MAX(a.date) < ${oneYearAgo}
         ) sub

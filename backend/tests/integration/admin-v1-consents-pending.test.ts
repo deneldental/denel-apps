@@ -12,12 +12,14 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { eq } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import type { DB } from '../../src/db'
 import {
   appointments,
   consentFormTemplates,
   doctors,
+  patients,
   signedConsentForms,
   specialists,
 } from '../../src/db/schema'
@@ -25,6 +27,13 @@ import { LIVE_APPOINTMENT_STATUSES } from '../../src/lib/appointment-status'
 import { countPendingConsents, getPendingConsents } from '../../src/lib/pending-consents-service'
 import { anyUserId, makePatient } from './_fixtures'
 import { noDb, withRollback } from './_setup'
+
+/**
+ * These tests are about the service's own rules, not the archived-patient rule (archived-patient-lists.test.ts
+ * proves that one): they read as the Administrator, who sees every patient. The option is required (Fix round 1,
+ * M-2), so every call says which view it is.
+ */
+const ADMIN_VIEW = { hideArchivedPatients: false } as const
 
 // ── fixture builders ─────────────────────────────────────────────────────────
 
@@ -102,7 +111,7 @@ describe.skipIf(noDb)('admin-v1 §18.2 — pending consents', () => {
       const t2 = await makeRequiredTemplate(tx)
       await makeUpcomingAppointment(tx, { patientId, doctorId })
 
-      const rows = await getPendingConsents(tx, { patientId })
+      const rows = await getPendingConsents(tx, { ...ADMIN_VIEW, patientId })
       expect(rows).toHaveLength(1)
       const ids = rows[0].pending.map((p) => p.templateId)
       expect(ids).toContain(t1)
@@ -119,7 +128,7 @@ describe.skipIf(noDb)('admin-v1 §18.2 — pending consents', () => {
       const t2 = await makeRequiredTemplate(tx)
       await signConsent(tx, { templateId: t1, patientId, userId })
 
-      const rows = await getPendingConsents(tx, { patientId })
+      const rows = await getPendingConsents(tx, { ...ADMIN_VIEW, patientId })
       expect(rows).toHaveLength(1)
       const ids = rows[0].pending.map((p) => p.templateId)
       // t1 was signed → gone; t2 still pending.
@@ -135,14 +144,14 @@ describe.skipIf(noDb)('admin-v1 §18.2 — pending consents', () => {
       const t1 = await makeRequiredTemplate(tx)
       const t2 = await makeRequiredTemplate(tx)
 
-      const before = await getPendingConsents(tx, { patientId })
+      const before = await getPendingConsents(tx, { ...ADMIN_VIEW, patientId })
       const beforeCount = before[0]?.pending.length ?? 0
       expect(beforeCount).toBeGreaterThanOrEqual(2) // at least t1 + t2
 
       await signConsent(tx, { templateId: t1, patientId, userId })
       await signConsent(tx, { templateId: t2, patientId, userId })
 
-      const after = await getPendingConsents(tx, { patientId })
+      const after = await getPendingConsents(tx, { ...ADMIN_VIEW, patientId })
       const afterCount = after[0]?.pending.length ?? 0
       // Exactly the two we signed are gone from this patient's pending set.
       expect(beforeCount - afterCount).toBe(2)
@@ -159,7 +168,7 @@ describe.skipIf(noDb)('admin-v1 §18.2 — pending consents', () => {
       await makeRequiredTemplate(tx, { active: false })
       await makeRequiredTemplate(tx, { requiresSignature: false })
 
-      const rows = await getPendingConsents(tx, { patientId })
+      const rows = await getPendingConsents(tx, { ...ADMIN_VIEW, patientId })
       expect(rows).toHaveLength(1)
       const ids = rows[0].pending.map((p) => p.templateId)
       // Only the active + signature-bearing template is pending; the other two
@@ -177,7 +186,7 @@ describe.skipIf(noDb)('admin-v1 §18.2 — pending consents', () => {
       const t2 = await makeRequiredTemplate(tx)
       await makeUpcomingAppointment(tx, { patientId, doctorId, status: 'confirmed' })
 
-      const rows = await getPendingConsents(tx, { upcomingOnly: true })
+      const rows = await getPendingConsents(tx, { ...ADMIN_VIEW, upcomingOnly: true })
       const mine = rows.find((r) => r.patientId === patientId)
       expect(mine).toBeTruthy()
       const mineIds = mine?.pending.map((p) => p.templateId) ?? []
@@ -219,7 +228,7 @@ describe.skipIf(noDb)('admin-v1 §18.2 — pending consents', () => {
         ])
       )
 
-      const rows = await getPendingConsents(tx, { upcomingOnly: true })
+      const rows = await getPendingConsents(tx, { ...ADMIN_VIEW, upcomingOnly: true })
 
       const listed = new Set(rows.map((r) => r.patientId))
       for (const status of LIVE_APPOINTMENT_STATUSES) {
@@ -246,8 +255,55 @@ describe.skipIf(noDb)('admin-v1 §18.2 — pending consents', () => {
         date: new Date(Date.now() - 24 * 60 * 60 * 1000), // yesterday
       })
 
-      const rows = await getPendingConsents(tx, { upcomingOnly: true })
+      const rows = await getPendingConsents(tx, { ...ADMIN_VIEW, upcomingOnly: true })
       expect(rows.find((r) => r.patientId === patientId)).toBeUndefined()
+    })
+  })
+
+  // ── Fix round 1 (M-2): the archived-patient option is honoured by EVERY scope ──────────────────────────────
+  it('hideArchivedPatients leaves an archived patient out of all three scopes: one patient, upcoming visits, every patient', async () => {
+    await withRollback(async (tx) => {
+      const adminId = await anyUserId(tx)
+      const archivedId = await makePatient(tx, `IT Archived ${randomUUID().slice(0, 8)}`)
+      await tx
+        .update(patients)
+        .set({ archived: true, archivedAt: new Date(), archivedBy: adminId })
+        .where(eq(patients.id, archivedId))
+      const doctorId = await makeDoctor(tx)
+      const templateId = await makeRequiredTemplate(tx)
+      await makeUpcomingAppointment(tx, { patientId: archivedId, doctorId })
+
+      const listed = (rows: Array<{ patientId: string }>) =>
+        rows.some((r) => r.patientId === archivedId)
+      const pairs = (rows: Array<{ pending: unknown[] }>) =>
+        rows.reduce((sum, r) => sum + r.pending.length, 0)
+
+      // The Administrator's view: every scope names the archived patient, with the new template pending.
+      const one = await getPendingConsents(tx, { ...ADMIN_VIEW, patientId: archivedId })
+      expect(one).toHaveLength(1)
+      expect(one[0].pending.map((p) => p.templateId)).toContain(templateId)
+      const everyoneUpcoming = await getPendingConsents(tx, { ...ADMIN_VIEW, upcomingOnly: true })
+      expect(listed(everyoneUpcoming)).toBe(true)
+      expect(listed(await getPendingConsents(tx, { ...ADMIN_VIEW, upcomingOnly: false }))).toBe(
+        true
+      )
+
+      // Everyone else's view: none of the three does (the single-patient scope included).
+      expect(
+        await getPendingConsents(tx, { hideArchivedPatients: true, patientId: archivedId })
+      ).toEqual([])
+      const othersUpcoming = await getPendingConsents(tx, {
+        hideArchivedPatients: true,
+        upcomingOnly: true,
+      })
+      expect(listed(othersUpcoming)).toBe(false)
+      expect(
+        listed(await getPendingConsents(tx, { hideArchivedPatients: true, upcomingOnly: false }))
+      ).toBe(false)
+
+      // The digest's count is the clinic's whole figure, archived patients included (it states that itself).
+      expect(pairs(everyoneUpcoming)).toBeGreaterThan(pairs(othersUpcoming))
+      expect(await countPendingConsents(tx, { upcomingOnly: true })).toBe(pairs(everyoneUpcoming))
     })
   })
 })

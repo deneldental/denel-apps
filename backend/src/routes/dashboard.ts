@@ -22,6 +22,7 @@ import { resolveDoctorIdForUser } from '../lib/doctor-identity'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES, ROLES } from '../lib/modules'
 import { hasRealBirthdayWhere } from '../lib/patient-birthday'
+import { activePatientsOnly, patientVisibleSql } from '../lib/patient-visibility'
 import { type AuthUser, checkPermission, getCurrentUser } from '../lib/rbac'
 import { dayKey, receivedOn } from '../lib/received-payments'
 import { getLowStockThreshold } from '../lib/settings-store'
@@ -53,6 +54,14 @@ function isDoctorUser(user: AuthUser): boolean {
 function isReceptionistUser(user: AuthUser): boolean {
   return user.roleId === ROLES.RECEPTIONIST
 }
+
+// An alert or a count is a to-do prompt, so the Overview leaves an ARCHIVED patient out of every count, card and
+// alert for EVERYONE, the Administrator included (Task 8.20-B2a; the Administrator reaches an archived patient
+// from Patient Records). The answer therefore does not depend on who asks, and the stats caches below keep keys
+// that name a period or a doctor only. `activePatientsOnly()` is for a query that reads `patients`; for a table
+// keyed by a patient id these name no viewer, and a missing viewer is a non-administrator in `patientVisibleSql`.
+const ofActivePatients = (patientIdColumn: Parameters<typeof patientVisibleSql>[0]) =>
+  patientVisibleSql(patientIdColumn, null)
 
 type Period = 'day' | 'week' | 'month'
 
@@ -89,7 +98,13 @@ dashboardApp.get('/stats', async (c) => {
           db
             .select({ count: sql<number>`cast(count(*) as integer)` })
             .from(patients)
-            .where(and(gte(patients.createdAt, startDate), lte(patients.createdAt, endDate))),
+            .where(
+              and(
+                gte(patients.createdAt, startDate),
+                lte(patients.createdAt, endDate),
+                activePatientsOnly()
+              )
+            ),
           // Money received: the one definition (lib/received-payments.ts), by payment day.
           db
             .select({ total: sql<number>`cast(coalesce(sum(${payments.amount}), 0) as integer)` })
@@ -109,7 +124,13 @@ dashboardApp.get('/stats', async (c) => {
           db
             .select({ status: appointments.status, count: sql<number>`cast(count(*) as integer)` })
             .from(appointments)
-            .where(and(gte(appointments.date, startDate), lte(appointments.date, endDate)))
+            .where(
+              and(
+                gte(appointments.date, startDate),
+                lte(appointments.date, endDate),
+                ofActivePatients(appointments.patientId)
+              )
+            )
             .groupBy(appointments.status),
         ])
 
@@ -161,11 +182,22 @@ dashboardApp.get('/doctor/stats', async (c) => {
             db
               .select({ count: sql<number>`cast(count(*) as integer)` })
               .from(patients)
-              .where(and(gte(patients.createdAt, todayStart), lte(patients.createdAt, todayEnd))),
+              .where(
+                and(
+                  gte(patients.createdAt, todayStart),
+                  lte(patients.createdAt, todayEnd),
+                  activePatientsOnly()
+                )
+              ),
             db
               .select({ count: sql<number>`cast(count(*) as integer)` })
               .from(orthoConsentForms)
-              .where(eq(orthoConsentForms.status, 'signed')),
+              .where(
+                and(
+                  eq(orthoConsentForms.status, 'signed'),
+                  ofActivePatients(orthoConsentForms.patientId)
+                )
+              ),
             nobodys
               ? Promise.resolve([{ count: 0 }])
               : db
@@ -174,7 +206,8 @@ dashboardApp.get('/doctor/stats', async (c) => {
                   .where(
                     and(
                       eq(pendingMedicalRecords.status, 'pending'),
-                      doctorId ? eq(pendingMedicalRecords.doctorId, doctorId) : undefined
+                      doctorId ? eq(pendingMedicalRecords.doctorId, doctorId) : undefined,
+                      ofActivePatients(pendingMedicalRecords.patientId)
                     )
                   ),
             nobodys
@@ -189,7 +222,8 @@ dashboardApp.get('/doctor/stats', async (c) => {
                     and(
                       gte(appointments.date, todayStart),
                       lte(appointments.date, todayEnd),
-                      doctorId ? eq(appointments.doctorId, doctorId) : undefined
+                      doctorId ? eq(appointments.doctorId, doctorId) : undefined,
+                      ofActivePatients(appointments.patientId)
                     )
                   )
                   .groupBy(appointments.status),
@@ -228,7 +262,12 @@ dashboardApp.get('/receptionist/stats', async (c) => {
   try {
     const data = await memoizedStats(`dashboard:stats:receptionist:${period}`, async () => {
       const [totalPatients, paymentsTotal, expensesTotal, appointmentsStats] = await Promise.all([
-        db.select({ count: sql<number>`cast(count(*) as integer)` }).from(patients),
+        // Total Patients is the patients the list holds: an archived patient is not one of them (it used to
+        // say 8 where the list held 7).
+        db
+          .select({ count: sql<number>`cast(count(*) as integer)` })
+          .from(patients)
+          .where(activePatientsOnly()),
         // Money received: the one definition (lib/received-payments.ts), by payment day.
         db
           .select({ total: sql<number>`cast(coalesce(sum(${payments.amount}), 0) as integer)` })
@@ -248,7 +287,13 @@ dashboardApp.get('/receptionist/stats', async (c) => {
         db
           .select({ status: appointments.status, count: sql<number>`cast(count(*) as integer)` })
           .from(appointments)
-          .where(and(gte(appointments.date, startDate), lte(appointments.date, endDate)))
+          .where(
+            and(
+              gte(appointments.date, startDate),
+              lte(appointments.date, endDate),
+              ofActivePatients(appointments.patientId)
+            )
+          )
           .groupBy(appointments.status),
       ])
 
@@ -297,7 +342,8 @@ dashboardApp.get('/upcoming-appointments', async (c) => {
       where: and(
         gte(appointments.date, startOfDay(now)),
         inArray(appointments.status, [...LIVE_APPOINTMENT_STATUSES]),
-        doctorId ? eq(appointments.doctorId, doctorId) : undefined
+        doctorId ? eq(appointments.doctorId, doctorId) : undefined,
+        ofActivePatients(appointments.patientId)
       ),
       orderBy: [asc(appointments.date)],
       limit,
@@ -428,7 +474,9 @@ dashboardApp.get('/recent-medical-records', async (c) => {
         and(
           isNull(caseStages.deletedAt),
           isNull(patientCases.deletedAt),
-          isDoctorUser(user) ? eq(caseStages.createdById, user.id) : undefined
+          isDoctorUser(user) ? eq(caseStages.createdById, user.id) : undefined,
+          // The card links each stage to its patient: an archived patient's are left out for everyone.
+          activePatientsOnly()
         )
       )
       .orderBy(desc(caseStages.createdAt))
@@ -481,7 +529,8 @@ dashboardApp.get('/alerts', async (c) => {
       : sql`to_char(${patients.dob}, 'MM-DD') BETWEEN ${todayMd} AND ${endMd}`
 
     // A placeholder date of birth (1900-01-01, what an online booking's patient is stored with) is no
-    // birthday: `hasRealBirthdayWhere` leaves it out (final-fix V-11).
+    // birthday: `hasRealBirthdayWhere` leaves it out (final-fix V-11). Nor is an archived patient's: an alert
+    // is a to-do prompt, and the card offers a Call link (Task 8.20-B2a).
     const birthdayRows = await db
       .select({
         id: patients.id,
@@ -491,7 +540,7 @@ dashboardApp.get('/alerts', async (c) => {
         profileImage: patients.profileImage,
       })
       .from(patients)
-      .where(and(inWindow, hasRealBirthdayWhere()))
+      .where(and(inWindow, hasRealBirthdayWhere(), activePatientsOnly()))
 
     const upcomingBirthdays = birthdayRows.map((p) => {
       const dob = new Date(p.dob!)
@@ -508,11 +557,14 @@ dashboardApp.get('/alerts', async (c) => {
     })
 
     const followupDate = subDays(now, 30)
+    // The newest ten, among visits of patients who are not archived: the condition is in the query, so an
+    // archived patient does not use up one of the ten places.
     const completedApps = await db.query.appointments.findMany({
       where: and(
         gte(appointments.date, followupDate),
         lte(appointments.date, now),
-        eq(appointments.status, 'completed')
+        eq(appointments.status, 'completed'),
+        ofActivePatients(appointments.patientId)
       ),
       orderBy: [desc(appointments.date)],
       limit: 10,

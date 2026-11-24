@@ -322,6 +322,7 @@ export default function FinancialRecordsPage() {
                             <DropdownMenu>
                               <DropdownMenuTrigger asChild>
                                 <Button variant="ghost" size="sm">
+                                  <span className="sr-only">Open menu</span>
                                   <MoreVertical className="h-4 w-4" />
                                 </Button>
                               </DropdownMenuTrigger>
@@ -556,6 +557,7 @@ export default function FinancialRecordsPage() {
                                       <DropdownMenu>
                                         <DropdownMenuTrigger asChild>
                                           <Button variant="ghost" size="sm">
+                                            <span className="sr-only">Open menu</span>
                                             <MoreVertical className="h-4 w-4" />
                                           </Button>
                                         </DropdownMenuTrigger>

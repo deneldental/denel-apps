@@ -24,6 +24,7 @@ import {
   linkPlanToCase,
   openCaseOrReuseToday,
 } from '../lib/patient-case-service'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { completePendingMedicalRecords } from '../lib/pending-medical-record-service'
 import { prescriberFields, prescriptionStageOf } from '../lib/prescriber'
 import { gateByPlan } from '../lib/treatment-gate'
@@ -360,6 +361,8 @@ patientCasesApp.get(
               ilike(patientAlias.name, `%${search}%`)
             )
           : undefined,
+        // An archived patient's cases are the Administrator's (Task 8.20-B2b).
+        patientVisibleSql(patientCases.patientId, c.var.user),
       ].filter(Boolean) as ReturnType<typeof eq>[]
 
       const rows = await db
@@ -448,7 +451,9 @@ patientCasesApp.get(
             eq(caseStages.stageType, 'prescription'),
             isNull(caseStages.deletedAt),
             isNull(patientCases.deletedAt),
-            search ? ilike(patientAlias.name, `%${search}%`) : undefined
+            search ? ilike(patientAlias.name, `%${search}%`) : undefined,
+            // An archived patient's prescriptions are the Administrator's (Task 8.20-B2b).
+            patientVisibleSql(patientCases.patientId, c.var.user)
           )
         )
         .orderBy(desc(caseStages.createdAt))
@@ -492,7 +497,15 @@ patientCasesApp.get(
           closedById: patientCases.closedById,
         })
         .from(patientCases)
-        .where(and(eq(patientCases.id, id), isNull(patientCases.deletedAt)))
+        // A case of an archived patient is the Administrator's: for anyone else it is the 404 of a case that
+        // does not exist (Task 8.20-B2b).
+        .where(
+          and(
+            eq(patientCases.id, id),
+            isNull(patientCases.deletedAt),
+            patientVisibleSql(patientCases.patientId, c.var.user)
+          )
+        )
 
       if (!caseRow) return c.json({ error: 'Case not found' }, 404)
 
@@ -645,7 +658,10 @@ patientCasesApp.patch(
       const db = getDb(env.DATABASE_URL)
       c.set('skipAudit', true)
 
-      const [existing] = await db.select().from(patientCases).where(eq(patientCases.id, id))
+      const [existing] = await db
+        .select()
+        .from(patientCases)
+        .where(and(eq(patientCases.id, id), patientVisibleSql(patientCases.patientId, user)))
       if (!existing) return c.json({ error: 'Case not found' }, 404)
 
       const updates: Partial<typeof patientCases.$inferInsert> = { updatedAt: new Date() }
@@ -701,7 +717,13 @@ patientCasesApp.delete(
       const [existing] = await db
         .select()
         .from(patientCases)
-        .where(and(eq(patientCases.id, id), isNull(patientCases.deletedAt)))
+        .where(
+          and(
+            eq(patientCases.id, id),
+            isNull(patientCases.deletedAt),
+            patientVisibleSql(patientCases.patientId, user)
+          )
+        )
       if (!existing) return c.json({ error: 'Case not found' }, 404)
 
       const now = new Date()
@@ -813,7 +835,13 @@ patientCasesApp.post(
       const [patientCase] = await db
         .select()
         .from(patientCases)
-        .where(and(eq(patientCases.id, id), isNull(patientCases.deletedAt)))
+        .where(
+          and(
+            eq(patientCases.id, id),
+            isNull(patientCases.deletedAt),
+            patientVisibleSql(patientCases.patientId, user)
+          )
+        )
       if (!patientCase) return c.json({ error: 'Case not found' }, 404)
       if (patientCase.status === 'closed')
         return c.json({ error: 'Cannot add stages to a closed case' }, 400)

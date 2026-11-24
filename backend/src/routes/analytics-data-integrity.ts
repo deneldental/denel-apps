@@ -13,6 +13,7 @@ import { logAnalyticsAccess } from '../lib/analytics-audit'
 import { parsePeriod } from '../lib/analytics-period'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { activePatientsOnly } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -157,7 +158,8 @@ analyticsDataIntegrityApp.get('/data-integrity', async (c) => {
         .orderBy(desc(auditLogs.createdAt))
         .limit(25),
 
-      // Patient completeness scorecard
+      // Patient completeness scorecard. A figure of the CURRENT patient population, and a to-do list of records to
+      // fix: archived patients are left out for everyone, the Administrator included (Task 8.20-B2b, Fix round 1).
       db
         .select({
           total: sql<number>`COUNT(*)::int`,
@@ -166,7 +168,8 @@ analyticsDataIntegrityApp.get('/data-integrity', async (c) => {
           missingDob: sql<number>`COUNT(*) FILTER (WHERE ${patients.dob} IS NULL)::int`,
           missingGender: sql<number>`COUNT(*) FILTER (WHERE ${patients.gender} IS NULL OR ${patients.gender} = '')::int`,
         })
-        .from(patients),
+        .from(patients)
+        .where(activePatientsOnly()),
 
       // Appointment completeness scorecard
       db
@@ -189,7 +192,9 @@ analyticsDataIntegrityApp.get('/data-integrity', async (c) => {
           and(
             gte(patients.createdAt, syncWindowStart),
             sql`${patients.createdAt} < ${syncWindowEnd}`,
-            sql`(${patients.updatedAt} - ${patients.createdAt}) > INTERVAL '7 days'`
+            sql`(${patients.updatedAt} - ${patients.createdAt}) > INTERVAL '7 days'`,
+            // A to-do list of records to check: an archived patient is not offered to anybody.
+            activePatientsOnly()
           )
         )
         .groupBy(sql`DATE(${patients.createdAt})`)

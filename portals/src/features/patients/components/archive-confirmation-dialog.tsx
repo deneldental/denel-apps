@@ -26,6 +26,10 @@ interface ArchiveConfirmationDialogProps {
   /** Extra warning shown above the action buttons. Used by the invoice
    *  archive flow to call out that transactions get hidden along with it. */
   warning?: string
+  /** One plain sentence under the restore line, for what archiving this kind of thing does that the
+   *  description does not say. Optional because the dialog is shared (the patient's ledger archives an
+   *  invoice and a payment plan with it): only the caller knows what to add. */
+  note?: string
   confirmLabel?: string
 }
 
@@ -37,6 +41,7 @@ export function ArchiveConfirmationDialog({
   description,
   itemName,
   warning,
+  note,
   confirmLabel = 'Archive',
 }: ArchiveConfirmationDialogProps) {
   const [busy, setBusy] = useState(false)
@@ -82,6 +87,7 @@ export function ArchiveConfirmationDialog({
         <p className="text-xs text-muted-foreground">
           You can restore it any time from the <strong>Archived</strong> tab.
         </p>
+        {note && <p className="text-xs text-muted-foreground">{note}</p>}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy} autoFocus>
             Cancel

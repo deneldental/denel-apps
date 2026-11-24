@@ -2,12 +2,18 @@
  * Task 8.10 (P2-31, with flow 2.01's carried-over search text) — the Archived tab on Patient Records.
  *
  * The walk found the Archived tab empty for the receptionist and the register blamed a missing
- * permission. Nothing withholds archived patients from her (`GET /api/patients?archived=true` needs only
- * `patients:read`). The tab was empty because switching to it changed only `?view=`: the search text
+ * permission. Nothing withheld archived patients from her then (`GET /api/patients?archived=true` needed
+ * only `patients:read`). The tab was empty because switching to it changed only `?view=`: the search text
  * typed on the Active tab, and the tag chips picked there, stayed and filtered the archived list to
  * nothing, and the empty list said only "No archived patients.". Switching tab now clears the search box,
  * the value already waiting out its 300 ms debounce, and `tagIds` in the address, and an empty list
  * says whether a search or a tag is the reason.
+ *
+ * Task 8.20-B3 (the owner's decision of 2026-11-23: an archived patient is visible only to an
+ * Administrator; the server answers anyone else `403 ADMINISTRATOR_ONLY` for `?archived=true`). The
+ * behaviour above is the ADMINISTRATOR's, so the page now runs as one by default. For anyone else no tab bar
+ * is drawn (follow-up 1: not even a lone "Active" tab) and the view is the Active list whatever the address
+ * says: a hand-typed `?view=archived` never asks for archived patients.
  *
  * The page and its table are real; the network and the sheets are stubbed.
  */
@@ -22,8 +28,14 @@ vi.mock('@/lib/actions/patients', () => ({
   unarchivePatient: vi.fn(),
   permanentlyDeletePatient: vi.fn(),
 }))
+// Who is signed in: an administrator unless a test says otherwise (`beforeEach` puts it back).
+const session = vi.hoisted(() => ({ isAdmin: true, isLoading: false }))
 vi.mock('@/shared/hooks/use-permissions', () => ({
-  usePermissions: () => ({ isLoading: false, isAdmin: false, hasPermission: () => false }),
+  usePermissions: () => ({
+    isLoading: session.isLoading,
+    isAdmin: session.isAdmin,
+    hasPermission: () => false,
+  }),
 }))
 vi.mock('@/lib/permissions-context', () => ({ useCan: () => false }))
 const loading = vi.hoisted(() => ({ setIsLoading: () => {} }))
@@ -78,6 +90,8 @@ const reads = () =>
     .mock.calls.map(([filters]) => filters as { q?: string; tagIds?: string[]; archived?: boolean })
 
 beforeEach(() => {
+  session.isAdmin = true
+  session.isLoading = false
   vi.mocked(getPatientsPage).mockResolvedValue({
     success: true,
     data: [],
@@ -236,5 +250,98 @@ describe('a list that could not be read (V-6)', () => {
     expect(await screen.findByText('No archived patients.')).toBeInTheDocument()
     expect(screen.queryByText(COULD_NOT_LOAD)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+  })
+})
+
+// Task 8.20-B3: an archived patient is the administrator's. The tab bar exists to reach the Archived list, so
+// it is drawn for an administrator only (follow-up 1: for anyone else there is no bar at all, not even a lone
+// "Active" tab that suggests a feature that is not theirs), and the list the page asks the server for follows
+// the role, not just the address.
+describe('who may see the Archived tab (8.20-B3)', () => {
+  // A NEW element for every render: React skips a re-render of the very same element object, and the
+  // last two tests change who is signed in and render again.
+  const page = () => (
+    <>
+      <PatientsPage />
+      <Address />
+    </>
+  )
+
+  it('an administrator gets the tab bar with both tabs', async () => {
+    renderPage()
+
+    expect(await screen.findByRole('tablist')).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Archived' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Active' })).toHaveAttribute('data-state', 'active')
+  })
+
+  it('anyone else gets no tab bar at all: no Active tab either, and the list still renders', async () => {
+    session.isAdmin = false
+
+    renderPage()
+
+    // The list has been read and drawn, so the bar's absence is not just "not yet".
+    expect(await screen.findByText('No patients found.')).toBeInTheDocument()
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
+    expect(screen.queryAllByRole('tab')).toHaveLength(0)
+    expect(screen.queryByRole('tab', { name: 'Active' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: 'Archived' })).not.toBeInTheDocument()
+    // Everything else on the page is where it was: the heading, the search box and the table.
+    expect(screen.getByRole('heading', { name: 'Patient Records' })).toBeInTheDocument()
+    expect(searchBox()).toBeInTheDocument()
+    expect(screen.getByRole('table')).toBeInTheDocument()
+    expect(reads().length).toBeGreaterThan(0)
+    expect(reads().every((r) => !r.archived)).toBe(true)
+  })
+
+  it('a hand-typed ?view=archived shows the Active list and never asks for archived patients', async () => {
+    session.isAdmin = false
+
+    renderPage('/patients?view=archived')
+
+    // The Active list's own sentence, never "No archived patients.": the server would answer a person
+    // who is not an administrator 403 for that list, so the page does not ask.
+    expect(await screen.findByText('No patients found.')).toBeInTheDocument()
+    expect(screen.queryByText('No archived patients.')).not.toBeInTheDocument()
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
+
+    // A search and a tag are the other ways the list is asked for again: still the Active list.
+    await userEvent.setup().type(searchBox(), 'dan')
+    await waitFor(() => expect(reads().some((r) => r.q === 'dan')).toBe(true))
+    fireEvent.click(screen.getByRole('button', { name: /ortho/i }))
+    await waitFor(() => expect(reads().some((r) => r.tagIds?.[0] === 't-1')).toBe(true))
+    expect(reads().every((r) => !r.archived)).toBe(true)
+  })
+
+  it('asks for nothing while the role is unknown, then for the archived list as an administrator', async () => {
+    // Permissions still loading: `isAdmin` reads false. The address says Archived, but that is not an
+    // answer to "may this person see it", so nothing is asked yet.
+    session.isLoading = true
+    session.isAdmin = false
+    const { rerender } = renderWithRouter(page(), { initialRoute: '/patients?view=archived' })
+    expect(reads()).toEqual([])
+
+    // The role arrives and it is the administrator's: the address is honoured.
+    session.isLoading = false
+    session.isAdmin = true
+    rerender(page())
+
+    await waitFor(() => expect(reads().some((r) => r.archived === true)).toBe(true))
+    expect(await screen.findByText('No archived patients.')).toBeInTheDocument()
+  })
+
+  it('…and a person who turns out not to be one is never asked for the archived list', async () => {
+    session.isLoading = true
+    session.isAdmin = false
+    const { rerender } = renderWithRouter(page(), { initialRoute: '/patients?view=archived' })
+    expect(reads()).toEqual([])
+
+    // The role arrives and it is not the administrator's.
+    session.isLoading = false
+    rerender(page())
+
+    expect(await screen.findByText('No patients found.')).toBeInTheDocument()
+    expect(reads().length).toBeGreaterThan(0)
+    expect(reads().every((r) => !r.archived)).toBe(true)
   })
 })

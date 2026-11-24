@@ -99,7 +99,7 @@ export function DayAppointmentsSheet({
                     />
                     <div className="flex-1 px-3 py-2">
                       <p className="font-semibold">{format(event.date, 'HH:mm')}</p>
-                      <p className="text-xs">{blockedColour.label ?? event.title}</p>
+                      <p className="text-xs">{event.title}</p>
                     </div>
                   </button>
                 )

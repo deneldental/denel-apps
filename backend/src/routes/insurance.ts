@@ -26,6 +26,7 @@ import {
 import { logError } from '../lib/logger'
 import { isModuleSwitchedOff } from '../lib/module-visibility'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser, isAdminUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -209,6 +210,9 @@ insuranceApp.get('/reconciliation', async (c) => {
   const conditions: any[] = []
   if (companyId) conditions.push(eq(insuranceReconciliation.companyId, companyId))
   if (patientId) conditions.push(eq(insuranceReconciliation.patientId, patientId))
+  // An archived patient's entries are the Administrator's, as the patient is in every list (Task 8.20-B2b).
+  const visible = patientVisibleSql(insuranceReconciliation.patientId, user)
+  if (visible) conditions.push(visible)
 
   const rows = await db.query.insuranceReconciliation.findMany({
     where: conditions.length > 0 ? and(...conditions) : undefined,

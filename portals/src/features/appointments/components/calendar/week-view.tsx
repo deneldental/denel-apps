@@ -156,7 +156,7 @@ export function WeekView({
                         }}
                       >
                         <div className="font-semibold">{format(event.date, 'HH:mm')}</div>
-                        <div className="truncate">{colour.label ?? event.title}</div>
+                        <div className="truncate">{event.title}</div>
                       </div>
                     )
                   }

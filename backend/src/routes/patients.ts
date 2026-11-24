@@ -30,6 +30,7 @@ import { contactPhoneOf } from '../lib/patient-contact'
 import { insertPatientWithUniqueId } from '../lib/patient-id'
 import { claimPatientName, DuplicatePatientNameError } from '../lib/patient-name'
 import { revokeAllDevicesForPhone } from '../lib/patient-trusted-device'
+import { canSeeArchivedPatients } from '../lib/patient-visibility'
 import { patientAppUrl } from '../lib/public-urls'
 import { checkPermission, getCurrentUser, isAdmin } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
@@ -38,6 +39,16 @@ import type { HonoEnv } from '../lib/types'
 import { formatPhoneNumber } from '../lib/utils/phone'
 
 const patientsApp = new Hono<HonoEnv>()
+
+// An archived patient is visible only to an Administrator (Task 8.20-B1, the owner's decision of
+// 2026-11-23): the guard in app.ts answers 404 for every door that names one, and these are the three of
+// this route's own. The people who may see archived patients are the people who may archive and restore
+// them (`canSeeArchivedPatients` is "is an Administrator"), even where a custom role was handed
+// `patients:delete`. Each answers 403 `ADMINISTRATOR_ONLY`, as `routes/insurance.ts` and `routes/wallet.ts` do.
+/** The Archived view, to anyone else. */
+const ARCHIVED_VIEW_ADMINISTRATOR_ONLY = 'Only an administrator can see archived patients.'
+const ARCHIVE_ADMINISTRATOR_ONLY = 'Only an administrator can archive a patient.'
+const RESTORE_ADMINISTRATOR_ONLY = 'Only an administrator can restore an archived patient.'
 
 // ── Tag helpers (admin-v1 §2.7) ───────────────────────────────────────────────
 
@@ -155,6 +166,19 @@ patientsApp.get('/', async (c) => {
   const hasPermission = await checkPermission(c, user.id, MODULES.PATIENTS, ACTIONS.READ)
   if (!hasPermission) return c.json({ error: 'Unauthorized' }, 403)
 
+  // C5 — archived patients are hidden from every list by default. The only
+  // way to see them is the explicit Archived view (?archived=true), which
+  // always goes through the paginated/search branch below — pickers (the
+  // unpaginated branch) never show archived patients, full stop. And that view
+  // is the Administrator's (Task 8.20-B1): anyone else is refused before the
+  // database is touched. `wantArchived` is the one place that says what the
+  // Archived view is, so the refusal and the query cannot disagree.
+  const archivedParam = c.req.query('archived')
+  const wantArchived = archivedParam === 'true'
+  if (wantArchived && !canSeeArchivedPatients(user)) {
+    return c.json({ error: ARCHIVED_VIEW_ADMINISTRATOR_ONLY, code: 'ADMINISTRATOR_ONLY' }, 403)
+  }
+
   try {
     const db = getDb(process.env.DATABASE_URL!)
     const q = (c.req.query('q') ?? '').trim()
@@ -169,12 +193,6 @@ patientsApp.get('/', async (c) => {
       .filter(Boolean)
     const limitParam = c.req.query('limit')
     const offsetParam = c.req.query('offset')
-    // C5 — archived patients are hidden from every list by default. The only
-    // way to see them is the explicit Archived view (?archived=true), which
-    // always goes through the paginated/search branch below — pickers (the
-    // unpaginated branch) never show archived patients, full stop.
-    const archivedParam = c.req.query('archived')
-    const wantArchived = archivedParam === 'true'
 
     // Back-compat: callers without any pagination params get the full list
     // (used by appointment/payment pickers across the app). Callers that
@@ -247,20 +265,26 @@ patientsApp.get('/', async (c) => {
       db.select({ count: sql<number>`cast(count(*) as integer)` }).from(patients).where(where),
       // Per-tag counts apply the SEARCH filter (not the tag filter), so each
       // filter chip shows how many matching patients carry that tag regardless
-      // of which tags are currently selected.
+      // of which tags are currently selected. They also follow the list's
+      // archived condition (Task 8.20-B1): the Active tab's chips used to count
+      // archived patients too, a number the list below them never showed.
       db
         .select({
           tagId: patientTags.id,
           name: patientTags.name,
           // count(distinct patients.id) ignores NULLs, so links whose patient
-          // was filtered out by the search join contribute 0.
+          // was filtered out by the search or archived join contribute 0.
           count: sql<number>`cast(count(distinct ${patients.id}) as integer)`,
         })
         .from(patientTags)
         .leftJoin(patientTagLinks, eq(patientTagLinks.tagId, patientTags.id))
         .leftJoin(
           patients,
-          and(eq(patients.id, patientTagLinks.patientId), searchCondition ?? sql`true`)
+          and(
+            eq(patients.id, patientTagLinks.patientId),
+            searchCondition ?? sql`true`,
+            archivedCondition
+          )
         )
         .groupBy(patientTags.id, patientTags.name)
         .orderBy(asc(patientTags.name)),
@@ -1144,6 +1168,11 @@ patientsApp.post('/:id/archive', async (c) => {
 
   const hasPermission = await checkPermission(c, user.id, MODULES.PATIENTS, ACTIONS.DELETE)
   if (!hasPermission) return c.json({ error: 'Unauthorized' }, 403)
+  // Archiving hides a patient from everyone but an Administrator, so it is theirs by rule, not by who
+  // holds `patients:delete` (Task 8.20-B1, ruling 8). Refused before the patient is read.
+  if (!canSeeArchivedPatients(user)) {
+    return c.json({ error: ARCHIVE_ADMINISTRATOR_ONLY, code: 'ADMINISTRATOR_ONLY' }, 403)
+  }
 
   const id = c.req.param('id')
   try {
@@ -1184,6 +1213,10 @@ patientsApp.post('/:id/unarchive', async (c) => {
 
   const hasPermission = await checkPermission(c, user.id, MODULES.PATIENTS, ACTIONS.DELETE)
   if (!hasPermission) return c.json({ error: 'Unauthorized' }, 403)
+  // Restore is the Administrator's too: only they can see an archived patient to restore (ruling 8).
+  if (!canSeeArchivedPatients(user)) {
+    return c.json({ error: RESTORE_ADMINISTRATOR_ONLY, code: 'ADMINISTRATOR_ONLY' }, 403)
+  }
 
   const id = c.req.param('id')
   try {

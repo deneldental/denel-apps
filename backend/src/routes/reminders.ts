@@ -1,11 +1,12 @@
 import { paymentReminderText } from '@denel/utils'
-import { eq, sql } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
 import { patients, smsMessages } from '../db/schema'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { contactPhoneOf } from '../lib/patient-contact'
+import { visiblePatientsWhere } from '../lib/patient-visibility'
 import {
   isCoolingDown,
   lastPaymentReminderSent,
@@ -85,8 +86,11 @@ remindersApp.post('/payment', async (c) => {
   const db = getDb(process.env.DATABASE_URL!)
 
   try {
+    // This door TEXTS the patient and takes the id from the body, which the archived-patient guard cannot read
+    // (Task 8.20-B2a): an archived patient is found only by an Administrator, and anyone else gets the
+    // answer for a patient that does not exist. The condition rides on the one read the route already makes.
     const patient = await db.query.patients.findFirst({
-      where: eq(patients.id, patientId),
+      where: and(eq(patients.id, patientId), visiblePatientsWhere(user)),
       columns: {
         id: true,
         name: true,

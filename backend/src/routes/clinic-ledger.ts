@@ -16,6 +16,7 @@ import { getDb } from '../db'
 import { expenses, invoices, patientWallets, paymentPlans, payments } from '../db/schema'
 import { logAnalyticsAccess } from '../lib/analytics-audit'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { redactArchivedPatient } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -181,11 +182,14 @@ clinicLedgerApp.get('/outstanding', async (c) => {
   const offset = (page - 1) * limit
 
   const outstandingWhere = sql`status NOT IN ('paid', 'waived') AND (amount - "paidAmount") > 0`
-  const [data, countRows] = await Promise.all([
+  const [rows, countRows] = await Promise.all([
     db.query.invoices.findMany({
       where: outstandingWhere,
       with: {
-        patient: { columns: { id: true, name: true, patientId: true, phone: true } },
+        // `archived` is asked to tell an archived patient from an active one: see below (Task 8.20-B2b).
+        patient: {
+          columns: { id: true, name: true, patientId: true, phone: true, archived: true },
+        },
         plan: { columns: { id: true, type: true } },
       },
       orderBy: [desc(invoices.dueDate)],
@@ -196,6 +200,9 @@ clinicLedgerApp.get('/outstanding', async (c) => {
   ])
 
   const total = countRows[0]?.total ?? 0
+  // The list is money history and keeps every invoice with its patient's name; an ARCHIVED patient shows a
+  // non-administrator its name and code only (Task 8.20-B2b, review M-2).
+  const data = rows.map((row) => ({ ...row, patient: redactArchivedPatient(row.patient, user) }))
   return c.json({ success: true, data, total, limit, page })
 })
 

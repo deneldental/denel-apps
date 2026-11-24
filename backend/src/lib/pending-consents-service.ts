@@ -22,6 +22,7 @@ import { and, eq, gt, inArray, sql } from 'drizzle-orm'
 import type { DB } from '../db'
 import { appointments, consentFormTemplates, patients, signedConsentForms } from '../db/schema'
 import { LIVE_APPOINTMENT_STATUSES } from './appointment-status'
+import { activePatientsOnly } from './patient-visibility'
 
 /**
  * Appointment statuses that count as "upcoming" (a procedure still ahead): every visit still to be seen or
@@ -56,6 +57,13 @@ export interface GetPendingConsentsOptions {
    * for explicit "all outstanding" reporting only.
    */
   upcomingOnly?: boolean
+  /**
+   * Leave archived patients out (Task 8.20-B2b): the list a person reads names patients, and an archived one
+   * is the Administrator's. REQUIRED (Fix round 1, M-2): a caller that forgot it would list every archived
+   * patient, and nothing would say so. The route passes `!canSeeArchivedPatients(user)`; the digest's count
+   * (`countPendingConsents`) states `false` itself.
+   */
+  hideArchivedPatients: boolean
 }
 
 /**
@@ -86,11 +94,13 @@ async function getScopedPatients(
   db: DB,
   opts: GetPendingConsentsOptions
 ): Promise<{ patientId: string; patientName: string; nextAppointmentDate: Date | null }[]> {
+  const visible = opts.hideArchivedPatients ? activePatientsOnly() : undefined
+
   if (opts.patientId) {
     const rows = await db
       .select({ patientId: patients.id, patientName: patients.name })
       .from(patients)
-      .where(eq(patients.id, opts.patientId))
+      .where(and(eq(patients.id, opts.patientId), visible))
     return rows.map((r) => ({ ...r, nextAppointmentDate: null }))
   }
 
@@ -99,6 +109,7 @@ async function getScopedPatients(
     const rows = await db
       .select({ patientId: patients.id, patientName: patients.name })
       .from(patients)
+      .where(visible)
     return rows.map((r) => ({ ...r, nextAppointmentDate: null }))
   }
 
@@ -112,7 +123,11 @@ async function getScopedPatients(
     .from(appointments)
     .innerJoin(patients, eq(patients.id, appointments.patientId))
     .where(
-      and(gt(appointments.date, new Date()), inArray(appointments.status, [...UPCOMING_STATUSES]))
+      and(
+        gt(appointments.date, new Date()),
+        inArray(appointments.status, [...UPCOMING_STATUSES]),
+        visible
+      )
     )
     .groupBy(patients.id, patients.name)
   return rows
@@ -124,7 +139,7 @@ async function getScopedPatients(
  */
 export async function getPendingConsents(
   db: DB,
-  opts: GetPendingConsentsOptions = {}
+  opts: GetPendingConsentsOptions
 ): Promise<PendingConsentPatient[]> {
   const required = await getRequiredTemplates(db)
   if (required.length === 0) return []
@@ -173,8 +188,10 @@ export async function getPendingConsents(
  */
 export async function countPendingConsents(
   db: DB,
-  opts: GetPendingConsentsOptions = {}
+  opts: Omit<GetPendingConsentsOptions, 'hideArchivedPatients'> = {}
 ): Promise<number> {
-  const rows = await getPendingConsents(db, opts)
+  // The digest and the period report count the whole clinic's outstanding forms, archived patients included: a
+  // figure for the clinic, with no names, as it was before the archived rule (Fix round 1, M-2).
+  const rows = await getPendingConsents(db, { ...opts, hideArchivedPatients: false })
   return rows.reduce((sum, r) => sum + r.pending.length, 0)
 }

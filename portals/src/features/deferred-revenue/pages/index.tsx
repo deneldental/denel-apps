@@ -90,13 +90,14 @@ export default function DeferredRevenuePage() {
         notes: string | null
       }
     }) => recognizeRevenue(invoiceLineId, payload),
-    onSuccess: (res) => {
+    onSuccess: (res, variables) => {
       if (!res.success) {
         toast.error(res.error ?? 'Failed to recognize')
         return
       }
+      // The amount that was SENT (cents), not whatever the box holds by the time the answer arrives.
       toast.success(
-        `Recognised ${formatCurrency(Number(amount))} — JE ${res.data?.journalEntry.entryNumber ?? ''}`
+        `Recognised ${formatCurrency(variables.payload.amount)} — JE ${res.data?.journalEntry.entryNumber ?? ''}`
       )
       setTarget(null)
       queryClient.invalidateQueries({ queryKey: queryKeys.deferredRevenue.all })

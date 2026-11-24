@@ -53,12 +53,9 @@ vi.mock('../../src/lib/google-calendar', () => ({
 }))
 
 import { getDb } from '../../src/db'
+import { DOCTOR_LOGIN_COLUMNS, DOCTOR_SPECIALIST_COLUMNS } from '../../src/lib/appointment-doctor'
 import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
-import {
-  APPOINTMENT_DOCTOR_SPECIALIST_COLUMNS,
-  APPOINTMENT_DOCTOR_USER_COLUMNS,
-  appointmentsApp,
-} from '../../src/routes/appointments'
+import { appointmentsApp } from '../../src/routes/appointments'
 
 // ── Fake DB ───────────────────────────────────────────────────────────────────
 
@@ -144,11 +141,11 @@ const SECRET_NAMES = [
 
 describe('the doctor columns of the appointment reads', () => {
   it('the lists are exactly what the screens read, and no sensitive column is on them', () => {
-    expect(APPOINTMENT_DOCTOR_USER_COLUMNS).toEqual({ id: true, name: true })
-    expect(APPOINTMENT_DOCTOR_SPECIALIST_COLUMNS).toEqual({ name: true })
+    expect(DOCTOR_LOGIN_COLUMNS).toEqual({ id: true, name: true })
+    expect(DOCTOR_SPECIALIST_COLUMNS).toEqual({ name: true })
     for (const column of SECRET_NAMES) {
-      expect(APPOINTMENT_DOCTOR_USER_COLUMNS, column).not.toHaveProperty(column)
-      expect(APPOINTMENT_DOCTOR_SPECIALIST_COLUMNS, column).not.toHaveProperty(column)
+      expect(DOCTOR_LOGIN_COLUMNS, column).not.toHaveProperty(column)
+      expect(DOCTOR_SPECIALIST_COLUMNS, column).not.toHaveProperty(column)
     }
   })
 

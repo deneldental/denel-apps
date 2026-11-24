@@ -190,4 +190,25 @@ describe.skipIf(noDb)('the Overview birthday alerts [final-fix V-11]', () => {
       expect(listed).not.toContain(outside)
     })
   })
+
+  // Task 8.20-B2a: an alert is a to-do prompt, so an ARCHIVED patient's birthday is left out for everyone, the
+  // administrator (whom `signIn` makes here) included. The same two patients, one archived: the real
+  // birthday of the active one is listed, so the other's absence is the archived flag and not the window.
+  it('an archived patient with a real birthday in the window is left out, for the administrator too', async () => {
+    await inSandbox(async (tx, userId) => {
+      signIn(userId)
+      const active = await bornOn(tx, 'active', 1992, 6, 12)
+      const archived = await bornOn(tx, 'archived', 1992, 6, 12)
+      await tx
+        .update(patients)
+        .set({ archived: true, archivedAt: new Date(), archivedBy: userId })
+        .where(eq(patients.id, archived))
+
+      // 10 June 2026, noon UTC: the window is 06-10 .. 06-17.
+      const listed = await birthdaysAt('2026-06-10T12:00:00Z')
+
+      expect(listed).toContain(active)
+      expect(listed).not.toContain(archived)
+    })
+  })
 })

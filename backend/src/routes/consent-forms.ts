@@ -3,13 +3,14 @@
  * Template CRUD + patient signatures with content snapshot.
  */
 
-import { asc, desc, eq } from 'drizzle-orm'
+import { and, asc, desc, eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { getDb } from '../db'
 import { consentFormTemplates, patients, signedConsentForms } from '../db/schema'
 import { createAuditLog } from '../lib/audit'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { canSeeArchivedPatients, patientVisibleSql } from '../lib/patient-visibility'
 import { getPendingConsents } from '../lib/pending-consents-service'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
@@ -154,6 +155,8 @@ consentFormsApp.get('/signed', async (c) => {
     .from(signedConsentForms)
     .leftJoin(patients, eq(patients.id, signedConsentForms.patientId))
     .leftJoin(consentFormTemplates, eq(consentFormTemplates.id, signedConsentForms.templateId))
+    // An archived patient's signed forms are the Administrator's (Task 8.20-B2b).
+    .where(patientVisibleSql(signedConsentForms.patientId, user))
     .orderBy(desc(signedConsentForms.signedAt))
   return c.json({ success: true, data: rows })
 })
@@ -211,6 +214,8 @@ consentFormsApp.get('/pending', async (c) => {
   const data = await getPendingConsents(db, {
     patientId: parsed.data.patientId,
     upcomingOnly: parsed.data.upcomingOnly,
+    // "Consent due" names patients: an archived one is the Administrator's (Task 8.20-B2b).
+    hideArchivedPatients: !canSeeArchivedPatients(user),
   })
   const totalPending = data.reduce((sum, r) => sum + r.pending.length, 0)
   return c.json({ success: true, data, totalPending })
@@ -227,7 +232,12 @@ consentFormsApp.get('/signed/:id', async (c) => {
   const [row] = await db
     .select()
     .from(signedConsentForms)
-    .where(eq(signedConsentForms.id, c.req.param('id')))
+    .where(
+      and(
+        eq(signedConsentForms.id, c.req.param('id')),
+        patientVisibleSql(signedConsentForms.patientId, user)
+      )
+    )
     .limit(1)
   if (!row) return c.json({ error: 'Not found' }, 404)
   return c.json({ success: true, data: row })

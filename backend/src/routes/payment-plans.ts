@@ -23,6 +23,7 @@ import {
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { contactPhoneOf } from '../lib/patient-contact'
+import { patientVisibleSql, redactArchivedPatient } from '../lib/patient-visibility'
 import { getPlanDetail, postedPaidByPlan } from '../lib/payment-plan-detail'
 import {
   type CreatePlanInput,
@@ -164,10 +165,18 @@ paymentPlansApp.get('/', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
   try {
-    const data = await db.query.paymentPlans.findMany({
-      with: { patient: { columns: { id: true, name: true, phone: true, patientId: true } } },
+    const rows = await db.query.paymentPlans.findMany({
+      // `archived` is asked to tell an archived patient from an active one: see below (Task 8.20-B2b).
+      with: {
+        patient: {
+          columns: { id: true, name: true, phone: true, patientId: true, archived: true },
+        },
+      },
       orderBy: [desc(paymentPlans.createdAt)],
     })
+    // Plans are money history and keep their patient's name; an ARCHIVED patient shows a non-administrator its
+    // name and code only (Task 8.20-B2b, review M-2).
+    const data = rows.map((row) => ({ ...row, patient: redactArchivedPatient(row.patient, user) }))
     return c.json({ success: true, data })
   } catch (_error: unknown) {
     return c.json({ error: 'Failed' }, 500)
@@ -698,19 +707,39 @@ paymentPlansApp.delete('/:id', async (c) => {
 // GET /api/payment-plans/overdue — overdue AND outstanding plans (the dashboard card and the
 // reminders page want both). `?status=overdue` or `?status=outstanding` narrows it: the Payments
 // page's two tabs used to receive this same list.
+//
+// With no `status` this is a TO-DO list (the Overview's "Overdue payments" card and the Reminders page, each
+// with a button that texts the patient), so it leaves an ARCHIVED patient's plans out for a non-administrator
+// (Task 8.20-B2a). The Payments page's own lists (`?status=` and `/outstanding`) are money history, kept with
+// the patient's name so the books reconcile (the controller's ruling), and show every plan.
 paymentPlansApp.get('/overdue', async (c) => {
   const status = c.req.query('status')
   if (status !== undefined && status !== 'overdue' && status !== 'outstanding') {
     return c.json({ error: 'status must be overdue or outstanding' }, 400)
   }
-  return listPlansByStatus(c, status ? [status] : ['overdue', 'outstanding'])
+  return listPlansByStatus(c, status ? [status] : ['overdue', 'outstanding'], {
+    hideArchivedPatients: status === undefined,
+  })
 })
 
 // GET /api/payment-plans/outstanding — the plans marked outstanding (the Payments page's second
 // tab, and the reports app, which already asks for this path).
-paymentPlansApp.get('/outstanding', (c) => listPlansByStatus(c, ['outstanding']))
+// Money history: every plan, so the books reconcile (an archived patient is cut down to name and code below).
+paymentPlansApp.get('/outstanding', (c) =>
+  listPlansByStatus(c, ['outstanding'], { hideArchivedPatients: false })
+)
 
-async function listPlansByStatus(c: Context<HonoEnv>, statuses: readonly string[]) {
+async function listPlansByStatus(
+  c: Context<HonoEnv>,
+  statuses: readonly string[],
+  options: {
+    /**
+     * Leave the plans of an archived patient out for anyone but an Administrator (the to-do cards). REQUIRED (Fix
+     * round 1, M-2): a caller that forgot it would list every archived patient's plans, and nothing would say so.
+     */
+    hideArchivedPatients: boolean
+  }
+) {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
 
@@ -720,7 +749,10 @@ async function listPlansByStatus(c: Context<HonoEnv>, statuses: readonly string[
   const db = getDb(process.env.DATABASE_URL!)
   try {
     const plans = await db.query.paymentPlans.findMany({
-      where: inArray(paymentPlans.status, [...statuses]),
+      where: and(
+        inArray(paymentPlans.status, [...statuses]),
+        options.hideArchivedPatients ? patientVisibleSql(paymentPlans.patientId, user) : undefined
+      ),
       with: {
         patient: {
           columns: {
@@ -733,6 +765,8 @@ async function listPlansByStatus(c: Context<HonoEnv>, statuses: readonly string[
             // addressed to a child's guardian by name (Task 8.9).
             guardianName: true,
             guardianPhone: true,
+            // To tell an archived patient from an active one: see below (Task 8.20-B2b).
+            archived: true,
           },
         },
         payments: { columns: { amount: true, status: true } },
@@ -743,8 +777,11 @@ async function listPlansByStatus(c: Context<HonoEnv>, statuses: readonly string[
     // What counts as paid is the POSTED allocations to the plan's invoices; a draft, a reversed
     // payment, or a payment nobody tagged to the plan must not move the figure.
     const paid = await postedPaidByPlan(db, plans)
+    // Money rows keep the patient's name: an ARCHIVED patient shows a non-administrator its name and code only
+    // (Task 8.20-B2b, review M-2).
     const data = plans.map((plan) => ({
       ...plan,
+      patient: redactArchivedPatient(plan.patient, user),
       overdueAmount: computeOverdueAmount(plan, paid.get(plan.id) ?? 0),
     }))
 
@@ -1061,7 +1098,12 @@ paymentPlansApp.get('/:id', async (c) => {
   try {
     const data = await getPlanDetail(db, id)
     if (!data) return c.json({ error: 'Payment plan not found' }, 404)
-    return c.json({ success: true, data })
+    // A plan is a money row and keeps its patient's name; an ARCHIVED patient shows a non-administrator its
+    // name and code only (Task 8.20-B2b, review M-2).
+    return c.json({
+      success: true,
+      data: { ...data, patient: redactArchivedPatient(data.patient, user) },
+    })
   } catch (err) {
     logError(err, { context: 'getPlanDetail', planId: id })
     return c.json({ error: 'Failed to load payment plan' }, 500)

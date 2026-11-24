@@ -175,7 +175,7 @@ export function ReceptionistDashboardContent({
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{stats.totalPatients}</div>
-            <p className="text-xs text-muted-foreground">All registered patients</p>
+            <p className="text-xs text-muted-foreground">Active patients</p>
           </CardContent>
         </Card>
 

@@ -3,6 +3,7 @@ import { FlaskConical, PackagePlus, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { useTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
+import { dailyReportHasWork, type ReportProduct } from '@/features/reports/lib/daily-report-work'
 import { getAppointments } from '@/lib/actions/appointments'
 import { getExpenses } from '@/lib/actions/expenses'
 import {
@@ -57,6 +58,7 @@ export function DailyReportForm({
   onSubmit,
   isSubmitting = false,
   isAdmin = false,
+  onDirtyChange,
 }: {
   submittedBy: string
   onSubmit?: (payload: {
@@ -83,6 +85,12 @@ export function DailyReportForm({
   isSubmitting?: boolean
   /** When true, allows submitting a report for a past date with an adminNote. */
   isAdmin?: boolean
+  /**
+   * Told, on mount and whenever it changes, whether the person has put anything in that leaving would
+   * lose: what they typed or chose, not what the form starts as (`dailyReportHasWork`). The sheet asks
+   * "Discard unsaved changes?" from it.
+   */
+  onDirtyChange?: (hasWork: boolean) => void
 }) {
   const [selectedDate, setSelectedDate] = useState(localDateISO())
   const [adminNote, setAdminNote] = useState('')
@@ -234,6 +242,8 @@ export function DailyReportForm({
   )
   const todaySalesCart = useTodaySalesCart()
   const [additionalNote, setAdditionalNote] = useState('')
+  // What the form itself put in `selectedProducts` from the sales cart: where it starts, not the person's work.
+  const [preloadedProducts, setPreloadedProducts] = useState<ReportProduct[]>([])
 
   // Pre-fill productsSold from the on-device today-sales cart whenever the
   // report's date is today. Cart entries take precedence over manual selections
@@ -242,6 +252,9 @@ export function DailyReportForm({
   useEffect(() => {
     if (selectedDate !== todaySalesCart.date) return
     if (todaySalesCart.items.length === 0) return
+    setPreloadedProducts(
+      todaySalesCart.items.map((item) => ({ id: item.productId, quantity: item.quantity }))
+    )
     setSelectedProducts((prev) => {
       const byId = new Map(prev.map((p) => [p.id, p.quantity]))
       for (const item of todaySalesCart.items) {
@@ -256,6 +269,23 @@ export function DailyReportForm({
     const today = localDateISO()
     return selectedDate < today
   }, [selectedDate])
+
+  // Whether the person has put anything in that leaving would lose (P2-147): the sheet asks "Discard
+  // unsaved changes?" only then. The day, the figures read from the server, the products the cart put in
+  // and the rows saved by their own calls (restocks, a lab bill's Record) are not work. The late-report
+  // reason is work only while its box is drawn and its text would be sent (a past day, an administrator).
+  const hasWork = dailyReportHasWork({
+    adminNote,
+    reasonBoxShown: isMissedReport && isAdmin,
+    additionalNote,
+    balances,
+    selectedInventory,
+    selectedProducts,
+    preloadedProducts,
+  })
+  useEffect(() => {
+    onDirtyChange?.(hasWork)
+  }, [hasWork, onDirtyChange])
 
   function handleRemoveRestock(id: string) {
     removeRestockMutation.mutate(id)
@@ -527,7 +557,10 @@ export function DailyReportForm({
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-xl font-semibold">Total payment received</h2>
-          <span className="text-sm font-semibold text-green-600">
+          <span
+            className="text-sm font-semibold text-green-600"
+            data-testid="total-payments-received"
+          >
             {dailyPayments ? formatCurrency(dailyPayments.totalPayments) : '—'}
           </span>
         </div>
@@ -730,7 +763,7 @@ export function DailyReportForm({
       {/* Lab bills to pay — a list, never a gate: a lab case's cost is booked when it is ordered, so the
           report does not wait for the lab to be paid. */}
       {canReadLabs && (
-        <div className="space-y-3">
+        <div className="space-y-3" data-testid="lab-bills-section">
           <div className="flex items-center justify-between">
             <h2 className="text-xl font-semibold flex items-center gap-2">
               <FlaskConical className="h-5 w-5" />

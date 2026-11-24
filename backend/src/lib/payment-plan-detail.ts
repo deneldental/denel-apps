@@ -90,6 +90,9 @@ export async function getPlanDetail(db: DB, planId: string) {
           patientId: true,
           isChild: true,
           guardianPhone: true,
+          // Read so the route can cut an ARCHIVED patient down to its name and code for anyone but an
+          // Administrator (Task 8.20-B2b, review M-2).
+          archived: true,
         },
       },
     },

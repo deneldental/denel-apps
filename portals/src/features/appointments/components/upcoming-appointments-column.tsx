@@ -14,6 +14,7 @@ import {
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { actionsFor } from '@/features/appointments/appointment-actions'
+import { blockDoctorName } from '@/features/appointments/block-doctor'
 import { AddAppointmentSheet } from '@/features/appointments/components/add-appointment-sheet'
 import { AddWalkInSheet } from '@/features/appointments/components/add-walk-in-sheet'
 import {
@@ -86,7 +87,8 @@ type UnavailabilityLike = {
   startTime: Date | string
   endTime: Date | string
   reason?: string | null
-  doctor?: { user?: { name?: string } }
+  /** The block's doctor as the list answers it: `user` is built for every sort of doctor, and may be null (P2-151). */
+  doctor?: { user?: { name?: string | null } | null } | null
   [key: string]: unknown
 }
 
@@ -865,7 +867,7 @@ function BlockedList({
               onClick={() => onUnavailabilityClick?.(u)}
               className="w-full text-left px-3 py-2.5 border-b last:border-b-0 border-border/40 hover:bg-muted/50 rounded-md transition-colors"
             >
-              <p className="text-sm font-semibold truncate">{u.doctor?.user?.name ?? 'Doctor'}</p>
+              <p className="text-sm font-semibold truncate">{blockDoctorName(u) ?? 'Doctor'}</p>
               <p className="text-[11px] text-muted-foreground">
                 {format(start, 'MMM d')} · {format(start, 'h:mm a')} – {format(end, 'h:mm a')}
               </p>

@@ -66,6 +66,10 @@ describe('the patient on each plan of the overdue and outstanding lists (Task 8.
     isChild: true,
     guardianName: true,
     guardianPhone: true,
+    // Asked to tell an archived patient from an active one: the Payments page's lists keep every plan (money
+    // history), and an archived patient on them is cut down to its name and code for anyone but an Administrator
+    // (Task 8.20-B2b; tests/routes/archived-patient-money-redaction.test.ts). Never sent beyond that.
+    archived: true,
   }
 
   it('GET /overdue names the guardian along with the child flag and the guardian number', async () => {

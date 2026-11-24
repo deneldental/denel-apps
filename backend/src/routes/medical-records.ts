@@ -14,6 +14,7 @@ import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { resolveDoctorIdForUser } from '../lib/doctor-identity'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import {
   completePendingMedicalRecords,
   ensurePendingMedicalRecord,
@@ -93,13 +94,17 @@ medicalRecordsApp.get('/', async (c) => {
     )
     const offset = (page - 1) * limit
 
+    // An archived patient's records are the Administrator's (Task 8.20-B2a); the total counts what is listed.
+    const visible = patientVisibleSql(medicalRecords.patientId, user)
+
     const [data, countRows] = await Promise.all([
       db.query.medicalRecords.findMany({
+        where: visible,
         with: { patient: true, doctor: { with: { user: true } } },
         limit,
         offset,
       }),
-      db.select({ total: count() }).from(medicalRecords),
+      db.select({ total: count() }).from(medicalRecords).where(visible),
     ])
 
     const total = countRows[0]?.total ?? 0
@@ -238,13 +243,13 @@ medicalRecordsApp.get('/pending', async (c) => {
       targetDoctorId = (await resolveDoctorIdForUser(db, user.id)) ?? undefined
     }
 
+    // A note to write for an archived patient is the Administrator's to see (Task 8.20-B2a).
     const data = await db.query.pendingMedicalRecords.findMany({
-      where: targetDoctorId
-        ? and(
-            eq(pendingMedicalRecords.status, 'pending'),
-            eq(pendingMedicalRecords.doctorId, targetDoctorId)
-          )
-        : eq(pendingMedicalRecords.status, 'pending'),
+      where: and(
+        eq(pendingMedicalRecords.status, 'pending'),
+        targetDoctorId ? eq(pendingMedicalRecords.doctorId, targetDoctorId) : undefined,
+        patientVisibleSql(pendingMedicalRecords.patientId, user)
+      ),
       with: { patient: true, doctor: { with: { user: true } }, appointment: true },
       orderBy: [desc(pendingMedicalRecords.checkedInAt)],
     })
@@ -291,8 +296,10 @@ medicalRecordsApp.get('/:id', async (c) => {
   const db = getDb(process.env.DATABASE_URL!)
   const id = c.req.param('id')
   try {
+    // A record of an archived patient is the Administrator's: for anyone else the 404 of a record that does
+    // not exist (Task 8.20-B2b).
     const record = await db.query.medicalRecords.findFirst({
-      where: eq(medicalRecords.id, id),
+      where: and(eq(medicalRecords.id, id), patientVisibleSql(medicalRecords.patientId, user)),
       with: { patient: true, doctor: { with: { user: true } } },
     })
 
@@ -380,7 +387,7 @@ medicalRecordsApp.patch('/:id', async (c) => {
 
     // BEFORE snapshot for diff
     const before = await db.query.medicalRecords.findFirst({
-      where: eq(medicalRecords.id, id),
+      where: and(eq(medicalRecords.id, id), patientVisibleSql(medicalRecords.patientId, user)),
       with: { patient: true },
     })
     if (!before) return c.json({ error: 'Record not found' }, 404)
@@ -432,7 +439,7 @@ medicalRecordsApp.delete('/:id', async (c) => {
     c.set('skipAudit', true)
 
     const record = await db.query.medicalRecords.findFirst({
-      where: eq(medicalRecords.id, id),
+      where: and(eq(medicalRecords.id, id), patientVisibleSql(medicalRecords.patientId, user)),
       with: { patient: true },
     })
     if (!record) return c.json({ error: 'Record not found' }, 404)

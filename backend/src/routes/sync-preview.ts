@@ -3,6 +3,7 @@ import { Hono } from 'hono'
 import { getDb } from '../db'
 import { expenses, medicalRecords, patients, payments } from '../db/schema'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql, visiblePatientsWhere } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -36,7 +37,8 @@ syncPreviewApp.get('/medical-records', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
   try {
-    // 1. Fetch all medical records joined with patients — single query
+    // 1. Fetch all medical records joined with patients — single query. An archived patient is the Administrator's
+    // alone (Task 8.20-B2b, Fix round 1 I-2): this list names every patient, so it leaves them out for anyone else.
     const records = await db
       .select({
         id: medicalRecords.id,
@@ -47,6 +49,7 @@ syncPreviewApp.get('/medical-records', async (c) => {
       })
       .from(medicalRecords)
       .innerJoin(patients, eq(medicalRecords.patientId, patients.id))
+      .where(patientVisibleSql(medicalRecords.patientId, user))
       .orderBy(medicalRecords.date)
 
     if (records.length === 0) {
@@ -140,8 +143,12 @@ syncPreviewApp.get('/:recordId', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
   try {
+    // A record of an archived patient is not found for anyone but an Administrator: the route's own 404.
     const record = await db.query.medicalRecords.findFirst({
-      where: eq(medicalRecords.id, recordId),
+      where: and(
+        eq(medicalRecords.id, recordId),
+        patientVisibleSql(medicalRecords.patientId, user)
+      ),
     })
     if (!record) return c.json({ error: 'Not found' }, 404)
 
@@ -149,7 +156,7 @@ syncPreviewApp.get('/:recordId', async (c) => {
 
     if (syncOptions.patients) {
       const patient = await db.query.patients.findFirst({
-        where: eq(patients.id, record.patientId),
+        where: and(eq(patients.id, record.patientId), visiblePatientsWhere(user)),
       })
       if (patient)
         preview.dataToSync.push({

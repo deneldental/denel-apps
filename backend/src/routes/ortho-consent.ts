@@ -8,6 +8,7 @@ import { generateFileName } from '../lib/file-naming'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { hasOrthoTag, patientIsOrtho } from '../lib/patient-tags-query'
+import { visiblePatientsWhere } from '../lib/patient-visibility'
 import { processUploadedConsentForm, validateConsentFormUpload } from '../lib/pdf-utils'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { uploadToCategory } from '../lib/storage-router'
@@ -27,6 +28,8 @@ orthoConsentApp.get('/', async (c) => {
   const db = getDb(process.env.DATABASE_URL!)
 
   try {
+    // An archived patient is the Administrator's, here as everywhere a patient is listed (Task 8.20-B2b).
+    const visible = visiblePatientsWhere(user)
     const whereConditions = searchTerm
       ? and(
           hasOrthoTag(patients.id),
@@ -34,9 +37,10 @@ orthoConsentApp.get('/', async (c) => {
             ilike(patients.name, `%${searchTerm}%`),
             ilike(patients.patientId, `%${searchTerm}%`),
             ilike(patients.phone, `%${searchTerm}%`)
-          )
+          ),
+          visible
         )
-      : hasOrthoTag(patients.id)
+      : and(hasOrthoTag(patients.id), visible)
 
     const results = await db
       .select({

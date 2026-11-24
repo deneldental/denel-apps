@@ -1,5 +1,5 @@
 import { isBookingTimePast } from '@denel/utils'
-import { asc, desc, eq, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { getDb } from '../db'
 import { appointments, appointmentTypes, patients, websiteBookings } from '../db/schema'
@@ -10,6 +10,7 @@ import { checkDoctorAvailable } from '../lib/doctor-availability'
 import { enrichAppointment, syncAppointmentCreated } from '../lib/google-calendar'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { createRateLimiter, requireClientIp } from '../lib/rate-limiter'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
@@ -68,7 +69,13 @@ websiteBookingsApp.get('/', async (c) => {
     return c.json({ error: 'Unauthorized' }, 403)
 
   const db = getDb(process.env.DATABASE_URL!)
-  const data = await db.select().from(websiteBookings).orderBy(desc(websiteBookings.createdAt))
+  // A request an ARCHIVED patient made through the patient app is the Administrator's; a visitor's booking
+  // has no patient (a NULL id) and stays (Task 8.20-B2b).
+  const data = await db
+    .select()
+    .from(websiteBookings)
+    .where(patientVisibleSql(websiteBookings.patientId, user))
+    .orderBy(desc(websiteBookings.createdAt))
 
   return c.json({ success: true, data })
 })
@@ -252,8 +259,12 @@ websiteBookingsApp.post('/:id/convert-to-appointment', async (c) => {
     notes?: string
   }
 
+  // A booking linked to an archived patient (a patient-app request) is the Administrator's: for anyone else
+  // the 404 of a booking that does not exist, so it cannot be turned into a visit (Task 8.20-B2b). A patient
+  // id typed into the BODY stays a known limit (a body is not read by the guard, and this route reads no
+  // patient to hang the condition on).
   const booking = await db.query.websiteBookings.findFirst({
-    where: eq(websiteBookings.id, id),
+    where: and(eq(websiteBookings.id, id), patientVisibleSql(websiteBookings.patientId, user)),
   })
   if (!booking) return c.json({ error: 'Booking not found' }, 404)
 

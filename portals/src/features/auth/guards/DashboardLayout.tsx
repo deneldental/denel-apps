@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, ShieldX } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
@@ -30,6 +31,7 @@ type AccessState = 'checking' | 'ready' | 'no-portal-access' | 'load-failed'
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const location = useLocation()
   const { isLoading, startLoading, stopLoading } = useLoading()
   const [userWithRole, setUserWithRole] = useState<any>(null)
@@ -101,6 +103,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   const signOut = async () => {
     await authClient.signOut().catch(() => {})
+    // This navigates instead of reloading, so the cache would carry what this person read (an archived record
+    // an administrator had open) to whoever signs in on the tab next.
+    queryClient.clear()
     navigate('/auth/login', { replace: true })
   }
 

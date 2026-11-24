@@ -14,7 +14,7 @@
  *
  * The sheet is real. The network is stubbed; `react-odontogram` is a stand-in.
  */
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installRadixPolyfills } from './_service-lines-kit'
 import { renderWithRouter } from './_test-utils'
@@ -57,12 +57,25 @@ const INVENTORY = [
   { id: 'item-1', name: 'Paracetamol 500mg', sku: 'PARA-500', stockQuantity: 50, unit: 'tab' },
 ]
 
+// The Settings lookup the Frequency box offers, in the order the owner's clinic saw it ("Twice daily"
+// first: the form used to SHOW the first choice as if it had been picked).
+const FREQUENCIES = [
+  { id: 'f-bd', name: 'BD', displayName: 'Twice daily' },
+  { id: 'f-od', name: 'OD', displayName: 'Once daily' },
+  { id: 'f-prn', name: 'PRN', displayName: 'As needed' },
+]
+
 beforeAll(installRadixPolyfills)
 beforeEach(() => {
   vi.mocked(getItems).mockResolvedValue({ success: true, data: INVENTORY } as never)
   vi.mocked(api.get).mockImplementation((async (path: string) => ({
     success: true,
-    data: path.startsWith('/api/lookups/') ? [] : null,
+    data:
+      path === '/api/lookups/drug-frequencies'
+        ? FREQUENCIES
+        : path.startsWith('/api/lookups/')
+          ? []
+          : null,
   })) as never)
   vi.mocked(api.post).mockImplementation((async (_path: string, body: Record<string, unknown>) => ({
     success: true,
@@ -106,6 +119,13 @@ const typeDrug = (name: string, n = 0) => fireEvent.change(drugBox(n), { target:
 const typeQuantity = (value: string, n = 0) =>
   fireEvent.change(quantityBox(n), { target: { value } })
 const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save stage' }))
+/** The Frequency box of drug `n`: a select, named by its label. */
+const frequencyBox = (n = 0) => screen.getAllByLabelText('Frequency')[n]
+/** Open the Frequency box of drug `n` and choose one of the lookup's choices. */
+async function chooseFrequency(option = 'Twice daily', n = 0) {
+  fireEvent.click(frequencyBox(n))
+  fireEvent.click(await screen.findByRole('option', { name: option }))
+}
 
 /** The `medications` list the form posted for the stage. */
 function posted() {
@@ -128,6 +148,7 @@ describe('the Quantity box', () => {
     expect(quantityBox().value).toBe('')
 
     typeQuantity('21')
+    await chooseFrequency()
     save()
 
     await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
@@ -142,6 +163,7 @@ describe('the Quantity box', () => {
   it('saving is refused while a free-text drug has no quantity', async () => {
     await openPrescriptionForm()
     typeDrug('Amoxicillin 500mg')
+    await chooseFrequency()
 
     save()
 
@@ -162,6 +184,7 @@ describe('the Quantity box', () => {
   it('refuses a quantity of 0 or less, as it refuses none', async () => {
     await openPrescriptionForm()
     typeDrug('Amoxicillin 500mg')
+    await chooseFrequency()
 
     for (const bad of ['0', '-3']) {
       typeQuantity(bad)
@@ -180,6 +203,7 @@ describe('the Quantity box', () => {
   it('refuses a quantity that is not a whole number, with the same sentence, and takes a whole one', async () => {
     await openPrescriptionForm()
     typeDrug('Amoxicillin 500mg')
+    await chooseFrequency()
 
     for (const bad of ['2.5', '0.5', '1.2']) {
       typeQuantity(bad)
@@ -209,9 +233,11 @@ describe('the Quantity box', () => {
     await openPrescriptionForm()
     typeDrug('Amoxicillin 500mg')
     typeQuantity('21')
+    await chooseFrequency()
     fireEvent.click(screen.getByRole('button', { name: '+ Add Prescription' }))
     await waitFor(() => expect(screen.getAllByLabelText('Quantity to dispense')).toHaveLength(2))
     typeDrug('Ibuprofen 400mg', 1)
+    await chooseFrequency('Once daily', 1)
 
     // The new row starts empty too.
     expect(quantityBox(1).value).toBe('')
@@ -232,6 +258,7 @@ describe('the Quantity box', () => {
     await openPrescriptionForm()
     typeDrug('Amoxicillin 500mg')
     typeQuantity('21')
+    await chooseFrequency()
     fireEvent.click(screen.getByRole('button', { name: '+ Add Prescription' }))
     await waitFor(() => expect(screen.getAllByLabelText('Quantity to dispense')).toHaveLength(2))
 
@@ -264,6 +291,7 @@ describe('a drug from the inventory', () => {
 
     expect(quantityBox()).toBeEnabled()
     expect(quantityBox().value).toBe('1')
+    await chooseFrequency()
     save()
     await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
     expect(posted()[0]).toMatchObject({
@@ -278,6 +306,7 @@ describe('a drug from the inventory', () => {
     await pickParacetamol()
 
     typeQuantity('12')
+    await chooseFrequency()
     save()
 
     await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
@@ -298,6 +327,7 @@ describe('a drug from the inventory', () => {
     await openPrescriptionForm()
     await pickParacetamol()
     expect(quantityBox().value).toBe('1')
+    await chooseFrequency()
 
     typeDrug('Paracetamol 500mg caps')
 
@@ -359,6 +389,273 @@ describe('editing a prescription saved before', () => {
 
     await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
     expect(toast.error).not.toHaveBeenCalled()
+  })
+})
+
+// Task 8.20-C (P2-156) — the Frequency box read "Twice daily" from the start (the first choice of the
+// lookup, drawn as if it were picked), but the drug was saved with `frequency: ""` unless the doctor opened
+// the box and chose: the card and the printed paper then carried no Frequency line. The form must not
+// show a choice it does not hold. The box starts EMPTY ("Select how often") and, like the Quantity beside
+// it, a save with none is refused by drug name. "As needed" is a choice like any other.
+describe('the Frequency box', () => {
+  const PLACEHOLDER = 'Select how often'
+
+  it('starts empty: it says so and shows no choice as if it had been picked', async () => {
+    await openPrescriptionForm()
+    typeDrug('Amoxicillin 500mg')
+
+    expect(frequencyBox()).toHaveTextContent(PLACEHOLDER)
+    for (const choice of ['Twice daily', 'Once daily', 'As needed']) {
+      expect(frequencyBox()).not.toHaveTextContent(choice)
+    }
+  })
+
+  it('refuses a save with no frequency by drug name, then saves what was chosen', async () => {
+    await openPrescriptionForm()
+    typeDrug('Amoxicillin 500mg')
+    typeQuantity('21')
+
+    save()
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('Choose how often to take Amoxicillin 500mg')
+    )
+    expect(api.post).not.toHaveBeenCalled()
+
+    // Once it is chosen, the same save goes through, and the stage holds exactly what the box shows.
+    await chooseFrequency('Twice daily')
+    expect(frequencyBox()).toHaveTextContent('Twice daily')
+    save()
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
+    expect(posted()[0]).toMatchObject({
+      medication: 'Amoxicillin 500mg',
+      frequency: 'Twice daily',
+      quantity: 21,
+    })
+  })
+
+  it('"As needed" is a choice like any other: shown, and saved as chosen', async () => {
+    await openPrescriptionForm()
+    typeDrug('Chlorhexidine rinse')
+    typeQuantity('1')
+
+    await chooseFrequency('As needed')
+
+    expect(frequencyBox()).toHaveTextContent('As needed')
+    save()
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
+    expect(posted()[0].frequency).toBe('As needed')
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('asks drug by drug and names the one with no frequency', async () => {
+    await openPrescriptionForm()
+    typeDrug('Amoxicillin 500mg')
+    typeQuantity('21')
+    await chooseFrequency('Twice daily')
+    fireEvent.click(screen.getByRole('button', { name: '+ Add Prescription' }))
+    await waitFor(() => expect(screen.getAllByLabelText('Frequency')).toHaveLength(2))
+    typeDrug('Ibuprofen 400mg', 1)
+    typeQuantity('10', 1)
+
+    // The new row starts empty too, and the first row keeps its own choice.
+    expect(frequencyBox(1)).toHaveTextContent(PLACEHOLDER)
+    expect(frequencyBox(0)).toHaveTextContent('Twice daily')
+    save()
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('Choose how often to take Ibuprofen 400mg')
+    )
+    expect(api.post).not.toHaveBeenCalled()
+
+    await chooseFrequency('Once daily', 1)
+    save()
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
+    expect(posted().map((d) => d.frequency)).toEqual(['Twice daily', 'Once daily'])
+  })
+
+  it('asks first about the box that comes first in the form, the frequency, when both are missing', async () => {
+    await openPrescriptionForm()
+    typeDrug('Amoxicillin 500mg')
+
+    save()
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('Choose how often to take Amoxicillin 500mg')
+    )
+    expect(toast.error).not.toHaveBeenCalledWith(
+      'Enter the quantity to dispense for Amoxicillin 500mg'
+    )
+  })
+
+  it('a drug picked from the inventory starts with no frequency too: nothing in the item supplies one', async () => {
+    await openPrescriptionForm()
+    fireEvent.focus(drugBox())
+    fireEvent.click(await screen.findByRole('button', { name: /Paracetamol 500mg/ }))
+
+    expect(frequencyBox()).toHaveTextContent(PLACEHOLDER)
+    save()
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('Choose how often to take Paracetamol 500mg')
+    )
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('does not ask a row with no drug name for a frequency: it is not a drug', async () => {
+    await openPrescriptionForm()
+    typeDrug('Amoxicillin 500mg')
+    typeQuantity('21')
+    await chooseFrequency('Twice daily')
+    fireEvent.click(screen.getByRole('button', { name: '+ Add Prescription' }))
+    await waitFor(() => expect(screen.getAllByLabelText('Frequency')).toHaveLength(2))
+
+    save()
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  describe('on the Edit sheet', () => {
+    // `null` is what data written elsewhere (an import, an API client) can hold: the form itself writes text.
+    const stored = (frequency: string | null): CaseStage => ({
+      id: 'stage-1',
+      caseId: 'case-1',
+      stageType: 'prescription',
+      visitDate: '2026-11-10',
+      planItemId: null,
+      createdAt: '2026-11-10T09:05:00.000Z',
+      createdBy: { id: 'u-1', name: 'Dr Mensah' },
+      data: {
+        medications: [
+          {
+            medication: 'Walk test syrup',
+            inventoryItemId: null,
+            dosage: '10mg',
+            frequency,
+            duration: '5',
+            quantity: 7,
+          },
+        ],
+      },
+    })
+    const openEdit = async (frequency: string | null) => {
+      renderWithRouter(
+        <AddStageSheet
+          caseId="case-1"
+          patientId="pat-1"
+          open
+          onOpenChange={vi.fn()}
+          isOrtho={false}
+          editStage={stored(frequency)}
+          onSuccess={vi.fn()}
+        />
+      )
+      await screen.findByText('Edit stage')
+    }
+    const update = () => fireEvent.click(screen.getByRole('button', { name: 'Update stage' }))
+    const patched = () => {
+      const [path, body] = vi.mocked(api.patch).mock.calls[0] as [
+        string,
+        { data: Record<string, unknown> },
+      ]
+      expect(path).toBe('/api/patient-cases/case-1/stages/stage-1')
+      return body.data.medications as Array<Record<string, unknown>>
+    }
+
+    // The walk's stage was saved with `frequency: ""` while its form read "Twice daily".
+    it('a stage saved with no frequency opens with the empty box, and saves once one is chosen', async () => {
+      await openEdit('')
+      expect(frequencyBox()).toHaveTextContent(PLACEHOLDER)
+
+      update()
+
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith('Choose how often to take Walk test syrup')
+      )
+      expect(api.patch).not.toHaveBeenCalled()
+
+      await chooseFrequency('Once daily')
+      update()
+      await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+      expect(patched()[0]).toMatchObject({ medication: 'Walk test syrup', frequency: 'Once daily' })
+    })
+
+    // Review m4: Radix draws its placeholder only for "" or undefined, so a stored `null` left the box blank.
+    it('a stored frequency of null opens with the empty box too, is refused by name, and saves once one is chosen', async () => {
+      await openEdit(null)
+      expect(frequencyBox()).toHaveTextContent(PLACEHOLDER)
+
+      update()
+
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith('Choose how often to take Walk test syrup')
+      )
+      expect(api.patch).not.toHaveBeenCalled()
+
+      await chooseFrequency('Once daily')
+      expect(frequencyBox()).toHaveTextContent('Once daily')
+      update()
+      await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+      expect(patched()[0]).toMatchObject({ medication: 'Walk test syrup', frequency: 'Once daily' })
+    })
+
+    // A stage written when the box held the abbreviations (the card still reads them) keeps what it holds.
+    it('a stored frequency the list does not offer is still shown, and kept as it is', async () => {
+      await openEdit('TDS')
+      expect(frequencyBox()).toHaveTextContent('TDS')
+
+      update()
+
+      await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+      expect(patched()[0].frequency).toBe('TDS')
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+  })
+
+  // The card and the paper read the saved drug: what the form saved must reach both.
+  it('a frequency chosen on the form is on the prescription card and on the printed paper', async () => {
+    await openPrescriptionForm()
+    typeDrug('Amoxicillin 500mg')
+    typeQuantity('21')
+    await chooseFrequency('Twice daily')
+    save()
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
+    const saved = posted()
+    cleanup()
+
+    renderWithRouter(
+      <ClinicalPrescriptionSheet
+        stage={{
+          id: 'stage-new',
+          data: { medications: saved } as never,
+          createdAt: '2026-11-10T09:05:33.000Z',
+          caseId: 'case-1',
+          caseNumber: 'CASE-00001',
+          patient: { id: 'pat-1', name: 'Ama Mensah', patientId: 'DD-0001' },
+          createdByName: 'Efua M.',
+        }}
+        open
+        onOpenChange={() => {}}
+      />
+    )
+    expect(screen.getByText('Frequency')).toBeInTheDocument()
+    expect(screen.getByText('Twice daily')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /print/i }))
+    const handed = vi.mocked(generatePrescriptionReceipt).mock.calls[0][0]
+    const { generatePrescriptionReceipt: realPrint } = await vi.importActual<
+      typeof import('@/shared/utils/prescription-print')
+    >('@/shared/utils/prescription-print')
+    let html = ''
+    realPrint(handed, false, {
+      document: { open: vi.fn(), write: (s: string) => (html += s), close: vi.fn() },
+    } as unknown as Window)
+    const paper = html
+      .replace(/<style[\s\S]*?<\/style>/g, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+    expect(paper).toContain('Frequency: Twice daily')
   })
 })
 

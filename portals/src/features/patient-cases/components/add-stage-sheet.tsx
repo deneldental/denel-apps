@@ -1078,11 +1078,14 @@ function DosageInput({
 const ADD_NEW_SENTINEL = '__add_new__'
 
 function FrequencyInput({
+  id,
   value,
   onChange,
   freqPeriods,
 }: {
-  value: string
+  id?: string
+  /** Text from this form; `null` or `undefined` when the stage was written elsewhere with no frequency. */
+  value: string | null | undefined
   onChange: (combined: string) => void
   freqPeriods: string[]
 }) {
@@ -1090,7 +1093,10 @@ function FrequencyInput({
   const [extraPeriods, setExtraPeriods] = useState<string[]>([])
   const [addingNew, setAddingNew] = useState(false)
   const [newPeriod, setNewPeriod] = useState('')
-  const periods = [...basePeriods, ...extraPeriods]
+  const offered = [...basePeriods, ...extraPeriods]
+  // What the drug already holds is always one of the choices, so the box shows it: a stage saved with
+  // a frequency the list does not have (an abbreviation, say) would otherwise draw an empty box.
+  const periods = value && !offered.includes(value) ? [...offered, value] : offered
 
   function confirmNew() {
     const trimmed = newPeriod.trim()
@@ -1106,6 +1112,7 @@ function FrequencyInput({
     return (
       <div className="flex gap-1">
         <Input
+          id={id}
           autoFocus
           value={newPeriod}
           onChange={(e) => setNewPeriod(e.target.value)}
@@ -1127,9 +1134,12 @@ function FrequencyInput({
     )
   }
 
+  // The box shows what the drug holds and nothing else: with no frequency yet it is empty. It used to
+  // show the first choice of the list as if it had been picked, and a drug saved with none (picking
+  // that very choice changes nothing, so no value is ever set) carried no Frequency on the card or the paper.
   return (
     <Select
-      value={value || periods[0] || ''}
+      value={value ?? ''}
       onValueChange={(p) => {
         if (p === ADD_NEW_SENTINEL) {
           setAddingNew(true)
@@ -1138,8 +1148,8 @@ function FrequencyInput({
         onChange(p)
       }}
     >
-      <SelectTrigger className="h-8 text-sm w-full min-w-0">
-        <SelectValue placeholder="Select period" />
+      <SelectTrigger id={id} className="h-8 text-sm w-full min-w-0">
+        <SelectValue placeholder="Select how often" />
       </SelectTrigger>
       <SelectContent>
         {periods.map((p) => (
@@ -1156,18 +1166,24 @@ function FrequencyInput({
 }
 
 /**
- * The first drug of a prescription that has no whole quantity of 1 or more, by name; null when every drug
- * has one (Task 8.16). A quantity is a count of things to hand over: 2.5 is refused like none, because the
- * paper would print "Quantity: 2.5" and, for a drug from the inventory, the server takes that very number
- * from stock. A row with no drug name is not a drug (the server skips it too), so it is not asked.
+ * What stops a prescription from being saved, as the sentence to show; null when nothing does. Every drug
+ * is asked for how often to take it and for how much to dispense (Task 8.16, Task 8.20-C), drug by drug
+ * from the top and in the order of the form, frequency first, and the drug is named: a pharmacy never
+ * reads a default the doctor did not choose. A quantity is a count of things to hand over: 2.5 is refused
+ * like none, because the paper would print "Quantity: 2.5" and, for a drug from the inventory, the server
+ * takes that very number from stock. A row with no drug name is not a drug (the server skips it too), so it
+ * is not asked.
  */
-function drugMissingQuantity(medications: unknown): string | null {
+function prescriptionRefusal(medications: unknown): string | null {
   if (!Array.isArray(medications)) return null
   for (const drug of medications as DrugEntry[]) {
     const name = drug.medication?.trim()
     if (!name) continue
+    if (!drug.frequency?.trim()) return `Choose how often to take ${name}`
     const quantity = Number(drug.quantity)
-    if (drug.quantity == null || !Number.isInteger(quantity) || quantity < 1) return name
+    if (drug.quantity == null || !Number.isInteger(quantity) || quantity < 1) {
+      return `Enter the quantity to dispense for ${name}`
+    }
   }
   return null
 }
@@ -1307,8 +1323,11 @@ function PrescriptionForm({
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label className="text-xs">Frequency</Label>
+                    <Label htmlFor={`rx-frequency-${idx}`} className="text-xs">
+                      Frequency
+                    </Label>
                     <FrequencyInput
+                      id={`rx-frequency-${idx}`}
                       value={drug.frequency}
                       onChange={(combined) => updateDrug(idx, { frequency: combined })}
                       freqPeriods={freqPeriods}
@@ -1933,12 +1952,13 @@ export function AddStageSheet({
       }
     }
 
-    // A prescription says how much to dispense, for EVERY drug: a pharmacy never reads a default the
-    // doctor did not choose. The first drug with none is named (Task 8.16, P2-18).
+    // A prescription says how often to take and how much to dispense, for EVERY drug: a pharmacy never
+    // reads a default the doctor did not choose. The first drug with none is named (Task 8.16, P2-18;
+    // the frequency, Task 8.20-C, P2-156).
     if (stageType === 'prescription') {
-      const unmeasured = drugMissingQuantity(data.medications)
-      if (unmeasured) {
-        toast.error(`Enter the quantity to dispense for ${unmeasured}`)
+      const refusal = prescriptionRefusal(data.medications)
+      if (refusal) {
+        toast.error(refusal)
         return
       }
     }

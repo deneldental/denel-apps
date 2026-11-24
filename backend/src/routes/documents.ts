@@ -22,6 +22,7 @@ import { createAuditLog } from '../lib/audit'
 import { flattenSignedPdf, sha256Hex } from '../lib/document-signing'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { readStoredFile } from '../lib/private-files'
 import { portalLink } from '../lib/public-urls'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
@@ -478,13 +479,18 @@ documentsApp.get('/instances', async (c) => {
   const subjectId = c.req.query('subjectId')
   const db = getDb(process.env.DATABASE_URL!)
   try {
-    const where =
+    // An archived patient's documents are the Administrator's. A subject id is a patient's or a staff member's
+    // (they are uuids of different tables), so the condition on the id alone leaves a staff member's
+    // documents as they are (Task 8.20-B2b).
+    const where = and(
       subjectType && subjectId
         ? and(
             eq(documentInstances.subjectType, subjectType),
             eq(documentInstances.subjectId, subjectId)
           )
-        : undefined
+        : undefined,
+      patientVisibleSql(documentInstances.subjectId, user)
+    )
     const rows = await db
       .select()
       .from(documentInstances)
@@ -509,7 +515,12 @@ documentsApp.get('/instances/:id', async (c) => {
   const [row] = await db
     .select()
     .from(documentInstances)
-    .where(eq(documentInstances.id, c.req.param('id')))
+    .where(
+      and(
+        eq(documentInstances.id, c.req.param('id')),
+        patientVisibleSql(documentInstances.subjectId, user)
+      )
+    )
     .limit(1)
   if (!row) return c.json({ error: 'Not found' }, 404)
   return c.json({ success: true, data: row })

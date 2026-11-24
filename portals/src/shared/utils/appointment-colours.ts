@@ -30,11 +30,6 @@ export interface AppointmentColour {
   text: string
   /** Inline border colour (hex). Optional. */
   border?: string
-  /**
-   * Replacement label for the event card body — used by block-time events
-   * to render "Doctor Blocked" instead of the original "Unavailable".
-   */
-  label?: string
   /** When true, the event title should render with line-through. */
   strikethrough?: boolean
 }
@@ -44,12 +39,12 @@ const DEFAULT_TYPE_COLOUR = '#94A3B8' // slate-400 — matches the schema defaul
 // Status overlays. Chosen to pair dark-enough text with tinted backgrounds
 // while keeping the colour vocabulary distinct from the type palette.
 const STATUS_OVERLAYS: Record<string, AppointmentColour> = {
-  // Block-time events — solid red, used for doctor_unavailability rows.
+  // Block-time events — solid red, used for doctor_unavailability rows. The text of the card is the
+  // event's own title (whose time it is), never a label of the colour.
   blocked: {
     background: 'rgba(239, 68, 68, 0.15)',
     text: '#991B1B',
     border: '#EF4444',
-    label: 'Doctor Blocked',
   },
   // No-show — survives any opacity-50 parent fade because we pre-bake alpha.
   no_show: {

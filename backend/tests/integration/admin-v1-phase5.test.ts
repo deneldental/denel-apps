@@ -61,6 +61,13 @@ import { searchXrayRecords } from '../../src/routes/xrays'
 import { anyUserId, makePatient } from './_fixtures'
 import { noDb, withRollback } from './_setup'
 
+/**
+ * These tests are about the service's own rules, not the archived-patient rule (archived-patient-lists.test.ts
+ * proves that one): they read as the Administrator, who sees every patient. The option is required (Fix round 1,
+ * M-2), so every call says which view it is.
+ */
+const ADMIN_VIEW = { hideArchivedPatients: false } as const
+
 // ── §9.3 — X-ray list pagination + search ────────────────────────────────────
 
 describe.skipIf(noDb)('admin-v1 §9.3 — X-ray list pagination + search', () => {
@@ -73,20 +80,20 @@ describe.skipIf(noDb)('admin-v1 §9.3 — X-ray list pagination + search', () =>
           .insert(xrayRecords)
           .values({ patientId: pid, imageUrl: `https://x/${i}.png`, origin: 'internal' })
       }
-      const p1 = await searchXrayRecords(tx, { q: name, limit: 2, offset: 0 })
+      const p1 = await searchXrayRecords(tx, { ...ADMIN_VIEW, q: name, limit: 2, offset: 0 })
       expect(p1.total).toBe(3)
       expect(p1.data.length).toBe(2)
       expect(p1.limit).toBe(2)
-      const p2 = await searchXrayRecords(tx, { q: name, limit: 2, offset: 2 })
+      const p2 = await searchXrayRecords(tx, { ...ADMIN_VIEW, q: name, limit: 2, offset: 2 })
       expect(p2.data.length).toBe(1)
     })
   })
 
   it('clamps the limit to 1..200', async () => {
     await withRollback(async (tx) => {
-      const huge = await searchXrayRecords(tx, { limit: 9999 })
+      const huge = await searchXrayRecords(tx, { ...ADMIN_VIEW, limit: 9999 })
       expect(huge.limit).toBe(200)
-      const zero = await searchXrayRecords(tx, { limit: 0 })
+      const zero = await searchXrayRecords(tx, { ...ADMIN_VIEW, limit: 0 })
       expect(zero.limit).toBe(1) // 0 is finite → clamped to the min (1)
     })
   })
@@ -98,7 +105,7 @@ describe.skipIf(noDb)('admin-v1 §9.3 — X-ray list pagination + search', () =>
       await tx
         .insert(xrayRecords)
         .values({ patientId: pid, imageUrl: 'https://x/a.png', origin: 'internal' })
-      const res = await searchXrayRecords(tx, { q: name })
+      const res = await searchXrayRecords(tx, { ...ADMIN_VIEW, q: name })
       expect(res.total).toBe(1)
       expect(res.data[0]?.patientId).toBe(pid)
     })
@@ -114,7 +121,7 @@ describe.skipIf(noDb)('admin-v1 §9.3 — X-ray list pagination + search', () =>
       await tx
         .insert(xrayRecords)
         .values({ patientId: pid, imageUrl: 'https://x/e.png', origin: 'external' })
-      const ext = await searchXrayRecords(tx, { q: name, origin: 'external' })
+      const ext = await searchXrayRecords(tx, { ...ADMIN_VIEW, q: name, origin: 'external' })
       expect(ext.total).toBe(1)
       expect(ext.data[0]?.origin).toBe('external')
     })
@@ -203,10 +210,10 @@ describe.skipIf(noDb)('admin-v1 §8.2 — lab case list pagination + search', ()
           domain: 'internal',
         })
       }
-      const page = await searchLabCases(tx, { vendorId, limit: 2 })
+      const page = await searchLabCases(tx, { ...ADMIN_VIEW, vendorId, limit: 2 })
       expect(page.total).toBe(3)
       expect(page.data.length).toBe(2)
-      const byCn = await searchLabCases(tx, { q: `${cn}-1` })
+      const byCn = await searchLabCases(tx, { ...ADMIN_VIEW, q: `${cn}-1` })
       expect(byCn.total).toBe(1)
     })
   })
@@ -231,7 +238,7 @@ describe.skipIf(noDb)('admin-v1 §8.2 — lab case list pagination + search', ()
         status: 'sent',
         domain: 'internal',
       })
-      const sent = await searchLabCases(tx, { vendorId, status: 'sent' })
+      const sent = await searchLabCases(tx, { ...ADMIN_VIEW, vendorId, status: 'sent' })
       expect(sent.total).toBe(1)
       expect(sent.data[0]?.status).toBe('sent')
     })

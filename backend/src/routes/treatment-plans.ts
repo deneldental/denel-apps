@@ -19,6 +19,7 @@ import {
   ensureCaseForPlan,
   visitClinicDay,
 } from '../lib/patient-case-service'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { gateByPlan } from '../lib/treatment-gate'
 import type { HonoEnv } from '../lib/types'
@@ -118,7 +119,13 @@ treatmentPlansApp.get('/', async (c) => {
       .leftJoin(patients, eq(treatmentPlans.patientId, patients.id))
       .leftJoin(userTable, eq(treatmentPlans.createdById, userTable.id))
       .leftJoin(patientCases, eq(patientCases.planId, treatmentPlans.id))
-      .where(statusArray ? inArray(treatmentPlans.status, statusArray) : undefined)
+      .where(
+        and(
+          statusArray ? inArray(treatmentPlans.status, statusArray) : undefined,
+          // An archived patient's plans and estimates are the Administrator's (Task 8.20-B2b).
+          patientVisibleSql(treatmentPlans.patientId, user)
+        )
+      )
       .orderBy(desc(treatmentPlans.createdAt))
       .limit(500)
 
@@ -180,7 +187,13 @@ treatmentPlansApp.get('/', async (c) => {
         .from(invoices)
         .leftJoin(patients, eq(invoices.patientId, patients.id))
         .leftJoin(userTable, eq(invoices.createdBy, userTable.id))
-        .where(and(eq(invoices.type, 'one_time'), eq(invoices.status, 'draft')))
+        .where(
+          and(
+            eq(invoices.type, 'one_time'),
+            eq(invoices.status, 'draft'),
+            patientVisibleSql(invoices.patientId, user)
+          )
+        )
         .orderBy(desc(invoices.createdAt))
         .limit(500)
 
@@ -310,7 +323,13 @@ treatmentPlansApp.get('/:id', async (c) => {
   const db = getDb(process.env.DATABASE_URL!)
 
   try {
-    const [plan] = await db.select().from(treatmentPlans).where(eq(treatmentPlans.id, id)).limit(1)
+    // A plan of an archived patient is the Administrator's: for anyone else the 404 of a plan that does not
+    // exist (Task 8.20-B2b).
+    const [plan] = await db
+      .select()
+      .from(treatmentPlans)
+      .where(and(eq(treatmentPlans.id, id), patientVisibleSql(treatmentPlans.patientId, user)))
+      .limit(1)
     if (!plan) return c.json({ error: 'Not found' }, 404)
     const items = await db
       .select()
@@ -773,7 +792,7 @@ treatmentPlansApp.patch('/:id', async (c) => {
     const [existing] = await db
       .select()
       .from(treatmentPlans)
-      .where(eq(treatmentPlans.id, id))
+      .where(and(eq(treatmentPlans.id, id), patientVisibleSql(treatmentPlans.patientId, user)))
       .limit(1)
     if (!existing) return c.json({ error: 'Not found' }, 404)
 
@@ -896,7 +915,9 @@ treatmentPlansApp.delete('/:id', async (c) => {
 
   try {
     // Capture BEFORE snapshot then delete, so we can persist the full row in the audit log.
-    const before = await db.query.treatmentPlans.findFirst({ where: eq(treatmentPlans.id, id) })
+    const before = await db.query.treatmentPlans.findFirst({
+      where: and(eq(treatmentPlans.id, id), patientVisibleSql(treatmentPlans.patientId, user)),
+    })
     if (!before) return c.json({ error: 'Not found' }, 404)
 
     const reason = c.req.query('reason') ?? null

@@ -408,6 +408,10 @@ export function ServiceFormDialog({
         return false
       }
       setSaved((res.data as { id: string }) ?? null)
+    } else if (('pendingReview' in res && res.pendingReview === true) || !isAdmin) {
+      // Only an administrator's edit is written. Anyone else's is a request waiting for one (the answer
+      // is 202 with `pendingReview`), and nothing has changed yet, so it is not "saved" (P2-150).
+      toast.success('Change sent to an administrator for approval.')
     } else {
       toast.success(`Service "${name}" saved.`)
     }
@@ -436,7 +440,10 @@ export function ServiceFormDialog({
     >
       <SheetHeader className="mb-2">
         <SheetTitle>
-          {current ? 'Edit' : 'Create'} Service — {categoryLabel(category)}
+          {/* Someone who is not an administrator does not edit the service: they ask for a change. */}
+          {!isAdmin && existing
+            ? `Request a change — ${existing.name}`
+            : `${current ? 'Edit' : 'Create'} Service — ${categoryLabel(category)}`}
         </SheetTitle>
       </SheetHeader>
 
@@ -836,6 +843,7 @@ function ServicesTable({ data, isAdmin, onEdit, onDelete, onRestore }: ServicesT
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" className="h-8 w-8 p-0" onClick={(e) => e.stopPropagation()}>
+                <span className="sr-only">Open menu</span>
                 <MoreHorizontal className="h-4 w-4" />
               </Button>
             </DropdownMenuTrigger>

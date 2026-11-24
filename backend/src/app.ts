@@ -13,6 +13,7 @@ import { describeDbFlavor } from './lib/db-flavor'
 import { logError } from './lib/logger'
 import { checkIdentifierThrottle, recordFailure, recordSuccess } from './lib/login-limiter'
 import { resetTokenOwner } from './lib/password-reset-token'
+import { archivedPatientGuard } from './lib/patient-visibility'
 import { privateFileLinks } from './lib/private-file-links'
 import { clientIp } from './lib/rate-limiter'
 import { getCurrentUser } from './lib/rbac'
@@ -358,6 +359,16 @@ app.use('/api/*', auditMiddleware())
 // /api/xrays/public, the Anviz attendance webhook and /api/internal/cron — each
 // of which has its own protection or is public.
 app.use('/api/*', csrfMiddleware())
+
+// An archived patient is visible only to an Administrator (Task 8.20-B1, the owner's decision of
+// 2026-11-23). A request that names a patient in its path or query (the doors are the table in
+// lib/patient-visibility.ts) is answered 404 "Patient not found" for anyone else when that patient is
+// archived. It needs the session, which the scope guard above has resolved (getCurrentUser is memoised).
+// It sits AFTER the request id, body limit, private-file, audit and CSRF layers and before any route is
+// mounted: a refused call carries a request id, a request with no CSRF token is answered by the CSRF layer
+// first (so a forged one costs no lookup and learns nothing), and an archived patient's answer is a missing
+// patient's. The session reader is handed in because that module never imports lib/rbac.
+app.use('/api/*', archivedPatientGuard(getCurrentUser))
 
 // OpenAPI spec + Swagger UI (no auth required — public docs)
 app.route('/api', openapiApp)

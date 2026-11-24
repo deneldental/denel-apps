@@ -60,6 +60,7 @@ import {
 } from './gl-service'
 import { creditWallet, debitWallet, getOrCreateWallet, writeTimeline } from './ledger-service'
 import { applyDelta } from './patient-ar-service'
+import { activePatientsOnly } from './patient-visibility'
 import { recomputeScheduleStatuses, refreshPlanStatus } from './payment-plan-service'
 import { planTagForAllocations } from './payment-plan-tags'
 import { MAX_PAYMENT_AMOUNT, PaymentInputError, parsePaymentSources } from './payment-sources'
@@ -1341,7 +1342,17 @@ export type PatientWithCredit = {
  * `depositBalance` is coerced to a number so the figure is a number on the wire whatever the
  * driver returns.
  */
-export async function getPatientsWithCredit(db: DB): Promise<PatientWithCredit[]> {
+export async function getPatientsWithCredit(
+  db: DB,
+  options: {
+    /**
+     * Leave an ARCHIVED patient out (for anyone but an Administrator; Task 8.20-B2b): the list is where a
+     * refund is chosen, and a refund to an archived patient's wallet is the Administrator's to make. REQUIRED
+     * (Fix round 1, M-2): a caller that forgot it would list every archived patient, and nothing would say so.
+     */
+    hideArchivedPatients: boolean
+  }
+): Promise<PatientWithCredit[]> {
   const rows = await db
     .select({
       patientId: patients.id,
@@ -1351,7 +1362,12 @@ export async function getPatientsWithCredit(db: DB): Promise<PatientWithCredit[]
     })
     .from(patientWallets)
     .innerJoin(patients, eq(patientWallets.patientId, patients.id))
-    .where(gt(patientWallets.creditBalance, 0))
+    .where(
+      and(
+        gt(patientWallets.creditBalance, 0),
+        options.hideArchivedPatients ? activePatientsOnly() : undefined
+      )
+    )
     .orderBy(desc(patientWallets.creditBalance))
 
   // One more small query for every patient that has an unpaid claim, not one per patient.

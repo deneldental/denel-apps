@@ -56,7 +56,9 @@ export async function getPatientsPage<T = any>(
 
 export async function getPatient(id: string) {
   const res = await api.get<any>(`/api/patients/${id}`)
-  return { success: res.success, data: res.data, error: res.error }
+  // `httpStatus` rides along so a screen can tell a record that is not available (404: archived, for anyone
+  // but an administrator, or not there) from any other failure without reading the words.
+  return { success: res.success, data: res.data, error: res.error, httpStatus: res.httpStatus }
 }
 
 /**

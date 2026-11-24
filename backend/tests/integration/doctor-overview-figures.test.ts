@@ -162,6 +162,17 @@ describe.skipIf(noDb)('Task 8.15 — what the doctor’s Overview counts and lis
       for (const status of ['scheduled', 'in_chair', 'in_chair', 'completed']) {
         await makeAppointment(tx, { patientId, doctorId: other.doctorId, status, date: today() })
       }
+      // An ARCHIVED patient's visits with me are in no number either (Task 8.20-B2a: a count is a to-do prompt).
+      const archivedId = await makePatient(tx, `IT Overview archived ${randomUUID().slice(0, 6)}`)
+      await tx.update(patients).set({ archived: true }).where(eq(patients.id, archivedId))
+      for (const status of ['scheduled', 'checked_in', 'completed']) {
+        await makeAppointment(tx, {
+          patientId: archivedId,
+          doctorId: mine.doctorId,
+          status,
+          date: today(),
+        })
+      }
       signInAs(mine.userId, 'doctor')
 
       const res = await get('/api/dashboard/doctor/stats')
@@ -185,6 +196,13 @@ describe.skipIf(noDb)('Task 8.15 — what the doctor’s Overview counts and lis
       await note(second.doctorId, 'pending')
       await note(second.doctorId, 'pending')
       await note(second.doctorId, 'pending')
+      // A note for an ARCHIVED patient is nobody's to write any more (Task 8.20-B2a): the first doctor's
+      // count stays at two.
+      const archivedId = await makePatient(tx, `IT Overview archived ${randomUUID().slice(0, 6)}`)
+      await tx.update(patients).set({ archived: true }).where(eq(patients.id, archivedId))
+      await tx
+        .insert(pendingMedicalRecords)
+        .values({ patientId: archivedId, doctorId: first.doctorId, status: 'pending' })
 
       // Read one after the other with no cache cleared in between: a cache keyed on the route alone
       // would hand the second doctor the first one's figure.

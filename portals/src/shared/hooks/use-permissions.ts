@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { authClient } from '@/lib/auth-client'
 
 export type Permission = {
@@ -41,14 +41,34 @@ export function usePermissions(): UsePermissionsReturn {
   const [data, setData] = useState<PermissionsData | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  // The number of the latest load. Only the latest may change state, so an answer that arrives after a
+  // newer load was started cannot overwrite the newer one.
+  const latestLoad = useRef(0)
+  // Whether a good answer has ever been applied. A failed background refresh keeps the permissions it holds;
+  // with none held yet it reports the failure like a foreground load, so a failure never ends with no data
+  // and no error.
+  const hasGoodData = useRef(false)
 
-  const fetchPermissions = useCallback(async () => {
+  // `isLoading` means "the first answer has not arrived yet", not "a refresh is running": pages hold their
+  // whole render back while it is up, so raising it for a refresh unmounted every open dialog and form on
+  // them. A foreground load (the first one, an explicit `refetch()`) shows it and reports a failure. A
+  // background load (the tab came back to the front) shows nothing: it replaces the data when it succeeds
+  // and keeps what is held when it fails, because the server enforces every permission anyway.
+  const load = useCallback(async (background: boolean) => {
+    const thisLoad = ++latestLoad.current
+    const isLatest = () => thisLoad === latestLoad.current
     try {
-      setIsLoading(true)
-      setError(null)
+      if (!background) {
+        setIsLoading(true)
+        setError(null)
+      }
 
-      const { data: session } = await authClient.getSession()
+      const { data: session, error: sessionError } = await authClient.getSession()
+      if (!isLatest()) return
       if (!session?.user) {
+        // Signed out is `data: null` with no error. An error answer (a 5xx, a 429) says nothing about who is
+        // signed in: it is a failure like any other.
+        if (sessionError) throw new Error(sessionError.message || 'Failed to read the session')
         setData(null)
         return
       }
@@ -65,35 +85,44 @@ export function usePermissions(): UsePermissionsReturn {
       }
 
       const result = await response.json()
+      if (!isLatest()) return
       if (result.success && result.data) {
         setData(result.data)
+        hasGoodData.current = true
+        setError(null)
       } else {
         throw new Error(result.error || 'Unknown error')
       }
     } catch (err) {
       console.error('[usePermissions] Error:', err)
-      setError(err instanceof Error ? err.message : 'Failed to fetch permissions')
-      setData(null)
+      if (isLatest() && (!background || !hasGoodData.current)) {
+        setError(err instanceof Error ? err.message : 'Failed to fetch permissions')
+        setData(null)
+      }
     } finally {
-      setIsLoading(false)
+      if (isLatest()) setIsLoading(false)
     }
   }, [])
 
-  useEffect(() => {
-    fetchPermissions()
-  }, [fetchPermissions])
+  // No argument on purpose: `refetch` is handed straight to handlers (`onClick={refetch}`), and their event
+  // would otherwise be read as `background`.
+  const refetch = useCallback(() => load(false), [load])
 
-  // Re-fetch when the tab becomes visible again — catches role changes made
-  // by an admin while this tab was in the background.
+  useEffect(() => {
+    load(false)
+  }, [load])
+
+  // Refresh when the tab becomes visible again — catches role changes made by an admin while this tab was in
+  // the background — without raising the loading state (see `load`).
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        fetchPermissions()
+        load(true)
       }
     }
     document.addEventListener('visibilitychange', handleVisibilityChange)
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
-  }, [fetchPermissions])
+  }, [load])
 
   const hasPermission = useCallback(
     (module: string, action: string): boolean => {
@@ -122,6 +151,6 @@ export function usePermissions(): UsePermissionsReturn {
     error,
     hasPermission,
     canAccess,
-    refetch: fetchPermissions,
+    refetch,
   }
 }

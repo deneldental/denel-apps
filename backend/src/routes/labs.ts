@@ -59,6 +59,7 @@ import { getLabDailySummary } from '../lib/lab-summary'
 import { resolveTurnaroundDays } from '../lib/lab-turnaround'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { canSeeArchivedPatients, patientVisibleSql } from '../lib/patient-visibility'
 import { isUniqueViolation } from '../lib/pg-errors'
 import { checkPermission, getCurrentUser, isAdmin } from '../lib/rbac'
 import { getDefaultLabTurnaroundDays } from '../lib/settings-store'
@@ -727,6 +728,17 @@ const LAB_CASE_RELATIONS = {
   vendor: { columns: LAB_CASE_VENDOR_COLUMNS },
 } as const
 
+/**
+ * What `GET /cases/expense-ready` loads: the same, with the patient's `archived` flag to decide with (Task
+ * 8.20-B2b). The daily report's "Lab bills to pay" keeps EVERY case (the lab must still be paid, or account
+ * 2150 stays standing), so an archived patient cannot be filtered out of it; for anyone but an Administrator
+ * the case comes with `patient: null` instead. The answer never carries the flag itself.
+ */
+const EXPENSE_READY_RELATIONS = {
+  patient: { columns: { ...LAB_CASE_PATIENT_COLUMNS, archived: true } },
+  vendor: { columns: LAB_CASE_VENDOR_COLUMNS },
+} as const
+
 // §8.2 — lab-case list search/filter + pagination, extracted so it's testable
 // against a real DB (the route parses params, gates auth, runs the lazy fallback).
 export interface LabCaseSearchOpts {
@@ -742,6 +754,12 @@ export interface LabCaseSearchOpts {
   q?: string
   limit?: number
   offset?: number
+  /**
+   * Leave the cases of an archived patient out (for anyone but an Administrator; the Team app's lab
+   * technician is one): the page and its total (Task 8.20-B2b). REQUIRED (Fix round 1, M-2): a caller that
+   * forgot it would list every archived patient's cases, and nothing would say so.
+   */
+  hideArchivedPatients: boolean
 }
 
 export async function searchLabCases(db: DB, opts: LabCaseSearchOpts) {
@@ -749,6 +767,11 @@ export async function searchLabCases(db: DB, opts: LabCaseSearchOpts) {
   const offset = opts.offset && opts.offset > 0 ? opts.offset : 0
 
   const conditions: SQL[] = []
+  // `null` is "nobody is the Administrator": the route asks for this only when the caller is not one.
+  const visible = opts.hideArchivedPatients
+    ? patientVisibleSql(labCases.patientId, null)
+    : undefined
+  if (visible) conditions.push(visible)
   if (opts.status) conditions.push(eq(labCases.status, opts.status))
   if (opts.vendorId) conditions.push(eq(labCases.vendorId, opts.vendorId))
   if (opts.internalOnly) {
@@ -822,6 +845,7 @@ labsApp.get('/cases', async (c) => {
     q: c.req.query('q')?.trim(),
     limit: Number.parseInt(c.req.query('limit') || '50', 10),
     offset: Number.parseInt(c.req.query('offset') || '0', 10),
+    hideArchivedPatients: !canSeeArchivedPatients(user),
   })
 
   return c.json({ success: true, ...result })
@@ -846,12 +870,24 @@ labsApp.get('/cases/expense-ready', async (c) => {
       ne(labCases.status, 'cancelled'),
       sql`COALESCE(${labCases.labCost}, ${labCases.cost}, 0) > 0`
     ),
-    with: LAB_CASE_RELATIONS,
+    with: EXPENSE_READY_RELATIONS,
     orderBy: [asc(labCases.createdAt)],
     limit: 500,
   })
 
-  return c.json({ success: true, data: rows })
+  // Every bill stays on the list; an archived patient is named to the Administrator only (Task 8.20-B2b).
+  const mayRead = canSeeArchivedPatients(user)
+  const data = rows.map(({ patient, ...rest }) => {
+    if (!patient) return { ...rest, patient: null }
+    const { archived, ...shown } = patient
+    // The patient's id goes with the patient: nothing reads `patientId` on a bill row (the daily report shows the
+    // name, the case number and the cost), and a UUID of an archived patient is not for anyone else either
+    // (Fix round 1, M-5).
+    if (archived && !mayRead) return { ...rest, patientId: null, patient: null }
+    return { ...rest, patient: shown }
+  })
+
+  return c.json({ success: true, data })
 })
 
 labsApp.get('/cases/:id', async (c) => {
@@ -863,8 +899,11 @@ labsApp.get('/cases/:id', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
   const id = c.req.param('id')
+  // A case of an archived patient is the Administrator's: for anyone else the 404 of a case that does not
+  // exist (Task 8.20-B2b). Its bill stays payable from "Lab bills to pay" (expense-ready), which has no such
+  // condition.
   const caseRow = await db.query.labCases.findFirst({
-    where: eq(labCases.id, id),
+    where: and(eq(labCases.id, id), patientVisibleSql(labCases.patientId, user)),
     with: LAB_CASE_RELATIONS,
   })
   if (!caseRow) return c.json({ error: 'Not found' }, 404)

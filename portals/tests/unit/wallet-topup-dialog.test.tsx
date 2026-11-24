@@ -251,3 +251,51 @@ describe('a top-up the server refuses', () => {
     expect(toast.error).not.toHaveBeenCalled()
   })
 })
+
+// Task 8.20-C (P2-154) — every figure the dialog shows came from the typed CEDIS through a money
+// formatter that takes CENTS: typing 50 drew "+GH₵0.50" in the preview, "Top up GH₵0.50" on the button
+// and "Wallet topped up by GH₵0.50" in the toast, while the payment (5000 pesewas), the wallet and the
+// dialog's own "New balance" were right. Now every figure is the typed amount in cedis.
+describe('the figures the dialog shows are the typed amount', () => {
+  it.each([
+    ['50', '+GH₵50.00', 'Top up GH₵50.00', 'GH₵150.00'],
+    ['12.5', '+GH₵12.50', 'Top up GH₵12.50', 'GH₵112.50'],
+    ['0.5', '+GH₵0.50', 'Top up GH₵0.50', 'GH₵100.50'],
+    ['1234.56', '+GH₵1,234.56', 'Top up GH₵1,234.56', 'GH₵1,334.56'],
+  ])('typing %s shows %s in the preview and "%s" on the button', (typed, preview, label, balance) => {
+    mount()
+
+    typeAmount(typed)
+
+    expect(screen.getByText(preview)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: label })).toBeInTheDocument()
+    // The balance beside them was already right: the figures agree with each other.
+    expect(screen.getByText(balance)).toBeInTheDocument()
+  })
+
+  it('an empty box shows nothing added and a button with no figure', () => {
+    mount()
+
+    expect(screen.getByText('+GH₵0.00')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Top up' })).toBeDisabled()
+  })
+
+  it.each([
+    ['50', 'Wallet topped up by GH₵50.00', 5000],
+    ['12.5', 'Wallet topped up by GH₵12.50', 1250],
+  ])('typing %s: the success toast says "%s" and the payment is %s pesewas', async (typed, said, pesewas) => {
+    const { onPosted } = mount()
+    typeAmount(typed)
+
+    fireEvent.click(screen.getByRole('button', { name: /^Top up GH/ }))
+
+    await waitFor(() => expect(onPosted).toHaveBeenCalledTimes(1))
+    expect(toast.success).toHaveBeenCalledWith(said)
+    // What is posted does not change: whole pesewas.
+    expect(vi.mocked(createDraftPayment).mock.calls[0][0]).toMatchObject({
+      patientId: 'pat-1',
+      amount: pesewas,
+      allocations: [],
+    })
+  })
+})

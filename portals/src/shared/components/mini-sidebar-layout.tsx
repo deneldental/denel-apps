@@ -299,6 +299,10 @@ export function MiniSidebarLayout({
                   <Link
                     to={item.to}
                     title={collapsed ? item.label : item.description}
+                    // Collapsed, only the icon is drawn, so the label is the link's name: a title alone
+                    // is not one (touch screens never show it). Expanded, the visible text names it.
+                    aria-label={collapsed ? item.label : undefined}
+                    aria-current={isActive ? 'page' : undefined}
                     className={cn(
                       'flex items-center gap-3 rounded-lg py-2.5 text-sm font-medium transition-colors',
                       collapsed ? 'justify-center px-0' : 'px-3',

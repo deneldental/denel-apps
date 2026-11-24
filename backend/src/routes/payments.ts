@@ -26,6 +26,7 @@ import { getWalletBalance } from '../lib/ledger-service'
 import { recalculatePlanBalances } from '../lib/ledger-utils'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { canSeeArchivedPatients, redactArchivedPatient } from '../lib/patient-visibility'
 import { sendPaymentConfirmationSms } from '../lib/payment-confirmation-sms'
 import { sendPaymentReceiptSms } from '../lib/payment-receipt-sms'
 import {
@@ -174,9 +175,12 @@ paymentsApp.get('/', async (c) => {
     ])
 
     const total = countRows[0]?.total ?? 0
+    // Every payment stays on the list (the till and the ledger must reconcile) with its patient's name; an
+    // ARCHIVED patient is cut down to its name and code for anyone but an Administrator, not sent whole
+    // (Task 8.20-B2b, review M-2).
     const data = rows.map((row) => ({
       ...row.payment,
-      patient: row.patient,
+      patient: redactArchivedPatient(row.patient, user),
       paymentPlan: row.paymentPlan,
     }))
 
@@ -222,7 +226,10 @@ paymentsApp.get('/patients-with-credit', async (c) => {
 
   try {
     const db = getDb(process.env.DATABASE_URL!)
-    const data = await getPatientsWithCredit(db)
+    // The list is where a refund is chosen: an archived patient's wallet is the Administrator's (Task 8.20-B2b).
+    const data = await getPatientsWithCredit(db, {
+      hideArchivedPatients: !canSeeArchivedPatients(user),
+    })
     return c.json({ success: true, data })
   } catch (error: unknown) {
     logError(error, { context: 'Error fetching patients with credit' })

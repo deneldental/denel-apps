@@ -49,6 +49,7 @@ import { isUuid, LineDoctorError, resolveLineCommission } from '../lib/line-comm
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { attachPlanToVisitCase, visitClinicDay } from '../lib/patient-case-service'
+import { visiblePatientsWhere } from '../lib/patient-visibility'
 import { sendPaymentConfirmationSms } from '../lib/payment-confirmation-sms'
 import { createDraftPayment, type LegacyPaymentSource, postPayment } from '../lib/payment-service'
 import { PaymentInputError, parsePaymentSources } from '../lib/payment-sources'
@@ -189,6 +190,12 @@ async function loadVisits(
     standalone: StandaloneScope
     /** `payments:read`, asked once by the caller. Without it every row's `visitPaidTotal` is `null`. */
     canReadPayments: boolean
+    /**
+     * Who is asking (the session user). An archived patient's visits and standalone estimates are listed for
+     * an Administrator only (Task 8.20-B2a): for anyone else both queries leave them out (the patient is
+     * already joined, so it is one more condition, not another read).
+     */
+    viewer: { roleId?: string | null } | null | undefined
   }
 ): Promise<WorklistVisit[]> {
   const conds = [
@@ -197,6 +204,8 @@ async function loadVisits(
     inArray(appointments.status, [...DAY_LIST_STATUSES]),
   ]
   if (opts.doctorId) conds.push(eq(appointments.doctorId, opts.doctorId))
+  const patientVisible = visiblePatientsWhere(opts.viewer)
+  if (patientVisible) conds.push(patientVisible)
 
   const rows = await db
     .select({
@@ -348,6 +357,7 @@ async function loadVisits(
   if (opts.standalone.kind === 'createdBy') {
     standaloneConds.push(eq(invoices.createdBy, opts.standalone.userId))
   }
+  if (patientVisible) standaloneConds.push(patientVisible)
   const standaloneEstimates =
     opts.standalone.kind === 'none'
       ? []
@@ -459,7 +469,14 @@ worklistApp.get('/doctor', async (c) => {
       MODULES.PAYMENTS as string,
       ACTIONS.READ as string
     )
-    const visits = await loadVisits(db, { start, end, doctorId, standalone, canReadPayments })
+    const visits = await loadVisits(db, {
+      start,
+      end,
+      doctorId,
+      standalone,
+      canReadPayments,
+      viewer: user,
+    })
     return c.json({ success: true, data: { date: iso, visits, unlinked: false } })
   } catch (error) {
     logError(error, { context: 'Worklist doctor lens' })
@@ -752,6 +769,7 @@ worklistApp.get('/reception', async (c) => {
       end,
       standalone: { kind: 'all' },
       canReadPayments,
+      viewer: user,
     })
     return c.json({ success: true, data: { date: iso, visits } })
   } catch (error) {

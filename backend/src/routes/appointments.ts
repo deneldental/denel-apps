@@ -4,6 +4,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { type DB, getDb } from '../db'
 import { appointments, patients } from '../db/schema'
+import { DOCTOR_NAME_RELATIONS, doctorForAnswer } from '../lib/appointment-doctor'
 import {
   BOOKING_TEXT_ERRORS,
   type BookingTextResult,
@@ -25,7 +26,6 @@ import {
 } from '../lib/appointment-status'
 import { createAuditLog } from '../lib/audit'
 import { checkDoctorAvailable } from '../lib/doctor-availability'
-import { withDoctorTitle } from '../lib/doctor-name'
 import {
   enrichAppointment,
   syncAppointmentCreated,
@@ -35,6 +35,7 @@ import {
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { contactPhoneOf } from '../lib/patient-contact'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { ensurePendingMedicalRecord } from '../lib/pending-medical-record-service'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
@@ -46,65 +47,11 @@ const appointmentsApp = new Hono<HonoEnv>()
 
 const MODULE = MODULES.APPOINTMENTS
 
-/**
- * The doctor columns the two appointment reads carry (Task 8.18, fix round 1): `GET /api/appointments` and
- * `GET /api/appointments/:id`. They used to load `doctor: { with: { user: true, specialist: { with: { user:
- * true } } } }`, so every `appointments:read` holder was sent, for every specialist-made doctor, a whole
- * `specialists` row (TIN, payout method and the bank or mobile-money account details, commission and
- * withholding rates, the calendar id, contact details) and a whole `user` row for the login (e-mail, phone,
- * role, ban state, username...). The Overview's action items call the LIST for tomorrow's visits on every
- * receptionist and administrator page load, so every one of those browsers received them. The lists are
- * explicit, so a column added to either table later is not sent by default; they hold exactly what the
- * screens read (`tests/routes/appointments-reads-named-columns.test.ts` pins both), and a column goes on one
- * only with a screen that shows it:
- *
- *   doctor.user              `id`    the Team app matches its signed-in user (`doctor.user.id === user.id`)
- *                            `name`  every screen: the portal's calendar, lists, detail and action dialogs,
- *                                    the Team app's pages, the reports app's table
- *   doctor.specialist        `name`  no screen reads it as it is: the route builds `doctor.user` from it for a
- *                                    doctor made by Add specialist, who has no login of his own
- *   doctor.specialist.user   `id`, `name`  the same, for a specialist who has a login
- *
- * No screen reads `doctor.user.email` or `.phone`, so the `user` built for a specialist-made doctor is
- * `{ id, name }` too. The `patient` rows and the `doctors` row (specialty, licence number, bio, contact number;
- * the detail dialog shows the specialty) are left as they are.
- */
-export const APPOINTMENT_DOCTOR_USER_COLUMNS = { id: true, name: true } as const
-export const APPOINTMENT_DOCTOR_SPECIALIST_COLUMNS = { name: true } as const
-
-/** The relations both reads load for a visit's doctor: named columns of his login and of his specialist. */
-const APPOINTMENT_DOCTOR_RELATIONS = {
-  user: { columns: APPOINTMENT_DOCTOR_USER_COLUMNS },
-  specialist: {
-    columns: APPOINTMENT_DOCTOR_SPECIALIST_COLUMNS,
-    with: { user: { columns: APPOINTMENT_DOCTOR_USER_COLUMNS } },
-  },
-} as const
-
-type DoctorLogin = { id: string | null; name: string }
-type LoadedDoctor = {
-  user?: { id: string; name: string } | null
-  specialist?: { name: string; user?: { id: string; name: string } | null } | null
-}
-
-/**
- * A doctor as the two appointment reads answer him. A doctor is a staff login OR a specialist, so `user` is
- * normalised: the login's own `{ id, name }`, else the specialist's login's, else the specialist's own name
- * (`id: null`: no login). The name carries the title once (`withDoctorTitle`).
- */
-function doctorForAnswer<D extends LoadedDoctor>(
-  doctor: D
-): Omit<D, 'user'> & { user: DoctorLogin | null } {
-  let login: DoctorLogin | null = doctor.user ?? null
-  if (!login && doctor.specialist) {
-    const s = doctor.specialist
-    login = s.user ? { id: s.user.id, name: s.user.name ?? s.name } : { id: null, name: s.name }
-  }
-  return {
-    ...doctor,
-    user: login ? { ...login, name: withDoctorTitle(login.name || 'Unknown') } : null,
-  }
-}
+// A visit's doctor is read with named columns of his login and of his specialist and answered through
+// `doctorForAnswer`, both from `lib/appointment-doctor.ts`, the one place that decides it (Task 8.18 fix round 1
+// narrowed the columns; Task 8.20-C moved them there so the blocked-time list names a doctor the same way).
+// The `patient` rows and the `doctors` row (specialty, licence number, bio, contact number; the detail dialog
+// shows the specialty) are left as they are.
 
 // ── GET /api/appointments/upcoming-alerts?minutes=N ──────────────────────────
 // Returns appointments whose scheduled time falls within the next N minutes.
@@ -127,7 +74,10 @@ appointmentsApp.get('/upcoming-alerts', async (c) => {
       where: and(
         gte(appointments.date, now),
         lte(appointments.date, cutoff),
-        inArray(appointments.status, [...PRE_ARRIVAL_APPOINTMENT_STATUSES])
+        inArray(appointments.status, [...PRE_ARRIVAL_APPOINTMENT_STATUSES]),
+        // A bell is a to-do prompt: it leaves an archived patient's visit out for EVERYONE, the Administrator
+        // included (Task 8.20-B2a), so no viewer is named (a missing viewer is a non-administrator).
+        patientVisibleSql(appointments.patientId, null)
       ),
       with: {
         patient: true,
@@ -174,6 +124,10 @@ appointmentsApp.get('/', async (c) => {
     const offsetParam = c.req.query('offset')
 
     const whereConditions: any[] = []
+    // The calendar and the list view leave an archived patient's visits out for a non-administrator (Task
+    // 8.20-B2a); the page's total below counts through the same `where`.
+    const visible = patientVisibleSql(appointments.patientId, user)
+    if (visible) whereConditions.push(visible)
     if (patientIdFilter) whereConditions.push(eq(appointments.patientId, patientIdFilter))
     if (doctorIdFilter) whereConditions.push(eq(appointments.doctorId, doctorIdFilter))
     if (fromParam) {
@@ -196,9 +150,9 @@ appointmentsApp.get('/', async (c) => {
       where,
       with: {
         patient: true,
-        // Named columns of the doctor's login and of the specialist (see APPOINTMENT_DOCTOR_RELATIONS):
+        // Named columns of the doctor's login and of the specialist (see DOCTOR_NAME_RELATIONS):
         // a specialist-sourced doctor carries his name there instead of on a login.
-        doctor: { with: APPOINTMENT_DOCTOR_RELATIONS },
+        doctor: { with: DOCTOR_NAME_RELATIONS },
       },
       orderBy: [asc(appointments.date)],
       ...(limit !== undefined ? { limit } : {}),
@@ -238,9 +192,11 @@ appointmentsApp.get('/:id', async (c) => {
   const id = c.req.param('id')
   try {
     const db = getDb(process.env.DATABASE_URL!)
+    // A visit of an archived patient is read by an Administrator only: for anyone else the condition leaves it
+    // out of this one read, and the route's own 404 is the answer (Task 8.20-B2a).
     const appt = await db.query.appointments.findFirst({
-      where: eq(appointments.id, id),
-      with: { patient: true, doctor: { with: APPOINTMENT_DOCTOR_RELATIONS } },
+      where: and(eq(appointments.id, id), patientVisibleSql(appointments.patientId, user)),
+      with: { patient: true, doctor: { with: DOCTOR_NAME_RELATIONS } },
     })
 
     if (!appt) return c.json({ error: 'Not found' }, 404)
@@ -430,8 +386,10 @@ appointmentsApp.patch('/:id', async (c) => {
 
     // Past-appointment lock: history is immutable for non-admins; admins
     // can edit but must supply a reason which we persist on the audit row.
+    // A visit of an archived patient is found by an Administrator only (Task 8.20-B2a): for anyone else this
+    // read leaves it out, and the answer below is the one for a visit that does not exist.
     const existing = await db.query.appointments.findFirst({
-      where: eq(appointments.id, id),
+      where: and(eq(appointments.id, id), patientVisibleSql(appointments.patientId, user)),
     })
     if (!existing) return c.json({ error: 'Appointment not found' }, 404)
 
@@ -733,8 +691,10 @@ appointmentsApp.delete('/:id', async (c) => {
     const db = getDb(process.env.DATABASE_URL!)
     c.set('skipAudit', true)
 
+    // A visit of an archived patient is found by an Administrator only (Task 8.20-B2a): anyone else gets the
+    // answer for a visit that does not exist, and nothing is deleted.
     const appointment = await db.query.appointments.findFirst({
-      where: eq(appointments.id, id),
+      where: and(eq(appointments.id, id), patientVisibleSql(appointments.patientId, user)),
       with: { patient: true },
     })
 

@@ -3,6 +3,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { getDb } from '../db'
 import { doctors, doctorUnavailability, specialists } from '../db/schema'
+import { DOCTOR_NAME_RELATIONS, doctorForAnswer } from '../lib/appointment-doctor'
 import { withDoctorTitle } from '../lib/doctor-name'
 import { doctorRowSpecialty, specialtyLabels } from '../lib/doctor-specialty'
 import { logError } from '../lib/logger'
@@ -192,9 +193,20 @@ doctorsApp.get('/unavailability', async (c) => {
     const whereClause = doctorId ? eq(doctorUnavailability.doctorId, doctorId) : undefined
     const data = await db.query.doctorUnavailability.findMany({
       where: whereClause,
-      with: { doctor: { with: { user: true } } },
+      // The doctor's id and NAMED columns of his login and of his specialist (`lib/appointment-doctor.ts`):
+      // the whole login row (e-mail, phone, role, ban state) used to be sent, and a doctor made by Add
+      // specialist, who has no login of his own, had no name at all (P2-151).
+      with: { doctor: { columns: { id: true }, with: DOCTOR_NAME_RELATIONS } },
     })
-    return c.json({ success: true, data })
+    // `doctor.user` is the doctor's name and login id, whichever of the three sources they came from: the
+    // same answer the appointment reads give, so a screen names a block's doctor as it names a visit's.
+    return c.json({
+      success: true,
+      data: data.map((block) => ({
+        ...block,
+        doctor: block.doctor ? doctorForAnswer(block.doctor) : block.doctor,
+      })),
+    })
   } catch (error) {
     logError(error, { route: 'doctors.unavailability.list', userId: user.id })
     return c.json({ error: 'Failed to fetch unavailability' }, 500)

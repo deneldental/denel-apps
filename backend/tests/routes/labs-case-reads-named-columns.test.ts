@@ -199,16 +199,29 @@ describe('the columns a lab case read may carry', () => {
 
 // ── The three reads ───────────────────────────────────────────────────────────
 
+/**
+ * `GET /cases/expense-ready` (the daily report's "Lab bills to pay") keeps every case, archived patient or not,
+ * so it also asks for the patient's `archived` flag, to answer `patient: null` for an archived patient to anyone
+ * but an Administrator (Task 8.20-B2b). It asks for the flag and never sends it: the answer test below, and
+ * tests/routes/archived-patient-other-lists.test.ts, hold that.
+ */
+const EXPENSE_READY_PATIENT_COLUMNS = { ...LAB_CASE_PATIENT_COLUMNS, archived: true }
+
 describe.each([
-  ['GET /api/labs/cases/expense-ready', '/cases/expense-ready', 'findMany'],
-  ['GET /api/labs/cases/:id', '/cases/case-1', 'findFirst'],
-  ['GET /api/labs/cases (the list)', '/cases', 'findMany'],
-] as const)('%s', (_name, path, read) => {
+  [
+    'GET /api/labs/cases/expense-ready',
+    '/cases/expense-ready',
+    'findMany',
+    EXPENSE_READY_PATIENT_COLUMNS,
+  ],
+  ['GET /api/labs/cases/:id', '/cases/case-1', 'findFirst', LAB_CASE_PATIENT_COLUMNS],
+  ['GET /api/labs/cases (the list)', '/cases', 'findMany', LAB_CASE_PATIENT_COLUMNS],
+] as const)('%s', (_name, path, read, patientColumns) => {
   it('asks for named patient and vendor columns, never the whole rows', async () => {
     const { relations } = await relationsOf(path)
 
     expect(asked[0].read).toBe(read)
-    expect(relations?.patient).toEqual({ columns: LAB_CASE_PATIENT_COLUMNS })
+    expect(relations?.patient).toEqual({ columns: patientColumns })
     expect(relations?.vendor).toEqual({ columns: LAB_CASE_VENDOR_COLUMNS })
     // `true` (the whole row) is what these reads used to ask for.
     expect(relations?.patient).not.toBe(true)
@@ -224,7 +237,14 @@ describe.each([
     const vendorAsked = Object.keys(
       (relations?.vendor as { columns: Record<string, boolean> }).columns
     )
-    expect(patientAsked.filter((k) => PATIENT_KEYS_NOT_SENT.includes(k))).toEqual([])
+    // The one column outside the screens' list is `archived`, and only on expense-ready.
+    const allowedExtra = Object.keys(patientColumns).filter((k) => !(k in LAB_CASE_PATIENT_COLUMNS))
+    expect(
+      patientAsked.filter((k) => PATIENT_KEYS_NOT_SENT.includes(k) && !allowedExtra.includes(k))
+    ).toEqual([])
+    expect(allowedExtra).toEqual(
+      read === 'findMany' && path.includes('expense-ready') ? ['archived'] : []
+    )
     expect(vendorAsked.filter((k) => VENDOR_KEYS_NOT_SENT.includes(k))).toEqual([])
   })
 

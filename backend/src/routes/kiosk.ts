@@ -39,6 +39,7 @@ import {
 import { logError, logWarn } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { normalizeEmail } from '../lib/normalize-email'
+import { activePatientsOnly } from '../lib/patient-visibility'
 import { isUniqueViolation } from '../lib/pg-errors'
 import { clientIp, createRateLimiter } from '../lib/rate-limiter'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
@@ -1128,6 +1129,24 @@ kioskApp.get('/xrays/types', async (c) => {
   }
 })
 
+/**
+ * Is this a patient a kiosk may attach a capture or a signature to? An ARCHIVED patient is not (Task
+ * 8.20-B2b): a kiosk session belongs to a station and its operator, never to an Administrator, so for the
+ * kiosk the rule is the one for everyone but one. The two lookups below leave archived patients out, and the
+ * two writes that take a patient id in the body ask this before they write.
+ */
+async function kioskPatientIsActive(
+  db: ReturnType<typeof getDb>,
+  patientId: string
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: patients.id })
+    .from(patients)
+    .where(and(eq(patients.id, patientId), activePatientsOnly()))
+    .limit(1)
+  return !!row
+}
+
 // GET /xrays/patients?q= — minimal patient lookup so the operator can attach the capture.
 kioskApp.get('/xrays/patients', async (c) => {
   const ctx = await verifyKioskSession(c, 'xrays')
@@ -1139,7 +1158,12 @@ kioskApp.get('/xrays/patients', async (c) => {
     const rows = await db
       .select({ id: patients.id, name: patients.name, phone: patients.phone })
       .from(patients)
-      .where(or(ilike(patients.name, `%${q}%`), ilike(patients.phone, `%${q}%`)))
+      .where(
+        and(
+          or(ilike(patients.name, `%${q}%`), ilike(patients.phone, `%${q}%`)),
+          activePatientsOnly()
+        )
+      )
       .limit(10)
     return c.json({ success: true, data: rows })
   } catch (error: unknown) {
@@ -1205,6 +1229,9 @@ kioskApp.post('/xrays', async (c) => {
 
   const db = getDb(process.env.DATABASE_URL!)
   try {
+    if (!(await kioskPatientIsActive(db, body.patientId))) {
+      return c.json({ error: 'Patient not found' }, 404)
+    }
     const attribution = `[Kiosk capture · operator ${ctx.staffId} · device ${ctx.deviceId}]`
     const [row] = await db
       .insert(xrayRecords)
@@ -1339,7 +1366,12 @@ kioskApp.get('/consents/patients', async (c) => {
     const rows = await db
       .select({ id: patients.id, name: patients.name, phone: patients.phone })
       .from(patients)
-      .where(or(ilike(patients.name, `%${q}%`), ilike(patients.phone, `%${q}%`)))
+      .where(
+        and(
+          or(ilike(patients.name, `%${q}%`), ilike(patients.phone, `%${q}%`)),
+          activePatientsOnly()
+        )
+      )
       .limit(10)
     return c.json({ success: true, data: rows })
   } catch (error: unknown) {
@@ -1371,6 +1403,9 @@ kioskApp.post('/consents/sign', async (c) => {
       where: and(eq(documentTemplates.id, body.templateId), eq(documentTemplates.isActive, true)),
     })
     if (!tpl) return c.json({ error: 'Template not found or inactive' }, 404)
+    if (!(await kioskPatientIsActive(db, body.patientId))) {
+      return c.json({ error: 'Patient not found' }, 404)
+    }
 
     const attribution = `[Kiosk consent · operator ${ctx.staffId} · device ${ctx.deviceId}]`
 

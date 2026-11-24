@@ -38,6 +38,13 @@ import { claimCreditHeldBack } from '../../src/lib/refundable-credit'
 import { anyUserId, makePatient } from './_fixtures'
 import { noDb, withRollback } from './_setup'
 
+/**
+ * These tests are about the service's own rules, not the archived-patient rule (archived-patient-lists.test.ts
+ * proves that one): they read as the Administrator, who sees every patient. The option is required (Fix round 1,
+ * M-2), so every call says which view it is.
+ */
+const ADMIN_VIEW = { hideArchivedPatients: false } as const
+
 const SENTENCE = (heldBack: string, refundable: string) =>
   `GHS ${heldBack} of this patient's credit is held back while an insurance claim of theirs is unpaid, so only GHS ${refundable} can be refunded now. The rest can be refunded once the insurer's payment is recorded.`
 
@@ -139,7 +146,7 @@ async function patientWithDepositAndClaim(tx: DB, name: string) {
 }
 
 const listed = async (tx: DB, patientId: string) =>
-  (await getPatientsWithCredit(tx)).find((p) => p.patientId === patientId)
+  (await getPatientsWithCredit(tx, ADMIN_VIEW)).find((p) => p.patientId === patientId)
 
 describe.skipIf(noDb)('the refund list — what can be refunded [P2-81a]', () => {
   it('lists the deposit as refundable and the unreconciled claim as held back', async () => {
@@ -190,7 +197,7 @@ describe.skipIf(noDb)('the refund list — what can be refunded [P2-81a]', () =>
       const plain = await makePatient(tx, 'IT Plain Wallet')
       await recordLegacyPayment(tx, { patientId: plain, amount: 5000, method: 'cash' }, userId)
 
-      const ids = (await getPatientsWithCredit(tx)).map((p) => p.patientId)
+      const ids = (await getPatientsWithCredit(tx, ADMIN_VIEW)).map((p) => p.patientId)
 
       expect(ids.indexOf(plain)).toBeGreaterThanOrEqual(0)
       expect(ids.indexOf(mostlyClaim)).toBeGreaterThanOrEqual(0)

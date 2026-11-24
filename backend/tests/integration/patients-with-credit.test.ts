@@ -47,6 +47,13 @@ import {
 } from './_fixtures'
 import { noDb, withRollback } from './_setup'
 
+/**
+ * These tests are about the service's own rules, not the archived-patient rule (archived-patient-lists.test.ts
+ * proves that one): they read as the Administrator, who sees every patient. The option is required (Fix round 1,
+ * M-2), so every call says which view it is.
+ */
+const ADMIN_VIEW = { hideArchivedPatients: false } as const
+
 /** What the General Ledger holds for one patient on 2200 Patient Deposits (credit minus debit). */
 async function glDeposits(tx: DB, patientId: string): Promise<number> {
   const r = await tx.execute<{ balance: string }>(sql`
@@ -124,7 +131,7 @@ describe.skipIf(noDb)('getPatientsWithCredit', () => {
         .returning()
       await tx.insert(schema.patientWallets).values({ patientId: noCredit.id, creditBalance: 0 })
 
-      return getPatientsWithCredit(tx)
+      return getPatientsWithCredit(tx, ADMIN_VIEW)
     })
 
     const holder = result.find((p) => p.name === 'Credit Holder')
@@ -149,7 +156,9 @@ describe.skipIf(noDb)('getPatientsWithCredit', () => {
         })
       ).toBeUndefined()
 
-      const listed = (await getPatientsWithCredit(tx)).find((p) => p.patientId === patientId)
+      const listed = (await getPatientsWithCredit(tx, ADMIN_VIEW)).find(
+        (p) => p.patientId === patientId
+      )
 
       expect(listed?.depositBalance).toBe(25050)
       expect(listed?.name).toBe('IT Wallet Only')
@@ -171,7 +180,7 @@ describe.skipIf(noDb)('getPatientsWithCredit', () => {
         .insert(schema.patientBalances)
         .values({ patientId: noWallet, depositBalance: 7000, arBalance: 0 })
 
-      const listed = await getPatientsWithCredit(tx)
+      const listed = await getPatientsWithCredit(tx, ADMIN_VIEW)
 
       expect(listed.some((p) => p.patientId === emptyWallet)).toBe(false)
       expect(listed.some((p) => p.patientId === noWallet)).toBe(false)
@@ -185,7 +194,7 @@ describe.skipIf(noDb)('getPatientsWithCredit', () => {
       await tx.insert(schema.patientWallets).values({ patientId: small, creditBalance: 1000 })
       await tx.insert(schema.patientWallets).values({ patientId: big, creditBalance: 99000 })
 
-      const ids = (await getPatientsWithCredit(tx)).map((p) => p.patientId)
+      const ids = (await getPatientsWithCredit(tx, ADMIN_VIEW)).map((p) => p.patientId)
 
       expect(ids.indexOf(big)).toBeGreaterThanOrEqual(0)
       expect(ids.indexOf(big)).toBeLessThan(ids.indexOf(small))
@@ -387,7 +396,7 @@ describe.skipIf(noDb)('postRefund — only a method that moves money out of the 
       const patientId = await makePatient(tx, 'IT Refundable Deposit')
       await recordLegacyPayment(tx, { patientId, amount: 15000, method: 'cash' }, userId)
       expect(
-        (await getPatientsWithCredit(tx)).find((p) => p.patientId === patientId)
+        (await getPatientsWithCredit(tx, ADMIN_VIEW)).find((p) => p.patientId === patientId)
       ).toMatchObject({ depositBalance: 15000 })
 
       await postRefund(tx, { patientId, amount: 6000, method: 'cash' }, userId)
@@ -395,14 +404,16 @@ describe.skipIf(noDb)('postRefund — only a method that moves money out of the 
       expect(await walletOf(tx, patientId)).toBe(9000)
       expect(await glDeposits(tx, patientId)).toBe(9000)
       expect(
-        (await getPatientsWithCredit(tx)).find((p) => p.patientId === patientId)
+        (await getPatientsWithCredit(tx, ADMIN_VIEW)).find((p) => p.patientId === patientId)
       ).toMatchObject({ depositBalance: 9000 })
 
       await postRefund(tx, { patientId, amount: 9000, method: 'cash' }, userId)
 
       expect(await walletOf(tx, patientId)).toBe(0)
       expect(await glDeposits(tx, patientId)).toBe(0)
-      expect((await getPatientsWithCredit(tx)).some((p) => p.patientId === patientId)).toBe(false)
+      expect(
+        (await getPatientsWithCredit(tx, ADMIN_VIEW)).some((p) => p.patientId === patientId)
+      ).toBe(false)
     })
   })
 })

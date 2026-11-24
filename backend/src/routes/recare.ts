@@ -8,6 +8,7 @@ import { recordCompletion } from '../lib/activity-completions-service'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { reminderMessageRefusal } from '../lib/reminder-text-check'
 import { denyUnless } from '../lib/route-access'
@@ -66,6 +67,9 @@ recareApp.get('/', async (c) => {
       const cutoff = addDays(new Date(), Number(dueWithinDays))
       conditions.push(lte(recarePlans.nextAlertDate, cutoff))
     }
+    // An archived patient's recall plans are the Administrator's (Task 8.20-B2b).
+    const visible = patientVisibleSql(recarePlans.patientId, user)
+    if (visible) conditions.push(visible)
 
     const data = await db.query.recarePlans.findMany({
       where: conditions.length ? and(...conditions) : undefined,

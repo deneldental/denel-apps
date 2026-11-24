@@ -66,6 +66,7 @@ function NavSubLink({ item, pathname }: { item: NavSubItem; pathname: string }) 
   return (
     <Link
       to={item.to}
+      aria-current={isActive ? 'page' : undefined}
       className={cn(
         'flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors',
         isActive
@@ -79,7 +80,8 @@ function NavSubLink({ item, pathname }: { item: NavSubItem; pathname: string }) 
 }
 
 // ─── Collapsed: direct link ───────────────────────────────────────────────────
-// Hover → tooltip anchored to right edge with arrow. Click → navigate.
+// Hover → tooltip anchored to right edge with arrow. Click → navigate. Only the icon is drawn, so the
+// link carries its label as its accessible name (P2-149): a screen reader would say just "link" otherwise.
 
 function CollapsedDirectLink({ item }: { item: NavItem }) {
   const { pathname } = useLocation()
@@ -90,6 +92,8 @@ function CollapsedDirectLink({ item }: { item: NavItem }) {
       <TooltipTrigger asChild>
         <Link
           to={item.to}
+          aria-label={item.label}
+          aria-current={isActive ? 'page' : undefined}
           className={cn(
             collapsedIconBase,
             isActive
@@ -107,7 +111,7 @@ function CollapsedDirectLink({ item }: { item: NavItem }) {
 
 // ─── Collapsed: group with children ──────────────────────────────────────────
 // Hover → tooltip with group label anchored to right edge with arrow.
-// Click → DropdownMenu flyout listing all children.
+// Click → DropdownMenu flyout listing all children. Icon only, so the button is named by the group's label.
 
 function CollapsedGroupMenu({ item }: { item: NavItem }) {
   const { pathname, search } = useLocation()
@@ -122,6 +126,7 @@ function CollapsedGroupMenu({ item }: { item: NavItem }) {
           <DropdownMenuTrigger asChild>
             <button
               type="button"
+              aria-label={item.label}
               className={cn(
                 collapsedIconBase,
                 isChildActive
@@ -194,6 +199,7 @@ function NavGroup({ item, isCollapsed }: { item: NavItem; isCollapsed: boolean }
     return (
       <Link
         to={item.to}
+        aria-current={isSelfActive ? 'page' : undefined}
         className={cn(
           'flex items-center gap-3 rounded-lg px-3 py-2 transition-all',
           isSelfActive
@@ -274,7 +280,13 @@ export function Sidebar({ isCollapsed, permissions, signedIn = true }: SidebarPr
             isCollapsed ? 'justify-center px-2' : 'px-4'
           )}
         >
-          <Link className="flex items-center gap-2 min-w-0" to="/dashboard">
+          {/* Collapsed, only the mark is drawn: name where the link goes, so it is not mistaken for the
+              Overview entry below it. Expanded, the wordmark's alt or the clinic name names it. */}
+          <Link
+            className="flex items-center gap-2 min-w-0"
+            to="/dashboard"
+            aria-label={isCollapsed ? `${branding.shortName || 'Clinic'} home` : undefined}
+          >
             {!isCollapsed && branding.logoHorizontalUrl ? (
               // Expanded, with a horizontal logo uploaded (Brand Assets):
               // the wordmark replaces icon + name, as the tab's preview shows.

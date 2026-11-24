@@ -139,8 +139,8 @@ export function MonthView({
                   {visibleEvents.map((event) => {
                     if (event.type !== 'appointment') {
                       // Block-time rows resolve against the `blocked` status
-                      // overlay. The helper returns the overlay label so
-                      // the body shows "Doctor Blocked" consistently.
+                      // overlay for their colours; the text is the event's own
+                      // title: whose time it is ("Dr. Mathias Elorm · Blocked").
                       const colour = getAppointmentColour(null, 'blocked', appointmentTypesLookup)
                       return (
                         <div
@@ -156,7 +156,7 @@ export function MonthView({
                           }}
                           className="text-xs px-2 py-1 rounded truncate cursor-pointer hover:brightness-95"
                         >
-                          {format(event.date, 'HH:mm')} {colour.label ?? event.title}
+                          {format(event.date, 'HH:mm')} {event.title}
                         </div>
                       )
                     }

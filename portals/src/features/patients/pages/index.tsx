@@ -33,9 +33,12 @@ export default function PatientsPage() {
   }, [searchParams])
   const _tagKey = tagIds.join(',')
 
-  // C5 — Active/Archived view, mirrored in the URL (`?view=archived`).
+  // C5 — Active/Archived view, mirrored in the URL (`?view=archived`). An archived patient is visible only to
+  // an administrator (the server answers anyone else 403 for that list), so for everyone else the view is the
+  // Active list whatever the address says: a hand-typed `?view=archived` never asks for archived patients.
+  // `isAdmin` reads false until the permissions have loaded, and the list is not read before then either.
   const view: 'active' | 'archived' =
-    searchParams.get('view') === 'archived' ? 'archived' : 'active'
+    isAdmin && searchParams.get('view') === 'archived' ? 'archived' : 'active'
   function handleViewChange(next: string) {
     const params = new URLSearchParams(searchParams)
     if (next === 'archived') params.set('view', 'archived')
@@ -140,12 +143,16 @@ export default function PatientsPage() {
         {canCreate && <AddPatientSheet onCreated={handlePatientCreated} />}
       </div>
 
-      <Tabs value={view} onValueChange={handleViewChange}>
-        <TabsList>
-          <TabsTrigger value="active">Active</TabsTrigger>
-          <TabsTrigger value="archived">Archived</TabsTrigger>
-        </TabsList>
-      </Tabs>
+      {/* The tab bar exists to reach the Archived list, which only an administrator may see: for anyone
+          else there is nothing to switch to, so no bar is drawn at all (not even a lone "Active" tab). */}
+      {isAdmin && (
+        <Tabs value={view} onValueChange={handleViewChange}>
+          <TabsList>
+            <TabsTrigger value="active">Active</TabsTrigger>
+            <TabsTrigger value="archived">Archived</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      )}
 
       <PatientTable
         data={rows}

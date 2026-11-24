@@ -388,6 +388,153 @@ describe('saving an edit with "Send SMS notification" ticked says what happened 
   })
 })
 
+// Task 8.20-C (P2-152): after "Save Changes" the dialog read the OLD status and time. The server answered 200
+// and held "rescheduled" at the new time, the calendar behind the dialog updated, but the dialog kept
+// "Confirmed ... 3:30 PM - 4:00 PM" until it was closed and opened again, and there was no sign that the
+// save had gone through. It now shows what the server answered, and keeps its own "updated" toast.
+describe('after Save Changes the dialog shows what was saved (P2-152)', () => {
+  // Tomorrow 15:30 for 30 minutes: not a past visit, so every control of a confirmed visit is on offer.
+  const START = (() => {
+    const d = new Date()
+    d.setDate(d.getDate() + 1)
+    d.setHours(15, 30, 0, 0)
+    return d
+  })()
+  const confirmed = () => ({ ...visit('confirmed', START), type: 'consultation' })
+
+  /** The server's answer to a change: the stored row after it (a confirmed visit that really moved comes
+   *  back "rescheduled", P2-128), scalars only, as `PATCH /api/appointments/:id` answers. */
+  function answerWith(over: Record<string, unknown>) {
+    vi.mocked(updateAppointment).mockImplementation((async (
+      _id: string,
+      data: { date?: Date; notes?: string | null }
+    ) => ({
+      success: true,
+      smsSent: false,
+      data: {
+        id: 'appt-1',
+        patientId: 'pat-1',
+        doctorId: 'doc-1',
+        durationMinutes: 30,
+        type: 'consultation',
+        notes: data.notes ?? null,
+        // The server stores the time it was sent and answers it as text.
+        date: (data.date ?? START).toISOString(),
+        ...over,
+      },
+    })) as never)
+  }
+
+  beforeEach(() => {
+    vi.mocked(api.get).mockResolvedValue({
+      success: true,
+      data: { id: 'pat-1', name: 'Ama Mensah', phone: '0240000001' },
+    } as never)
+  })
+  afterEach(() => {
+    // The answers above are this block's: the file's other blocks get the plain success back.
+    vi.mocked(updateAppointment).mockResolvedValue({ success: true } as never)
+  })
+
+  it('a moved visit shows its new status and time in the read view, without being reopened', async () => {
+    answerWith({ status: 'rescheduled' })
+    mount(confirmed())
+    expect(screen.getByText('confirmed')).toBeInTheDocument()
+    expect(screen.getByText(/3:30 PM\s*-\s*4:00 PM/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
+    fireEvent.change(await screen.findByLabelText('Time'), { target: { value: '16:30' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    // The read view again, with what the server holds: the new status and the new time.
+    expect(await screen.findByText('rescheduled')).toBeInTheDocument()
+    expect(screen.getByText(/4:30 PM\s*-\s*5:00 PM/)).toBeInTheDocument()
+    expect(screen.queryByText('confirmed')).not.toBeInTheDocument()
+    expect(screen.queryByText(/3:30 PM/)).not.toBeInTheDocument()
+    // The dialog's own success sentence is said (it was there all along), and the dialog stays open.
+    expect(toast.success).toHaveBeenCalledWith('Appointment rescheduled successfully.')
+  })
+
+  it('an edited note is shown too', async () => {
+    answerWith({ status: 'confirmed' })
+    mount(confirmed())
+    expect(screen.getByText('No description provided.')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.change(await screen.findByPlaceholderText('Add notes...'), {
+      target: { value: 'Bring your X-rays' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    expect(await screen.findByText('Bring your X-rays')).toBeInTheDocument()
+    expect(screen.queryByText('No description provided.')).not.toBeInTheDocument()
+    expect(toast.success).toHaveBeenCalledWith('Appointment updated successfully.')
+  })
+
+  it('a refused save shows nothing new: the visit is as it was', async () => {
+    vi.mocked(updateAppointment).mockResolvedValue({
+      success: false,
+      error: 'This appointment was just changed by someone else.',
+    } as never)
+    mount(confirmed())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
+    fireEvent.change(await screen.findByLabelText('Time'), { target: { value: '16:30' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('This appointment was just changed by someone else.')
+    )
+    // Still in the form, with what was typed: nothing was saved.
+    expect(screen.getByLabelText('Time')).toHaveValue('16:30')
+    expect(toast.success).not.toHaveBeenCalled()
+  })
+
+  it('a cancelled visit reads cancelled at once, and offers nothing more to do', async () => {
+    answerWith({ status: 'cancelled' })
+    mount(confirmed())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel appointment' }))
+
+    expect(await screen.findByText('cancelled')).toBeInTheDocument()
+    expect(screen.queryByText('confirmed')).not.toBeInTheDocument()
+    expect(button('Cancel appointment')).not.toBeInTheDocument()
+    expect(toast.success).toHaveBeenCalledWith('Appointment cancelled successfully.')
+  })
+
+  it('a fresher copy from the parent takes over from what the save answered', async () => {
+    answerWith({ status: 'rescheduled' })
+    const onOpenChange = vi.fn()
+    const first = confirmed()
+    const view = renderWithRouter(
+      <AppointmentDetailDialog open onOpenChange={onOpenChange} appointment={first} />
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
+    fireEvent.change(await screen.findByLabelText('Time'), { target: { value: '16:30' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await screen.findByText('rescheduled')
+
+    // The list behind the dialog reloads: its row for this visit is the truth from then on (the doctor
+    // was changed by someone else in the meantime).
+    view.rerender(
+      <AppointmentDetailDialog
+        open
+        onOpenChange={onOpenChange}
+        appointment={{
+          ...first,
+          status: 'rescheduled',
+          date: new Date(START.getTime() + 60 * 60_000),
+          doctor: { user: { name: 'Dr. Mensah' } },
+        }}
+      />
+    )
+
+    expect(await screen.findByText('Dr. Mensah')).toBeInTheDocument()
+    expect(screen.queryByText('Dr. Owusu')).not.toBeInTheDocument()
+    expect(screen.getByText(/4:30 PM\s*-\s*5:00 PM/)).toBeInTheDocument()
+  })
+})
+
 // Task 8.8 (P2-24): "Mark completed" asks first. A completed visit moves to Done and cannot be reopened
 // (the server refuses it: reopening could disturb commission and stock), so one stray click must not do it.
 describe('Mark completed asks first (P2-24)', () => {

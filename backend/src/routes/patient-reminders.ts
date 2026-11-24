@@ -9,6 +9,7 @@ import { getDb } from '../db'
 import { patientReminders } from '../db/schema'
 import { createAuditLog } from '../lib/audit'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -48,6 +49,10 @@ patientRemindersApp.get('/', async (c) => {
   if (status) conditions.push(eq(patientReminders.status, status))
   if (dueBefore) conditions.push(lte(patientReminders.reminderDate, new Date(dueBefore)))
   if (assignedToMe === 'true') conditions.push(eq(patientReminders.assignedToId, user.id))
+  // An archived patient's reminders are the Administrator's (Task 8.20-B2a). A reminder for a specialist has no
+  // patient (a NULL id), and stays on the list. The list's total counts through the same condition.
+  const visible = patientVisibleSql(patientReminders.patientId, user)
+  if (visible) conditions.push(visible)
 
   const where = conditions.length > 0 ? and(...conditions) : undefined
 

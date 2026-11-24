@@ -66,6 +66,13 @@ export type ApiResponse<T = unknown> = {
   reused?: boolean
   details?: unknown
   status?: string
+  /**
+   * The HTTP status of an answer that failed (404, 409, 500, …), set by this client and never by the server
+   * (`status` above is a string some bodies carry for their own record). A screen that has to tell one
+   * failure from another reads this, never the words of `error`. Not set for a 401 (the session handler's
+   * business), a 403 (its `code`, and `isForbiddenError`) or a request that got no answer at all.
+   */
+  httpStatus?: number
   count?: number
   /** Field-level zod validation issues returned by the backend on a 400. */
   issues?: Array<{ path?: (string | number)[]; message: string }>
@@ -124,6 +131,14 @@ function forbiddenAnswer<T>(raw: string): ApiResponse<T> {
     success: false,
     error: sentence && !BARE_REFUSAL.test(sentence) ? sentence : FORBIDDEN_MESSAGE,
   }
+}
+
+/**
+ * A failed answer's JSON body, kept as the server wrote it, with the HTTP status that came with it. A body
+ * that is not an object (a list) is returned as it is.
+ */
+function withHttpStatus<T>(body: ApiResponse<T>, status: number): ApiResponse<T> {
+  return Array.isArray(body) ? body : { ...body, httpStatus: status }
 }
 
 /** Default request timeout. Overridable per call via `options.timeout`. */
@@ -237,12 +252,14 @@ export async function apiClient<T>(
       return {
         success: false,
         error: `Request failed (${response.status})`,
+        httpStatus: response.status,
       }
     }
     const trimmed = raw.trimStart()
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
-        return JSON.parse(raw) as ApiResponse<T>
+        const body = JSON.parse(raw) as ApiResponse<T>
+        return response.ok ? body : withHttpStatus(body, response.status)
       } catch {
         // fall through to the non-JSON path
       }
@@ -251,6 +268,7 @@ export async function apiClient<T>(
       return {
         success: false,
         error: `Request failed (${response.status})`,
+        httpStatus: response.status,
       }
     }
     return { success: false, error: 'Unexpected non-JSON response from server' }

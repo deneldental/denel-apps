@@ -21,6 +21,7 @@ import {
 } from '../db/schema'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { patientVisibleSql } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -47,6 +48,9 @@ insuranceClaimsApp.get('/claims', async (c) => {
   const conds = []
   if (companyId) conds.push(eq(insuranceClaims.companyId, companyId))
   if (status) conds.push(eq(insuranceClaims.status, status))
+  // An archived patient's claims are the Administrator's (Task 8.20-B2b).
+  const visible = patientVisibleSql(insuranceClaims.patientId, user)
+  if (visible) conds.push(visible)
 
   const rows = await db
     .select({

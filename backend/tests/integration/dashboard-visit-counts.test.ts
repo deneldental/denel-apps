@@ -19,6 +19,7 @@
  *   cd backend && node scripts/dev-local.mjs vitest run tests/integration/dashboard-visit-counts.test.ts
  */
 import { randomUUID } from 'node:crypto'
+import { eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DB } from '../../src/db'
@@ -51,7 +52,7 @@ vi.mock('../../src/lib/audit', () => ({
   auditMiddleware: () => async (_c: unknown, next: () => Promise<void>) => next(),
 }))
 
-import { payments } from '../../src/db/schema'
+import { patients, payments } from '../../src/db/schema'
 import { cache } from '../../src/lib/cache'
 import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
 import { dayKey } from '../../src/lib/received-payments'
@@ -139,6 +140,18 @@ async function seedVisitsToday(tx: DB) {
   const doctorId = await makeDoctor(tx)
   for (const status of TODAY_VISITS) {
     await makeAppointment(tx, { patientId, doctorId, status, date: new Date() })
+  }
+
+  // The same day of visits again, for an ARCHIVED patient (Task 8.20-B2a): an alert or a count is a to-do
+  // prompt, so none of them is in any number below. Were they counted, every figure the tests expect would
+  // be doubled.
+  const archivedId = await makePatient(tx, `IT Counts archived ${randomUUID().slice(0, 8)}`)
+  await tx
+    .update(patients)
+    .set({ archived: true, archivedAt: new Date() })
+    .where(eq(patients.id, archivedId))
+  for (const status of TODAY_VISITS) {
+    await makeAppointment(tx, { patientId: archivedId, doctorId, status, date: new Date() })
   }
 }
 

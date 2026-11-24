@@ -17,7 +17,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { actionsFor, isYesterday } from '@/features/appointments/appointment-actions'
@@ -98,16 +98,43 @@ interface AppointmentDetailDialogProps {
   isAdmin?: boolean
 }
 
+/**
+ * The fields of a saved visit that the read view shows and that the save's answer carries whole. The
+ * patient and the doctor are left out on purpose: the screen names them from relations the answer does not
+ * hold, so laying a new id over the old name would show a mismatch until the list comes back.
+ */
+const SAVED_FIELDS = ['date', 'status', 'type', 'notes', 'durationMinutes'] as const
+
 export function AppointmentDetailDialog({
   open,
   onOpenChange,
-  appointment,
+  appointment: appointmentProp,
   onUpdate,
   onDelete,
   readOnly = false,
   isAdmin = false,
 }: AppointmentDetailDialogProps) {
   const _navigate = useNavigate()
+  // What the last save or cancel answered, laid over the visit the dialog was given, for as long as the
+  // parent has not handed over a newer copy of it (a new object, from the reloaded list). The parent's
+  // copy is the row as the list held it a moment ago, so without this the read view kept the old status
+  // and time after "Save Changes" (P2-152).
+  const [saved, setSaved] = useState<{ base: Appointment; fields: Record<string, unknown> } | null>(
+    null
+  )
+  const appointment = useMemo(
+    () =>
+      appointmentProp && saved?.base === appointmentProp
+        ? { ...appointmentProp, ...saved.fields }
+        : appointmentProp,
+    [appointmentProp, saved]
+  )
+  // The visit the dialog was handed in its LATEST render. `showSaved` runs after the server has answered, so
+  // it must not take the visit of the render that built it: a reload may have handed over a newer copy while
+  // the answer was on its way, and the saved fields belong over the copy that is on screen when it arrives
+  // (review m1).
+  const latestAppointment = useRef(appointmentProp)
+  latestAppointment.current = appointmentProp
   const [isEditMode, setIsEditMode] = useState(false)
   const [isRescheduleMode, setIsRescheduleMode] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
@@ -209,8 +236,15 @@ export function AppointmentDetailDialog({
     })
   }, [appointment, blockTimes])
 
+  // The form is seeded from the visit when it is opened, and again when the form is left (Save or Cancel), but
+  // NOT while the same visit is being edited: the list behind the dialog reloads (a refocused tab, a patient's
+  // answer on the reminder link) and hands over a new row for the visit, and seeding again then put back the
+  // note a receptionist had typed and the time she had moved (review I1). A different visit is a new form.
+  const seededFor = useRef<string | null>(null)
   useEffect(() => {
     if (!appointment) return
+    if (isEditMode && seededFor.current === appointment.id) return
+    seededFor.current = appointment.id
 
     const appointmentDate = new Date(appointment.date)
     const dateStr = new Date(
@@ -233,7 +267,7 @@ export function AppointmentDetailDialog({
       patientId: appointment.patientId || '',
       doctorId: appointment.doctorId || '',
     })
-  }, [appointment])
+  }, [appointment, isEditMode])
 
   // Fetch the Google Calendar sync status for the row we're viewing — for an administrator only (P2-07):
   // it is the Google Calendar set-up ("Not configured on server", a re-sync button), not something a
@@ -314,6 +348,18 @@ export function AppointmentDetailDialog({
       default:
         return 'outline'
     }
+  }
+
+  /** Show what the server answered for the visit now, without waiting for the list to reload. */
+  function showSaved(answer: unknown) {
+    const base = latestAppointment.current
+    if (!base || !answer || typeof answer !== 'object') return
+    const row = answer as Record<string, unknown>
+    const fields: Record<string, unknown> = {}
+    for (const key of SAVED_FIELDS) {
+      if (key in row) fields[key] = row[key]
+    }
+    setSaved({ base, fields })
   }
 
   const handleSave = async () => {
@@ -399,6 +445,7 @@ export function AppointmentDetailDialog({
         } else {
           toast.success(`${done} successfully.`)
         }
+        showSaved(result.data)
         setIsEditMode(false)
         setIsRescheduleMode(false)
         onUpdate?.()
@@ -461,6 +508,7 @@ export function AppointmentDetailDialog({
 
       if (result.success) {
         toast.success('Appointment cancelled successfully.')
+        showSaved(result.data)
         onUpdate?.()
       } else {
         toast.error(result.error || 'Failed to cancel appointment.')

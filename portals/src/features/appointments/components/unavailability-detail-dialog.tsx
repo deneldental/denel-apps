@@ -3,6 +3,7 @@ import { Calendar, Clock, Loader2, Trash2, User } from 'lucide-react'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
+import { blockDoctorName } from '@/features/appointments/block-doctor'
 import { deleteUnavailability } from '@/lib/actions/doctor-availability'
 import { useCan } from '@/lib/permissions-context'
 import {
@@ -104,7 +105,7 @@ export function UnavailabilityDetailDialog({
               <div className="flex-1 space-y-1">
                 <div className="text-xs text-muted-foreground">Doctor</div>
                 <div className="text-sm font-medium">
-                  {unavailability.doctor?.user?.name || 'Unknown Doctor'}
+                  {blockDoctorName(unavailability) ?? 'Unknown Doctor'}
                 </div>
               </div>
             </div>

@@ -88,7 +88,19 @@ export function AppointmentsShell({
   const [addSheetOpen, setAddSheetOpen] = useState(false)
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(undefined)
   const [timelineDate, setTimelineDate] = useState<Date>(new Date())
-  const [selectedAppointment, setSelectedAppointment] = useState<Appointment | null>(null)
+  // The visit the details dialog shows: always the FRESHEST copy of it that the page has handed over. It starts
+  // as the row that was clicked and follows that visit's row of the list each time a reload brings a new one,
+  // so after a save or a cancel, while the list behind the dialog reloads, the open dialog reads what the list
+  // now holds (P2-152). When the list stops holding the visit (a scoped doctor's list drops a cancelled one; a
+  // visit moved out of the months the page loads), what stays is the last row it held, not the row as it was
+  // clicked (review m1). The state is brought up to date while rendering, React's way for a value that
+  // follows a prop: it settles in one more pass, because the row found is then the one held.
+  const [openAppointment, setOpenAppointment] = useState<Appointment | null>(null)
+  const listRow = openAppointment
+    ? (appointments.find((a) => a.id === openAppointment.id) as Appointment | undefined)
+    : undefined
+  if (listRow && listRow !== openAppointment) setOpenAppointment(listRow)
+  const selectedAppointment = listRow ?? openAppointment
   const [isDetailDialogOpen, setIsDetailDialogOpen] = useState(false)
   const [selectedUnavailability, setSelectedUnavailability] = useState<Unavailability | null>(null)
   const [isUnavailabilityDialogOpen, setIsUnavailabilityDialogOpen] = useState(false)
@@ -102,7 +114,7 @@ export function AppointmentsShell({
   }
 
   function handleAppointmentClick(appointment: CalendarAppointment) {
-    setSelectedAppointment(appointment as Appointment)
+    setOpenAppointment(appointment as Appointment)
     setIsDetailDialogOpen(true)
   }
 
@@ -119,7 +131,7 @@ export function AppointmentsShell({
     if (!deepLinkAppointmentId) return
     const match = appointments.find((a) => a.id === deepLinkAppointmentId)
     if (match) {
-      setSelectedAppointment(match as Appointment)
+      setOpenAppointment(match as Appointment)
       setIsDetailDialogOpen(true)
       const next = new URLSearchParams(searchParams)
       next.delete('appointmentId')

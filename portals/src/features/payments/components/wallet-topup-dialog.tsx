@@ -140,7 +140,7 @@ export function WalletTopUpDialog({
         return
       }
 
-      toast.success(`Wallet topped up by ${formatCurrency(amountNum)}`)
+      toast.success(`Wallet topped up by ${formatCurrency(amountCents)}`)
       onPosted?.()
 
       const receiptRes = await api.get<ReceiptDataShape>(`/api/payments/${paymentId}/receipt`)
@@ -192,7 +192,7 @@ export function WalletTopUpDialog({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">Top-up</span>
-                  <span className="font-mono text-emerald-700">+{formatCurrency(amountNum)}</span>
+                  <span className="font-mono text-emerald-700">+{formatCurrency(amountCents)}</span>
                 </div>
                 <div className="flex justify-between border-t pt-1 mt-1">
                   <span className="font-medium">New balance</span>
@@ -282,7 +282,7 @@ export function WalletTopUpDialog({
               <Button type="submit" disabled={isSubmitting || !isValid}>
                 {isSubmitting
                   ? 'Posting…'
-                  : `Top up ${amountNum > 0 ? formatCurrency(amountNum) : ''}`}
+                  : `Top up ${amountNum > 0 ? formatCurrency(amountCents) : ''}`}
               </Button>
             </DialogFooter>
           </form>

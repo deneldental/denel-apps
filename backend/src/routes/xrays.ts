@@ -15,6 +15,7 @@ import { patients, xrayRecords, xrayShareAccessLog, xrayShareLinks, xrayTypes } 
 import { createAuditLog } from '../lib/audit'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { canSeeArchivedPatients, patientVisibleSql } from '../lib/patient-visibility'
 import { portalLink } from '../lib/public-urls'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
@@ -110,6 +111,12 @@ export interface XraySearchOpts {
   xrayTypeId?: string
   from?: string
   to?: string
+  /**
+   * Leave the X-rays of an archived patient out (for anyone but an Administrator): the page and its total.
+   * REQUIRED (Fix round 1, M-2): a caller that forgot it would list every archived patient's X-rays, and nothing
+   * would say so.
+   */
+  hideArchivedPatients: boolean
 }
 
 export async function searchXrayRecords(db: DB, opts: XraySearchOpts) {
@@ -117,6 +124,9 @@ export async function searchXrayRecords(db: DB, opts: XraySearchOpts) {
   const offset = opts.offset && opts.offset > 0 ? opts.offset : 0
 
   const conditions = []
+  // An archived patient's X-rays are the Administrator's (Task 8.20-B2b). `null` is "nobody is the
+  // Administrator": the route asks for this only when the caller is not one.
+  if (opts.hideArchivedPatients) conditions.push(patientVisibleSql(xrayRecords.patientId, null))
   if (opts.origin) conditions.push(eq(xrayRecords.origin, opts.origin))
   if (opts.xrayTypeId) conditions.push(eq(xrayRecords.xrayTypeId, opts.xrayTypeId))
   if (opts.from && !Number.isNaN(Date.parse(opts.from)))
@@ -166,6 +176,7 @@ xraysApp.get('/', async (c) => {
     xrayTypeId: c.req.query('xrayTypeId'),
     from: c.req.query('from'),
     to: c.req.query('to'),
+    hideArchivedPatients: !canSeeArchivedPatients(user),
   })
   return c.json({ success: true, ...result })
 })
@@ -255,8 +266,10 @@ xraysApp.get('/:id', async (c) => {
 
   const id = c.req.param('id')
   const db = getDb(env.DATABASE_URL)
+  // An X-ray of an archived patient is the Administrator's: for anyone else the 404 of an X-ray that does
+  // not exist (Task 8.20-B2b).
   const row = await db.query.xrayRecords.findFirst({
-    where: eq(xrayRecords.id, id),
+    where: and(eq(xrayRecords.id, id), patientVisibleSql(xrayRecords.patientId, user)),
     with: { type: true, patient: { columns: { id: true, name: true } } },
   })
   if (!row) return c.json({ error: 'Not found' }, 404)
@@ -284,7 +297,11 @@ xraysApp.patch('/:id', async (c) => {
       ? new Date(body.externalCapturedDate as string)
       : null
 
-  const [row] = await db.update(xrayRecords).set(updates).where(eq(xrayRecords.id, id)).returning()
+  const [row] = await db
+    .update(xrayRecords)
+    .set(updates)
+    .where(and(eq(xrayRecords.id, id), patientVisibleSql(xrayRecords.patientId, user)))
+    .returning()
   if (!row) return c.json({ error: 'Not found' }, 404)
   return c.json({ success: true, data: row })
 })
@@ -298,7 +315,10 @@ xraysApp.delete('/:id', async (c) => {
 
   const id = c.req.param('id')
   const db = getDb(env.DATABASE_URL)
-  const [row] = await db.delete(xrayRecords).where(eq(xrayRecords.id, id)).returning()
+  const [row] = await db
+    .delete(xrayRecords)
+    .where(and(eq(xrayRecords.id, id), patientVisibleSql(xrayRecords.patientId, user)))
+    .returning()
   if (!row) return c.json({ error: 'Not found' }, 404)
   return c.json({ success: true })
 })
@@ -329,11 +349,25 @@ xraysApp.post('/share', async (c) => {
   const db = getDb(env.DATABASE_URL)
 
   // Find the shared patientId (must all be same patient)
+  // The X-rays of an archived patient are not found for anyone but an Administrator: this door hands them to
+  // a person outside the clinic (Task 8.20-B2b).
   const records = await db
     .select()
     .from(xrayRecords)
-    .where(inArray(xrayRecords.id, body.xrayRecordIds))
-  if (records.length === 0) return c.json({ error: 'No X-ray records found' }, 404)
+    .where(
+      and(
+        inArray(xrayRecords.id, body.xrayRecordIds),
+        patientVisibleSql(xrayRecords.patientId, user)
+      )
+    )
+  // Every id asked for must have been found (Fix round 1, I-1): a list that names an X-ray this caller cannot see
+  // (an archived patient's) or one that does not exist is refused WHOLE, with the sentence of an empty find, so
+  // the link below can never hold an id that was not read here (the public verify route would hand its image
+  // addresses to the outside recipient). An id named twice counts once only when it is written the same way: the
+  // same id spelled with other capitals counts as two, one X-ray is found, and the list is refused (it fails
+  // closed). The audit row below counts the X-rays that were found and stored, never the ids that were asked for.
+  const askedFor = new Set<unknown>(body.xrayRecordIds)
+  if (records.length !== askedFor.size) return c.json({ error: 'No X-ray records found' }, 404)
   const patientId = records[0].patientId
   if (records.some((r) => r.patientId !== patientId)) {
     return c.json({ error: 'All X-rays must belong to the same patient' }, 400)
@@ -349,7 +383,8 @@ xraysApp.post('/share', async (c) => {
     .values({
       linkToken,
       accessCode,
-      xrayRecordIds: body.xrayRecordIds,
+      // The ids that were FOUND, never the ids that were asked for.
+      xrayRecordIds: records.map((r) => r.id),
       patientId,
       recipientName: body.recipientName,
       recipientContact: body.recipientContact ?? null,
@@ -367,7 +402,7 @@ xraysApp.post('/share', async (c) => {
     changes: {
       recipientName: body.recipientName,
       expiryDays,
-      xrayCount: body.xrayRecordIds.length,
+      xrayCount: records.length,
     },
   })
 

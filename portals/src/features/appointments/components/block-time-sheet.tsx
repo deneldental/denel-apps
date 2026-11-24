@@ -39,6 +39,7 @@ import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { apiErrorMessage } from '@/shared/lib/api-error'
 import { localDateISO, parseLocalDate } from '@/shared/lib/dates'
+import { useAppointmentTypeLabel } from '@/shared/utils/appointment-type-label'
 
 type Doctor = { id: string; user?: { name: string } | null }
 
@@ -67,6 +68,8 @@ export function BlockTimeSheet({
   onCreated,
 }: BlockTimeSheetProps) {
   const [open, setOpen] = useState(false)
+  // A visit's type as the clinic wrote it, for the overlap warning (P2-153): the row holds the stored name.
+  const typeLabel = useAppointmentTypeLabel({ enabled: open })
   const { isSubmitting, submit } = useSubmitGuard()
   const [isAllDay, setIsAllDay] = useState(false)
   const [selectedDoctorId, setSelectedDoctorId] = useState(
@@ -411,7 +414,7 @@ export function BlockTimeSheet({
                           <span className="text-muted-foreground">
                             {range ? ' · ' : ''}
                             {a.patientName ?? 'Unknown patient'}
-                            {a.appointmentTypeName ? ` · ${a.appointmentTypeName}` : ''}
+                            {a.appointmentTypeName ? ` · ${typeLabel(a.appointmentTypeName)}` : ''}
                           </span>
                         </li>
                       )

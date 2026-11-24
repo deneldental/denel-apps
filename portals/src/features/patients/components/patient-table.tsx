@@ -73,6 +73,10 @@ export type PatientRow = {
 
 // ─── Actions cell ─────────────────────────────────────────────────────────────
 
+/** What archiving does to who can see the patient and to the visits already booked (the owner's rule). */
+const ARCHIVE_NOTE =
+  'Archived patients disappear from every list except for administrators. Their booked visits stay booked.'
+
 function PatientActions({
   patient,
   onReload,
@@ -85,10 +89,10 @@ function PatientActions({
   isAdmin: boolean
 }) {
   const navigate = useNavigate()
-  // Archiving/restoring a patient record is withheld from the front desk (see
-  // bundle_clinical_full). Gate on the permission rather than the role id so
-  // the menu always matches what the API will actually allow.
-  const canDelete = useCan('patients', 'delete')
+  // Archiving and restoring a patient record are the administrator's: the API answers anyone else 403
+  // ADMINISTRATOR_ONLY, a custom role that holds `patients:delete` included, and it asks the permission as
+  // well. So an item needs both, and a button that could only be refused is not drawn.
+  const canArchive = useCan('patients', 'delete') && isAdmin
   // H5 — Edit had no permission check at all (only Delete/Archive did),
   // unlike the equivalent button on the Patient Detail page, which correctly
   // checks patients:update.
@@ -162,7 +166,7 @@ function PatientActions({
               Edit
             </DropdownMenuItem>
           )}
-          {canDelete && view === 'active' && (
+          {canArchive && view === 'active' && (
             <>
               <DropdownMenuSeparator />
               <DropdownMenuItem
@@ -177,7 +181,7 @@ function PatientActions({
               </DropdownMenuItem>
             </>
           )}
-          {canDelete && view === 'archived' && (
+          {canArchive && view === 'archived' && (
             <>
               <DropdownMenuSeparator />
               <DropdownMenuItem
@@ -220,6 +224,7 @@ function PatientActions({
         onConfirm={handleArchive}
         title="Archive Patient"
         description="The patient moves to the Archived tab and stops appearing in the active list, pickers and reports. All history is kept."
+        note={ARCHIVE_NOTE}
         itemName={patient.name}
       />
       <AdminPasswordDialog
