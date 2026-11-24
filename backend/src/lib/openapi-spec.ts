@@ -2061,7 +2061,7 @@ export const openapiSpec = {
         tags: ['Finance'],
         summary: 'Overdue and outstanding payment plans',
         description:
-          'Both kinds unless ?status narrows it. overdueAmount is the instalments due so far minus the POSTED allocations to the plan.',
+          "Both kinds unless ?status narrows it. overdueAmount is the schedule's installments dated before today (UTC), a waived one left out, less what was paid (the POSTED allocations to the plan).",
         parameters: [
           {
             name: 'status',
@@ -2402,7 +2402,12 @@ export const openapiSpec = {
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
         ],
-        responses: { '200': { description: '{ smsSent, confirmationUrl }' } },
+        responses: {
+          '200': {
+            description:
+              '{ success, smsSent, confirmationUrl } on a sent text; a refused, held or thrown text answers { success: false, smsSent: false, smsError } with no confirmationUrl and leaves the visit as it was (no Sent stamp, the previous link restored)',
+          },
+        },
       },
     },
     // ── Doctors ────────────────────────────────────────────────────────────────

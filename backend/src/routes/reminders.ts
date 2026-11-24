@@ -16,6 +16,7 @@ import {
 import { overdueAmountForPatient } from '../lib/plan-overdue'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
+import { hubtelMessageId } from '../lib/sms-message-id'
 import { clinicNameForSms } from '../lib/sms-templates'
 import type { HonoEnv } from '../lib/types'
 
@@ -171,10 +172,20 @@ remindersApp.post('/payment', async (c) => {
       )
     }
 
-    // The send, outside the lock. It never throws by design; if it does, that is a failed send too.
+    // The send, outside the lock. It never throws by design; if it does, that is a failed send too. The
+    // reservation row above is the log row of this text (the cooldown reads it, and it is marked failed
+    // below), so `sendSMS` is asked to keep none of its own: one text, one row (P2-173).
     let result: Awaited<ReturnType<typeof sendSMS>>
     try {
-      result = await sendSMS([{ phone: recipientPhone, message }])
+      result = await sendSMS(
+        [{ phone: recipientPhone, message }],
+        undefined,
+        PAYMENT_REMINDER_TYPE,
+        user.id,
+        {
+          skipLog: true,
+        }
+      )
     } catch (sendError) {
       result = {
         success: false,
@@ -191,17 +202,22 @@ remindersApp.post('/payment', async (c) => {
       } catch (releaseError) {
         logError(releaseError, { route: 'reminders.payment.release', userId: user.id })
       }
-      logError(result.error, { route: 'reminders.payment', userId: user.id, recipientPhone })
+      logError(result.error, { route: 'reminders.payment', userId: user.id })
       return c.json({ error: 'SMS send failed', code: 'SMS_SEND_FAILED' }, 500)
     }
 
-    // The text went out. Record the sender it went out under; the row already counts as sent, so
-    // failing here changes nothing for the patient or the clinic.
-    if (result.from) {
+    // The text went out. Record the sender it went out under and the provider's id for it (this row is the
+    // only record of the text, and the SMS history's Check button asks Hubtel by that id), in one update; the
+    // row already counts as sent, so failing here changes nothing for the patient or the clinic.
+    const messageId = hubtelMessageId(result.data)
+    if (result.from || messageId) {
       try {
         await db
           .update(smsMessages)
-          .set({ from: result.from })
+          .set({
+            ...(result.from ? { from: result.from } : {}),
+            ...(messageId ? { messageId } : {}),
+          })
           .where(eq(smsMessages.id, outcome.id))
       } catch (noteError) {
         logError(noteError, { route: 'reminders.payment.sender', userId: user.id })

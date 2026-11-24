@@ -33,6 +33,8 @@ export type AppointmentRow = {
   status: string
   type?: string
   confirmationResponse?: string | null
+  /** When the visit's confirmation text was last sent (ISO), or null when it never was (P2-174). */
+  confirmationSentAt?: string | null
   patient: {
     id: string
     name: string

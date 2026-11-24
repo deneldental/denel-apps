@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import type { Product } from '@/features/products/pages/columns'
-import { updateProduct } from '@/lib/actions/products'
+import { type ProductInput, updateProduct } from '@/lib/actions/products'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
 import { ExpiryDateField, toExpiryInput } from '@/shared/components/expiry-date-field'
 import { SheetFormLayout } from '@/shared/components/sheet-form-layout'
@@ -54,9 +54,6 @@ export function EditProductSheet({
     product.sizeValue != null ? String(product.sizeValue) : ''
   )
   const [sizeUnit, setSizeUnit] = useState<string>(product.sizeUnit || '')
-  const [quantityPerPack, setQuantityPerPack] = useState<string>(
-    String(product.quantityPerPack ?? 1)
-  )
   const [stockQuantity, setStockQuantity] = useState<string>(String(product.stockQuantity ?? 0))
   const [price, setPrice] = useState<string>(String(product.price ?? ''))
   const [costPrice, setCostPrice] = useState<string>(
@@ -80,7 +77,6 @@ export function EditProductSheet({
     setName(product.name)
     setSizeValue(product.sizeValue != null ? String(product.sizeValue) : '')
     setSizeUnit(product.sizeUnit || '')
-    setQuantityPerPack(String(product.quantityPerPack ?? 1))
     setStockQuantity(String(product.stockQuantity ?? 0))
     setPrice(product.price != null ? centsToInput(product.price) : '')
     setCostPrice(product.costPrice != null ? centsToInput(product.costPrice) : '')
@@ -97,7 +93,6 @@ export function EditProductSheet({
       name !== product.name ||
       sizeValue !== (product.sizeValue != null ? String(product.sizeValue) : '') ||
       sizeUnit !== (product.sizeUnit || '') ||
-      quantityPerPack !== String(product.quantityPerPack ?? 1) ||
       stockQuantity !== String(product.stockQuantity ?? 0) ||
       price !== (product.price != null ? centsToInput(product.price) : '') ||
       costPrice !== (product.costPrice != null ? centsToInput(product.costPrice) : '') ||
@@ -110,7 +105,6 @@ export function EditProductSheet({
     name,
     sizeValue,
     sizeUnit,
-    quantityPerPack,
     stockQuantity,
     price,
     costPrice,
@@ -129,7 +123,6 @@ export function EditProductSheet({
       setStatusMessage(undefined)
 
       const priceCents = inputToCents(price)
-      const quantityPerPackNum = parseInt(quantityPerPack, 10)
       const stockQuantityNum = parseInt(stockQuantity, 10)
       // sizeValue must be a whole number (integer column in DB)
       const sizeValueNum = sizeValue ? parseInt(sizeValue, 10) : null
@@ -146,13 +139,14 @@ export function EditProductSheet({
         return
       }
 
-      if (Number.isNaN(quantityPerPackNum) || quantityPerPackNum < 1) {
-        toast.error('Quantity per pack must be at least 1')
+      if (Number.isNaN(stockQuantityNum) || stockQuantityNum < 0) {
+        toast.error('Quantity in stock must be 0 or more')
         return
       }
 
-      if (Number.isNaN(stockQuantityNum) || stockQuantityNum < 0) {
-        toast.error('Number of packs must be 0 or more')
+      // Stock is a number of items: "5.5" would be cut to 5 without a word.
+      if (!/^\d+$/.test(stockQuantity.trim())) {
+        toast.error('Quantity in stock must be a whole number')
         return
       }
 
@@ -179,20 +173,27 @@ export function EditProductSheet({
         return
       }
 
-      const data: Partial<Product> & { expiryDate?: Date | null } = {
-        name,
-        price: priceCents, // Selling price per single item (integer cents)
-        costPrice: costPriceCents, // Cost price per pack (integer cents)
-        stockQuantity: stockQuantityNum, // Number of packs
-        quantityPerPack: quantityPerPackNum, // Number of items per pack
-        image: image || null, // Product image
-        sizeValue: sizeValueNum,
-        sizeUnit: sizeUnit || null,
-        expiryDate: hasExpiry && expiryDate ? parseLocalDate(expiryDate) : null,
+      // Only what the person changed is sent. A sheet opened before a report took items off the shelf still
+      // holds the old stock: sending it back with, say, a new name would put it over the report's
+      // deductions with nothing to say why.
+      const data: Partial<ProductInput> = {}
+      if (name !== product.name) data.name = name
+      if (priceCents !== product.price) data.price = priceCents // per single item (integer cents)
+      if (costPriceCents !== (product.costPrice ?? null)) data.costPrice = costPriceCents // ONE item
+      if (stockQuantityNum !== (product.stockQuantity ?? 0)) data.stockQuantity = stockQuantityNum
+      if (!isSameStoredFileValue(image, product.image)) data.image = image || null
+      if (sizeValueNum !== (product.sizeValue ?? null)) data.sizeValue = sizeValueNum
+      if ((sizeUnit || null) !== (product.sizeUnit ?? null)) data.sizeUnit = sizeUnit || null
+      const expiryText = hasExpiry ? expiryDate : ''
+      if (expiryText !== toExpiryInput((product as ProductWithExpiry).expiryDate)) {
+        data.expiryDate = expiryText ? parseLocalDate(expiryText) : null
       }
+      if (isAdmin && isLocked !== (product.isLocked || false)) data.isLocked = isLocked
 
-      if (isAdmin) {
-        data.isLocked = isLocked
+      // Another spelling of what is already stored ("10" for "10.00") is no change: there is nothing to save.
+      if (Object.keys(data).length === 0) {
+        onOpenChange(false)
+        return
       }
 
       const result = await updateProduct(product.id, data)
@@ -290,33 +291,19 @@ export function EditProductSheet({
             </div>
             <p className="text-xs text-muted-foreground">Values like 20ml, 500g, etc.</p>
           </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <Label htmlFor="edit-quantityPerPack">Quantity per Pack</Label>
-              <Input
-                id="edit-quantityPerPack"
-                name="quantityPerPack"
-                type="number"
-                value={quantityPerPack}
-                onChange={(e) => setQuantityPerPack(e.target.value)}
-                min="1"
-                required
-              />
-              <p className="text-xs text-muted-foreground">Items in one pack</p>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="edit-stockQuantity">Number of Packs</Label>
-              <Input
-                id="edit-stockQuantity"
-                name="stockQuantity"
-                type="number"
-                value={stockQuantity}
-                onChange={(e) => setStockQuantity(e.target.value)}
-                min="0"
-                required
-              />
-              <p className="text-xs text-muted-foreground">Packs in stock</p>
-            </div>
+          <div className="space-y-2">
+            <Label htmlFor="edit-stockQuantity">Quantity in stock</Label>
+            <Input
+              id="edit-stockQuantity"
+              name="stockQuantity"
+              type="number"
+              step="1"
+              value={stockQuantity}
+              onChange={(e) => setStockQuantity(e.target.value)}
+              min="0"
+              required
+            />
+            <p className="text-xs text-muted-foreground">Items in stock</p>
           </div>
           <div className="space-y-2">
             <Label htmlFor="edit-price">Selling Price per Item (₵)</Label>
@@ -329,11 +316,11 @@ export function EditProductSheet({
               onChange={(e) => setPrice(e.target.value)}
               required
             />
-            <p className="text-xs text-muted-foreground">Price for a single item (not per pack)</p>
+            <p className="text-xs text-muted-foreground">Price for one item</p>
           </div>
           <div className="space-y-2">
             <Label htmlFor="edit-costPrice">
-              Cost Price per Pack (₵) <span className="text-muted-foreground">(optional)</span>
+              Cost price per item (₵) <span className="text-muted-foreground">(optional)</span>
             </Label>
             <Input
               id="edit-costPrice"
@@ -344,7 +331,7 @@ export function EditProductSheet({
               onChange={(e) => setCostPrice(e.target.value)}
               placeholder="0.00"
             />
-            <p className="text-xs text-muted-foreground">Cost price for a pack</p>
+            <p className="text-xs text-muted-foreground">What one item costs you</p>
           </div>
           <ExpiryDateField
             hasExpiry={hasExpiry}

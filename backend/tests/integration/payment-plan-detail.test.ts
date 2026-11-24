@@ -17,7 +17,7 @@
  *
  *   cd backend && node scripts/dev-local.mjs vitest run tests/integration/payment-plan-detail.test.ts
  */
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../src/lib/sms', () => ({
@@ -26,7 +26,7 @@ vi.mock('../../src/lib/sms', () => ({
 }))
 
 import type { DB } from '../../src/db'
-import { patients, paymentPlans, payments } from '../../src/db/schema'
+import { patients, paymentPlanScheduleItems, paymentPlans, payments } from '../../src/db/schema'
 import { sweepLeakedFixtures } from './_fixtures'
 import {
   callAs,
@@ -349,8 +349,9 @@ describe.skipIf(skip)('GET /api/payment-plans/:id (F05)', () => {
         allocations: [{ targetType: 'invoice', targetId: invoiceId, amount: 40_000 }],
       })
 
-      // Four monthly instalments of GHS 250.00, started 95 days ago: three are due, GHS 750.00.
-      // Set last: posting a payment re-derives the plan's status.
+      // Four monthly instalments of GHS 250.00, started 95 days ago: three are due, GHS 750.00. The amount reads the
+      // plan's SCHEDULE (Task 8.21-A, P2-172), so the first three items are moved back to 95, 65 and 35 days ago and
+      // the fourth stays in the future. Set last: posting a payment re-derives the plan's status.
       await db
         .update(paymentPlans)
         .set({
@@ -360,6 +361,23 @@ describe.skipIf(skip)('GET /api/payment-plans/:id (F05)', () => {
           startDate: new Date(Date.now() - 95 * 86_400_000),
         })
         .where(eq(paymentPlans.id, planId))
+      for (const [sequence, daysAgo] of [
+        [1, 95],
+        [2, 65],
+        [3, 35],
+      ] as const) {
+        await db
+          .update(paymentPlanScheduleItems)
+          .set({
+            expectedDate: new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10),
+          })
+          .where(
+            and(
+              eq(paymentPlanScheduleItems.paymentPlanId, planId),
+              eq(paymentPlanScheduleItems.sequence, sequence)
+            )
+          )
+      }
 
       const res = await as('recep', 'GET', '/api/payment-plans/overdue?status=overdue')
       const row = (res.json as unknown as { data: PlanListRow[] }).data.find((p) => p.id === planId)

@@ -602,7 +602,7 @@ describe('POST /api/appointment-workflow/:id/send-confirmation — only for a vi
   const NOT_TO_COME = ['cancelled', 'completed', 'no_show', 'checked_in', 'in_chair']
 
   /** What the handler touched, so a refusal can be shown to have touched nothing. */
-  const touched = { tokenWrites: 0, reads: [] as string[] }
+  const touched = { visitWrites: 0, reads: [] as string[] }
 
   function visitIn(status: string) {
     return {
@@ -615,7 +615,7 @@ describe('POST /api/appointment-workflow/:id/send-confirmation — only for a vi
   }
 
   function dbFor(status: string | null) {
-    touched.tokenWrites = 0
+    touched.visitWrites = 0
     touched.reads = []
     const rowsOf = (table: unknown) => {
       const name = getTableName(table as never)
@@ -636,7 +636,7 @@ describe('POST /api/appointment-workflow/:id/send-confirmation — only for a vi
       update: () => ({
         set: () => ({
           where: async () => {
-            touched.tokenWrites++
+            touched.visitWrites++
           },
         }),
       }),
@@ -679,7 +679,7 @@ describe('POST /api/appointment-workflow/:id/send-confirmation — only for a vi
   )('a %s visit: no token is written, no template or branding is read, no audit row', async (status) => {
     await sendFor(status)
 
-    expect(touched.tokenWrites).toBe(0)
+    expect(touched.visitWrites).toBe(0)
     // The handler stopped before it read the text's template or the clinic's name.
     expect(touched.reads).toEqual([])
     expect((await import('../../src/lib/audit')).createAuditLog).not.toHaveBeenCalled()
@@ -691,7 +691,9 @@ describe('POST /api/appointment-workflow/:id/send-confirmation — only for a vi
     expect(res.status).toBe(200)
     expect(json).toMatchObject({ success: true, smsSent: true })
     expect(sendSMS).toHaveBeenCalledTimes(1)
-    expect(touched.tokenWrites).toBe(1)
+    // The new token before the text, and the "sent" stamp after it (Task 8.21-C fix round 1: the stamp is no
+    // longer written for a text that did not go out; the outcomes are in appointment-send-confirmation-outcomes).
+    expect(touched.visitWrites).toBe(2)
   })
 
   it('a visit that does not exist is still a 404', async () => {

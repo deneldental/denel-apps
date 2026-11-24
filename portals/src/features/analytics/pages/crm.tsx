@@ -30,6 +30,7 @@ import { useAnalyticsPeriod } from '@/features/analytics/period-context'
 import { buildPeriodQuery, type CrmAnalytics, getCrmAnalytics } from '@/lib/actions/analytics'
 import { useApiQuery } from '@/lib/query'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/shared/components/ui/tabs'
+import { smsTypeLabel } from '@/shared/utils/sms-type-label'
 
 const CRM_KEY = (period: string) => ['analytics', 'crm', period] as const
 
@@ -306,7 +307,11 @@ function CampaignsSection({ data }: { data: CrmAnalytics }) {
 const CHANNEL_COLORS = ['#10b981', '#f59e0b', '#06b6d4', '#8b5cf6', '#ef4444', '#6366f1']
 
 function ChannelsSection({ data }: { data: CrmAnalytics }) {
-  const smsByType = Object.entries(data.smsByType).map(([type, count]) => ({ type, count }))
+  // The chart's axis names each type as a person reads it ("Payment plan"), not the stored word.
+  const smsByType = Object.entries(data.smsByType).map(([type, count]) => ({
+    type: smsTypeLabel(type),
+    count,
+  }))
   const emailByType = Object.entries(data.emailByType).map(([type, count]) => ({ type, count }))
 
   return (

@@ -3,6 +3,7 @@ import { Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { AuthLayout } from '@/features/auth/components/auth-layout'
+import { clearTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
 import { Button } from '@/shared/components/ui/button'
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
@@ -30,6 +31,8 @@ export default function LoginPage() {
         // This page navigates instead of reloading, so the cache would carry what the last person on this tab
         // read (an archived record an administrator had open) to the next one. Only a successful sign-in empties it.
         queryClient.clear()
+        // Today's sales draft is per browser too: the one the last person left is not this person's.
+        clearTodaySalesCart()
         navigate(result.redirectPath)
       } else {
         setError('Sign-in failed. Please try again.')

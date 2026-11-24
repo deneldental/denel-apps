@@ -1723,6 +1723,13 @@
       "when": 1792040400000,
       "tag": "0246_specialist_registration_number",
       "breakpoints": true
+    },
+    {
+      "idx": 247,
+      "version": "7",
+      "when": 1792126800000,
+      "tag": "0247_store_stock_in_items",
+      "breakpoints": true
     }
   ]
 }

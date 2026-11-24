@@ -14,7 +14,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('@/lib/actions/reports', () => ({ createDailyReport: vi.fn() }))
 vi.mock('@/features/products/hooks/use-today-sales-cart', () => ({
-  todaySalesCart: { clear: vi.fn() },
+  todaySalesCart: { clearForDay: vi.fn() },
 }))
 vi.mock('@/features/reports/components/daily-report-form', () => ({
   DailyReportForm: (props: {
@@ -217,7 +217,8 @@ describe('submitting', () => {
     await press(user, 'stand-in: submit')
     await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
     expect(toast.success).toHaveBeenCalledWith('Report submitted successfully.')
-    expect(todaySalesCart.clear).toHaveBeenCalledTimes(1)
+    // Asked to empty the draft of the day the report was for (the store empties it only if it is that day's).
+    expect(todaySalesCart.clearForDay).toHaveBeenCalledTimes(1)
     expect(onOpenChange).toHaveBeenCalledWith(false)
 
     // The harness keeps the sheet open (its parent ignores onOpenChange): a later close is still not asked.

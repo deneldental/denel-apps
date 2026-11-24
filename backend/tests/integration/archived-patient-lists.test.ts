@@ -21,6 +21,11 @@
  *    patient's name (the till and the ledger must reconcile) but send a non-administrator an archived patient
  *    as `{ id, name, patientId }` only (review M-2 of B1): no phone, no date of birth, no guardian, no flags.
  *
+ * The bills list hands every `labs:read` holder an archived patient's lab case id, so the seven lab doors that
+ * name a case (or a photo of one) by its id are proved here too (Task 8.21-E): the receptionist is answered the
+ * route's 404 and nothing is texted or changed, the Administrator keeps every door, and paying the lab
+ * (`clear-expense`) stays open to every bill.
+ *
  * Every test builds its world in a `withRollback` sandbox that the routes' `getDb` also sees, so nothing is
  * committed and nothing is left behind: an ACTIVE and an ARCHIVED patient, each with the same rows, so each
  * answer can be read as a difference. Only SMS and Google Calendar are stubbed (a test here never sends a text).
@@ -108,6 +113,9 @@ import {
   insuranceCompanies,
   insuranceReconciliation,
   invoices,
+  labCasePhotos,
+  labCaseStatusHistory,
+  labCases,
   medicalRecords,
   orthoConsentForms,
   patientSessions,
@@ -118,6 +126,7 @@ import {
   paymentPlans,
   payments,
   recarePlans,
+  reminderTemplates,
   scheduledReminders,
   signedConsentForms,
   treatmentPlans,
@@ -126,7 +135,9 @@ import {
   xrayShareLinks,
 } from '../../src/db/schema'
 import { insertCase } from '../../src/lib/patient-case-service'
+import { getOrCreatePeriodFor } from '../../src/lib/period-service'
 import { checkPermission, getCurrentUser } from '../../src/lib/rbac'
+import { sendSMS } from '../../src/lib/sms'
 import type { HonoEnv } from '../../src/lib/types'
 import { accessManagementApp } from '../../src/routes/access-management'
 import { analyticsApp } from '../../src/routes/analytics'
@@ -158,7 +169,7 @@ import {
   makeDraftInvoice,
   makePatient,
 } from './_fixtures'
-import { makeLabCase } from './_lab-ledger'
+import { caseRow, makeLabCase } from './_lab-ledger'
 import { noDb, withRollback } from './_setup'
 
 const app = new Hono<HonoEnv>()
@@ -796,6 +807,320 @@ describe.skipIf(noDb)(
         })
         expect(admin.get(world.archived.labCaseId)?.patientId).toBe(world.archived.patientId)
         expect(admin.get(world.archived.labCaseId)?.patient).not.toHaveProperty('archived')
+      })
+    })
+
+    // ── The lab doors that name a case by its id (Task 8.21-E) ──────────────────
+
+    // "Lab bills to pay" lists the archived patient's bill (the lab must be paid), so every labs:read holder holds
+    // that case's id: until Task 8.21-E the seven doors below answered for it. The child's guardian is the number
+    // the text goes to (`contactPhoneOf`).
+    const GUARDIAN_PHONE = '0240000198'
+
+    /**
+     * What the seven doors need to have something to touch: a text the preview can compose (under a status of its
+     * own, so the clinic's templates are not needed), and a progress row and a photo on the archived patient's case.
+     */
+    async function labDoorFixtures(world: World, tx: DB) {
+      const stamp = randomUUID().slice(0, 8)
+      const status = `it-door-${stamp}`
+      await tx.insert(reminderTemplates).values({
+        name: `IT lab text ${stamp}`,
+        key: `lab_status:${status}`,
+        messageTemplate:
+          'Hi {recipientFirstName}, your {service}{forPatient} is ready. - {clinicName}',
+        isActive: true,
+      })
+      await tx.insert(labCaseStatusHistory).values({
+        labCaseId: world.archived.labCaseId,
+        fromStatus: 'ordered',
+        toStatus: 'sent',
+        changedById: world.adminId,
+        source: 'portal',
+      })
+      const [photo] = await tx
+        .insert(labCasePhotos)
+        .values({
+          labCaseId: world.archived.labCaseId,
+          photoUrl: 'https://example.test/impression.png',
+          photoType: 'impression',
+          uploadedById: world.adminId,
+        })
+        .returning({ id: labCasePhotos.id })
+      return { status, photoId: photo.id }
+    }
+
+    const photosOf = async (tx: DB, caseId: string) =>
+      (
+        await tx
+          .select({ id: labCasePhotos.id })
+          .from(labCasePhotos)
+          .where(eq(labCasePhotos.labCaseId, caseId))
+      ).map((p) => p.id)
+    const historyOf = async (tx: DB, caseId: string) =>
+      (
+        await tx
+          .select({ id: labCaseStatusHistory.id })
+          .from(labCaseStatusHistory)
+          .where(eq(labCaseStatusHistory.labCaseId, caseId))
+      ).length
+    const caseExists = async (tx: DB, caseId: string) => {
+      const rows = await tx
+        .select({ id: labCases.id })
+        .from(labCases)
+        .where(eq(labCases.id, caseId))
+      return rows.length > 0
+    }
+    const patch = (id: string, body: unknown) => request('PATCH', `/api/labs/cases/${id}`, {}, body)
+    const del = (path: string) => request('DELETE', path)
+    const photoBody = { photoUrl: 'https://example.test/new.png', photoType: 'impression' }
+
+    it('the lab doors that name a case by its id answer the route’s 404 for the archived patient’s case: nothing is read, texted or changed', async () => {
+      await inWorld(async (world, tx) => {
+        const { status, photoId } = await labDoorFixtures(world, tx)
+        const hidden = world.archived.labCaseId
+        const before = await caseRow(tx, hidden)
+        signInAs(await anyUserId(tx), 'receptionist')
+
+        // The way to the id: the bills list names the case, so the receptionist holds it.
+        const bills = await get('/api/labs/cases/expense-ready')
+        expect(idsOf(dataOf(bills))).toContain(hidden)
+
+        // The destructive door goes last: a door that is open must not take the case away from the next one.
+        const answers = {
+          'GET sms-preview': await get(`/api/labs/cases/${hidden}/sms-preview?status=${status}`),
+          'POST notify-patient': await post(`/api/labs/cases/${hidden}/notify-patient`, { status }),
+          'PATCH case': await patch(hidden, { status: 'delayed', notes: 'edited by reception' }),
+          'GET status-history': await get(`/api/labs/cases/${hidden}/status-history`),
+          'POST photos': await post(`/api/labs/cases/${hidden}/photos`, photoBody),
+          'DELETE photo': await del(`/api/labs/photos/${photoId}`),
+          'DELETE case': await del(`/api/labs/cases/${hidden}`),
+        }
+        // Every door at once, so a failure names each one that is still open.
+        expect(
+          Object.fromEntries(Object.entries(answers).map(([door, res]) => [door, res.status]))
+        ).toEqual(Object.fromEntries(Object.keys(answers).map((door) => [door, 404])))
+        for (const [door, res] of Object.entries(answers)) {
+          // The answer of a case that does not exist: nothing of the patient, nothing says "archived".
+          expect(res.json, door).toEqual({ error: 'Not found' })
+        }
+        const everything = JSON.stringify(Object.values(answers).map((res) => res.json))
+        for (const secret of [
+          '0240000199',
+          GUARDIAN_PHONE,
+          'Efua',
+          world.archived.patientName,
+          world.archived.patientId,
+        ])
+          expect(everything).not.toContain(secret)
+
+        // No text went out; the case, its progress log and its photos are as they were, and the case is still there.
+        expect(sendSMS).not.toHaveBeenCalled()
+        expect(await caseRow(tx, hidden)).toEqual(before)
+        expect(await historyOf(tx, hidden)).toBe(1)
+        expect(await photosOf(tx, hidden)).toEqual([photoId])
+      })
+    })
+
+    it('the same doors serve the receptionist for an active patient’s case', async () => {
+      await inWorld(async (world, tx) => {
+        const { status } = await labDoorFixtures(world, tx)
+        const shown = world.active.labCaseId
+        signInAs(await anyUserId(tx), 'receptionist')
+
+        const preview = await get(`/api/labs/cases/${shown}/sms-preview?status=${status}`)
+        expect(preview.status).toBe(200)
+        expect(preview.json?.data).toMatchObject({
+          hasTemplate: true,
+          phone: GUARDIAN_PHONE,
+          hasPhone: true,
+        })
+        const notify = await post(`/api/labs/cases/${shown}/notify-patient`, { status })
+        expect(notify.status).toBe(200)
+        expect(sendSMS).toHaveBeenCalledTimes(1)
+        expect(vi.mocked(sendSMS).mock.calls[0][0]).toEqual([
+          expect.objectContaining({ phone: GUARDIAN_PHONE, patientId: world.active.patientId }),
+        ])
+        const history = await get(`/api/labs/cases/${shown}/status-history`)
+        expect(history.status).toBe(200)
+        expect(history.json?.total).toBe(0)
+        const patched = await patch(shown, { notes: 'edited by reception' })
+        expect(patched.status).toBe(200)
+        expect((await caseRow(tx, shown)).notes).toBe('edited by reception')
+        const added = await post(`/api/labs/cases/${shown}/photos`, photoBody)
+        expect(added.status).toBe(200)
+        const addedId = (added.json?.data as { id: string }).id
+        expect(await photosOf(tx, shown)).toEqual([addedId])
+        expect((await del(`/api/labs/photos/${addedId}`)).status).toBe(200)
+        expect(await photosOf(tx, shown)).toEqual([])
+        expect((await del(`/api/labs/cases/${shown}`)).status).toBe(200)
+        expect(await caseExists(tx, shown)).toBe(false)
+
+        // A case with no patient at all (an external one, billed to the referring doctor) stays reachable: the rule
+        // hides the case of an ARCHIVED patient, and a NULL patient id is nobody's.
+        const external = await makeLabCase(tx, {
+          domain: 'external',
+          externalPatientName: 'IT walk-in',
+        })
+        expect((await patch(external.id, { notes: 'edited by reception' })).status).toBe(200)
+        expect((await get(`/api/labs/cases/${external.id}/status-history`)).status).toBe(200)
+        expect((await post(`/api/labs/cases/${external.id}/photos`, photoBody)).status).toBe(200)
+        expect((await del(`/api/labs/cases/${external.id}`)).status).toBe(200)
+      })
+    })
+
+    it('the Administrator keeps every one of those doors for the archived patient’s case', async () => {
+      await inWorld(async (world, tx) => {
+        const { status, photoId } = await labDoorFixtures(world, tx)
+        const hidden = world.archived.labCaseId
+        signInAs(await anyUserId(tx), 'admin')
+
+        const preview = await get(`/api/labs/cases/${hidden}/sms-preview?status=${status}`)
+        expect(preview.status).toBe(200)
+        expect(preview.json?.data).toMatchObject({
+          hasTemplate: true,
+          phone: GUARDIAN_PHONE,
+          hasPhone: true,
+        })
+        const notify = await post(`/api/labs/cases/${hidden}/notify-patient`, { status })
+        expect(notify.status).toBe(200)
+        expect(sendSMS).toHaveBeenCalledTimes(1)
+        expect(vi.mocked(sendSMS).mock.calls[0][0]).toEqual([
+          expect.objectContaining({ phone: GUARDIAN_PHONE, patientId: world.archived.patientId }),
+        ])
+        const history = await get(`/api/labs/cases/${hidden}/status-history`)
+        expect(history.status).toBe(200)
+        expect(dataOf<{ toStatus: string }>(history).map((row) => row.toStatus)).toEqual(['sent'])
+        const patched = await patch(hidden, { notes: 'edited by the administrator' })
+        expect(patched.status).toBe(200)
+        expect((await caseRow(tx, hidden)).notes).toBe('edited by the administrator')
+        const added = await post(`/api/labs/cases/${hidden}/photos`, photoBody)
+        expect(added.status).toBe(200)
+        const addedId = (added.json?.data as { id: string }).id
+        expect(await photosOf(tx, hidden)).toEqual(expect.arrayContaining([photoId, addedId]))
+        expect((await del(`/api/labs/photos/${photoId}`)).status).toBe(200)
+        expect(await photosOf(tx, hidden)).toEqual([addedId])
+        expect((await del(`/api/labs/cases/${hidden}`)).status).toBe(200)
+        expect(await caseExists(tx, hidden)).toBe(false)
+      })
+    })
+
+    it('paying the lab stays open: the receptionist pays the archived patient’s bill, and the answer carries no patient', async () => {
+      await inWorld(async (world, tx) => {
+        // Paying books the cost and the payment: they need an open accounting month.
+        await getOrCreatePeriodFor(tx, new Date())
+        const hidden = world.archived.labCaseId
+        signInAs(await anyUserId(tx), 'receptionist')
+
+        const res = await post(`/api/labs/cases/${hidden}/clear-expense`, { paymentMethod: 'cash' })
+
+        expect(res.status).toBe(200)
+        const data = res.json?.data as { caseId: string; expense: { id: string; category: string } }
+        // The expense and the case id, and nothing more.
+        expect(Object.keys(res.json?.data ?? {}).sort()).toEqual(['caseId', 'expense'])
+        expect(data.caseId).toBe(hidden)
+        expect(data.expense.category).toBe('lab_work')
+        const answer = JSON.stringify(res.json)
+        for (const secret of ['0240000199', GUARDIAN_PHONE, world.archived.patientName])
+          expect(answer).not.toContain(secret)
+        expect((await caseRow(tx, hidden)).externalExpenseId).toBe(data.expense.id)
+      })
+    })
+
+    // `DELETE /photos/:id` is the one door whose condition is a JOIN (the photo is found through its case): its
+    // NULL-patient branch, and the three answers it gives, are proved here on real SQL (Task 8.21-E, fix round 1).
+    it('DELETE /photos/:id: the receptionist deletes a photo of an external case (no patient): the join keeps a NULL patient id', async () => {
+      await inWorld(async (world, tx) => {
+        await labDoorFixtures(world, tx)
+        const external = await makeLabCase(tx, {
+          domain: 'external',
+          externalPatientName: 'IT walk-in',
+        })
+        const [externalPhoto] = await tx
+          .insert(labCasePhotos)
+          .values({
+            labCaseId: external.id,
+            photoUrl: 'https://example.test/external.png',
+            photoType: 'impression',
+            uploadedById: world.adminId,
+          })
+          .returning({ id: labCasePhotos.id })
+        signInAs(await anyUserId(tx), 'receptionist')
+
+        // A NULL patient id is nobody's: the case is visible, so the photo goes.
+        const removed = await del(`/api/labs/photos/${externalPhoto.id}`)
+
+        expect(removed.status).toBe(200)
+        expect(removed.json).toEqual({ success: true })
+        expect(await photosOf(tx, external.id)).toEqual([])
+      })
+    })
+
+    it('DELETE /photos/:id: the photo of an archived patient’s case is the route’s 404 for the receptionist, and it is still there', async () => {
+      await inWorld(async (world, tx) => {
+        const { photoId } = await labDoorFixtures(world, tx)
+        signInAs(await anyUserId(tx), 'receptionist')
+
+        // The photo EXISTS, so it is told from a missing one (that is a 200, below): the 404, and nothing deleted.
+        const hidden = await del(`/api/labs/photos/${photoId}`)
+
+        expect(hidden.status).toBe(404)
+        expect(hidden.json).toEqual({ error: 'Not found' })
+        expect(await photosOf(tx, world.archived.labCaseId)).toEqual([photoId])
+      })
+    })
+
+    it('DELETE /photos/:id for a photo that is not there at all keeps its old 200, for the receptionist and the Administrator alike', async () => {
+      await inWorld(async (world, tx) => {
+        await labDoorFixtures(world, tx)
+        const external = await makeLabCase(tx, {
+          domain: 'external',
+          externalPatientName: 'IT walk-in',
+        })
+        const [photo] = await tx
+          .insert(labCasePhotos)
+          .values({
+            labCaseId: external.id,
+            photoUrl: 'https://example.test/stale.png',
+            photoType: 'impression',
+            uploadedById: world.adminId,
+          })
+          .returning({ id: labCasePhotos.id })
+
+        for (const role of ['receptionist', 'admin'] as const) {
+          signInAs(await anyUserId(tx), role)
+          // An id nobody ever had.
+          const never = await del(`/api/labs/photos/${randomUUID()}`)
+          expect(never.status, `${role}: a photo that never existed`).toBe(200)
+          expect(never.json, role).toEqual({ success: true })
+        }
+        // A stale list: the photo is deleted, and the same delete again (another tab, a double click) is still a 200.
+        signInAs(await anyUserId(tx), 'receptionist')
+        expect((await del(`/api/labs/photos/${photo.id}`)).status).toBe(200)
+        expect(await photosOf(tx, external.id)).toEqual([])
+        const again = await del(`/api/labs/photos/${photo.id}`)
+        expect(again.status).toBe(200)
+        expect(again.json).toEqual({ success: true })
+      })
+    })
+
+    it('sms-preview for an external case (no patient) on real SQL: the receptionist is served, with no number to text', async () => {
+      await inWorld(async (world, tx) => {
+        const { status } = await labDoorFixtures(world, tx)
+        const external = await makeLabCase(tx, {
+          domain: 'external',
+          externalPatientName: 'IT walk-in',
+        })
+        signInAs(await anyUserId(tx), 'receptionist')
+
+        const preview = await get(`/api/labs/cases/${external.id}/sms-preview?status=${status}`)
+
+        expect(preview.status).toBe(200)
+        expect(preview.json?.data).toMatchObject({
+          hasTemplate: true,
+          phone: null,
+          hasPhone: false,
+        })
       })
     })
 

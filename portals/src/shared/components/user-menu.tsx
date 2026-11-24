@@ -2,6 +2,7 @@ import { ChevronDown, Loader2, Lock, LogOut, UserRound } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
+import { clearTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
 import { lockKiosk } from '@/lib/actions/kiosk'
 import { authClient } from '@/lib/auth-client'
 import { roleLabel } from '@/lib/modules'
@@ -70,6 +71,9 @@ export function UserMenu({ user, className }: { user: UserMenuUser | null; class
         fetchOptions: {
           onSuccess: () => {
             toast.success('Signed out successfully', { id: 'logout' })
+            // The reload clears the page's memory but not today's sales draft, which is kept in this browser's
+            // storage: remove it, so it is not the next person's.
+            clearTodaySalesCart()
             // Hard reload clears all client-side state/cache
             window.location.href = '/auth/login'
           },

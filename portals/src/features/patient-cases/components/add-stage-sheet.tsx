@@ -1005,6 +1005,21 @@ function PrescriptionPicker({
   )
 }
 
+/**
+ * What saving does to an inventory-linked drug's stock when more is prescribed than is there (P2-168). The
+ * server takes the quantity whatever the stock ("flagged, not blocked", `routes/patient-cases.ts`), so the
+ * count goes below zero: the form says so before the doctor saves. `null` while the quantity is inside the
+ * stock, or is not a quantity yet.
+ */
+function stockWarning(stock: number, quantity: number | undefined): string | null {
+  if (!Number.isFinite(stock) || quantity === undefined || !Number.isFinite(quantity)) return null
+  if (quantity < 1 || quantity <= stock) return null
+  const after = `−${Math.abs(stock - quantity)}`
+  return stock > 0
+    ? `Only ${stock} in stock — saving takes it to ${after}.`
+    : `Saving takes it to ${after}.`
+}
+
 // ─── Dosage + frequency combined inputs ───────────────────────────────────────
 
 // Default units — override via /api/lookups/dosage-units when available
@@ -1194,12 +1209,19 @@ function PrescriptionForm({
   inventory,
   dosageUnits,
   freqPeriods,
+  takesStock,
 }: {
   value: Record<string, unknown>
   onChange: (v: Record<string, unknown>) => void
   inventory: InventoryItem[]
   dosageUnits: string[]
   freqPeriods: string[]
+  /**
+   * Saving takes the prescribed quantity from inventory: true for a NEW prescription (`POST /:id/stages`), false
+   * for an edit of a saved one (`PATCH /:id/stages/:stageId` changes no stock, and the stock shown is already
+   * after the original deduction). Only a form that takes stock may say what saving does to it (P2-168).
+   */
+  takesStock: boolean
 }) {
   // A new drug row starts with the clinic's default course length
   // (Settings → Clinical → Charting Preferences, settings-domain-audit S5-B).
@@ -1267,6 +1289,15 @@ function PrescriptionForm({
     <div className="space-y-3">
       {medications.map((drug, idx) => {
         const isOpen = openDrugs[idx] !== false
+        const linkedItem = drug.inventoryItemId
+          ? inventory.find((i) => i.id === drug.inventoryItemId)
+          : undefined
+        // Two drug rows on ONE inventory item are not added up here: each is judged against the stock alone
+        // (stock 15 with rows of 10 and 10 warns on neither, though saving takes it to −5). Accepted limit.
+        const overStock =
+          takesStock && linkedItem
+            ? stockWarning(Number(linkedItem.stockQuantity), drug.quantity)
+            : null
         return (
           // biome-ignore lint/suspicious/noArrayIndexKey: Prescription array has no stable id
           <div key={idx} className="rounded-lg border border-border">
@@ -1363,10 +1394,19 @@ function PrescriptionForm({
                       placeholder="e.g. 21"
                       title={
                         drug.inventoryItemId
-                          ? 'The amount to dispense. It is also taken from inventory when this prescription is saved.'
+                          ? takesStock
+                            ? 'The amount to dispense. It is also taken from inventory when this prescription is saved.'
+                            : 'The amount to dispense. It is printed on the prescription; changing a saved prescription does not change inventory.'
                           : 'The amount to dispense. It is printed on the prescription and not taken from inventory.'
                       }
                     />
+                    {/* Saving stays allowed: the server flags a shortfall, it does not refuse it. */}
+                    {overStock && (
+                      <p className="flex items-start gap-1 text-[11px] text-destructive-text">
+                        <AlertTriangle className="mt-px h-3 w-3 shrink-0" />
+                        {overStock}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -2105,6 +2145,7 @@ export function AddStageSheet({
             inventory={inventory}
             dosageUnits={dosageUnits}
             freqPeriods={frequencies.map((f) => f.displayName ?? f.name)}
+            takesStock={!isEdit}
           />
         )
       case 'review':

@@ -25,6 +25,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/shared/components/ui/table'
+import { smsTypeLabel } from '@/shared/utils/sms-type-label'
 
 type SMSMessage = typeof smsMessages.$inferSelect & {
   patient?: { id: string; name: string } | null
@@ -392,8 +393,8 @@ export function SMSStatusTab() {
                     {paginatedMessages.map((sms) => (
                       <TableRow key={sms.id}>
                         <TableCell>
-                          <Badge variant={getTypeBadgeVariant(sms.type)} className="capitalize">
-                            {sms.type}
+                          <Badge variant={getTypeBadgeVariant(sms.type)}>
+                            {smsTypeLabel(sms.type)}
                           </Badge>
                         </TableCell>
                         <TableCell className="font-mono text-xs">{sms.recipient}</TableCell>

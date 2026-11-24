@@ -89,9 +89,7 @@ export function ViewProductSheet({ product, open, onOpenChange, onEdit }: ViewPr
             )}
           </Field>
 
-          <Field label="Quantity per pack">{product.quantityPerPack ?? '—'}</Field>
-
-          <Field label="Stock (packs)">
+          <Field label="Stock (items)">
             <span className={cn('font-medium', stockQty <= reorderLevel ? 'text-destructive' : '')}>
               {stockQty}
             </span>

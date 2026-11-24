@@ -3,7 +3,8 @@ import { TodaySalesPanel } from '@/features/products/components/today-sales-pane
 import type { Product } from './columns'
 
 interface ProductsClientProps {
-  products: Product[]
+  /** `null`: the list could not be read (a failed read is not an empty shelf). */
+  products: Product[] | null
   isLocked: boolean
   isAdmin: boolean
 }
@@ -22,10 +23,16 @@ export function ProductsClient({ products, isLocked, isAdmin }: ProductsClientPr
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(280px,1fr)]">
         <div className="min-h-0 overflow-auto pr-1">
-          <ProductsGallery products={products} canEdit={canEdit} />
+          {products === null ? (
+            <p role="alert" className="text-sm text-destructive-text">
+              The product list could not be loaded. Reload the page to try again.
+            </p>
+          ) : (
+            <ProductsGallery products={products} canEdit={canEdit} />
+          )}
         </div>
         <div className="min-h-0 lg:sticky lg:top-0">
-          <TodaySalesPanel disabled={!canEdit} />
+          <TodaySalesPanel products={products} disabled={!canEdit} />
         </div>
       </div>
     </div>

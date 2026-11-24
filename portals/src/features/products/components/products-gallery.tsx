@@ -1,6 +1,11 @@
 import { ShoppingCart } from 'lucide-react'
 import { toast } from 'sonner'
-import { todaySalesCart, useTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
+import {
+  canAddAnother,
+  NOT_ENOUGH_STOCK_MESSAGE,
+  todaySalesCart,
+  useTodaySalesCart,
+} from '@/features/products/hooks/use-today-sales-cart'
 import type { Product } from '@/features/products/pages/columns'
 import { Button } from '@/shared/components/ui/button'
 import {
@@ -28,10 +33,10 @@ export function ProductsGallery({ products, canEdit = true }: ProductsGalleryPro
       return
     }
 
-    const totalUnits = (product.stockQuantity || 0) * (product.quantityPerPack || 1)
+    // Stock is a number of items: one item sold takes one item off the shelf.
     const inCart = cart.items.find((i) => i.productId === product.id)?.quantity ?? 0
-    if (inCart + 1 > totalUnits) {
-      toast.error('Insufficient stock to add another unit.')
+    if (!canAddAnother(inCart, product.stockQuantity || 0)) {
+      toast.error(NOT_ENOUGH_STOCK_MESSAGE)
       return
     }
 
@@ -39,7 +44,6 @@ export function ProductsGallery({ products, canEdit = true }: ProductsGalleryPro
       productId: product.id,
       name: product.name,
       unitPrice: product.price ?? 0,
-      costPrice: product.costPrice || 0,
     })
     toast.success(`${product.name} added to today's sales`)
   }
@@ -51,9 +55,8 @@ export function ProductsGallery({ products, canEdit = true }: ProductsGalleryPro
           product.sizeValue || product.sizeUnit
             ? `${product.sizeValue ?? ''}${product.sizeValue && product.sizeUnit ? ' ' : ''}${product.sizeUnit ?? ''}`.trim()
             : '—'
-        const totalUnits = (product.stockQuantity || 0) * (product.quantityPerPack || 1)
         const inCart = cart.items.find((i) => i.productId === product.id)?.quantity ?? 0
-        const remaining = totalUnits - inCart
+        const remaining = Math.max(0, (product.stockQuantity || 0) - inCart)
 
         return (
           <Card

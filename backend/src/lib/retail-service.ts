@@ -5,8 +5,11 @@
  * it on the books: DR Cash / CR Retail Sales Revenue (4200). Periodic inventory —
  * the cost was already expensed when the stock was bought, so no COGS/Inventory line.
  *
- * Idempotent on ('retail_sale', sale.id) via postJournalEntry. Best-effort: a closed
- * period or a missing account comes back as a reason; callers log + continue.
+ * Idempotent on ('retail_sale', sale.id) via postJournalEntry. A closed period or a
+ * missing account comes back as a reason rather than a throw, and the one caller (the
+ * daily report's submit, routes/reports.ts) no longer logs and continues: it ABORTS the
+ * whole submit (409, nothing saved) on any outcome except `posted` and `zero_amount`
+ * (a sale of nothing has nothing to post), and on a throw too (Task 8.21-D1).
  */
 
 import { Money } from '@denel/utils'

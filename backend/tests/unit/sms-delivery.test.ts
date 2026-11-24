@@ -880,3 +880,169 @@ describe('a Hubtel request that never answers is given up on (R2-8)', () => {
     expect(result).toMatchObject({ success: false, error: 'fetch failed' })
   })
 })
+
+// Task 8.21-C (P2-173): the payment reminder writes ITS OWN log row, the cooldown reservation (type
+// `payment_reminder`, with the patient), before it sends, and then `sendSMS` wrote a second row (type
+// `bulk`, no patient) for the same text: one text, two rows, and a count of texts sent doubled. A caller
+// that keeps the record itself passes `skipLog` and `sendSMS` writes none of its own, in every path; every
+// other caller is unchanged.
+describe('a caller that keeps its own log row asks for none (skipLog, P2-173)', () => {
+  const SKIP = { skipLog: true }
+  const TWO = [
+    { phone: '0240000001', message: 'Your appointment is tomorrow', patientId: 'p-1' },
+    { phone: '0240000002', message: 'Your appointment is tomorrow', patientId: 'p-2' },
+  ]
+
+  it('a text that was sent writes no row of its own, and the result still says it went out', async () => {
+    state.card = CARD
+    const hubtel = stubHubtel()
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    const result = await sendSMS(PATIENT_SMS, undefined, 'bulk', 'u-1', SKIP)
+
+    expect(hubtel).toHaveLength(1)
+    expect(result).toMatchObject({ success: true, from: 'CardSender' })
+    expect(state.rows).toEqual([])
+  })
+
+  it('without the option the same text writes its one row (every other caller is unchanged)', async () => {
+    state.card = CARD
+    stubHubtel()
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    await sendSMS(PATIENT_SMS, undefined, 'bulk', 'u-1')
+    expect(state.rows).toHaveLength(1)
+
+    state.rows.length = 0
+    await sendSMS(PATIENT_SMS, undefined, 'bulk', 'u-1', { skipLog: false })
+    expect(state.rows).toHaveLength(1)
+    await sendSMS(PATIENT_SMS, undefined, 'bulk', 'u-1', {})
+    expect(state.rows).toHaveLength(2)
+  })
+
+  it('a text that was sent files the provider’s message id on its row (the one the reminder stores itself)', async () => {
+    state.card = CARD
+    stubHubtel()
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    await sendSMS(PATIENT_SMS, undefined, 'bulk', 'u-1')
+
+    expect(state.rows).toEqual([
+      expect.objectContaining({ messageId: 'hubtel-msg-1', status: 'sent' }),
+    ])
+  })
+
+  it('a batch of texts writes no rows of its own', async () => {
+    state.card = CARD
+    const hubtel = stubHubtel()
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    const result = await sendSMS(TWO, undefined, 'bulk', undefined, SKIP)
+
+    expect(hubtel[0].url).toBe('https://sms.hubtel.com/v1/messages/batch/personalized/send')
+    expect(result.success).toBe(true)
+    expect(state.rows).toEqual([])
+  })
+
+  it('a batch Hubtel answers message by message writes no rows of its own either', async () => {
+    state.card = CARD
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              batchId: 'batch-1',
+              messages: [
+                { messageId: 'm-1', status: 'sent' },
+                { messageId: 'm-2', status: 'sent' },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+      )
+    )
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    const result = await sendSMS(TWO, undefined, 'bulk', undefined, SKIP)
+
+    expect(result.success).toBe(true)
+    expect(state.rows).toEqual([])
+  })
+
+  it('a simulated development send writes no row of its own', async () => {
+    const hubtel = stubHubtel()
+    const { sendSMS } = await loadSms()
+
+    const result = await sendSMS(PATIENT_SMS, undefined, 'bulk', undefined, SKIP)
+
+    expect(hubtel).toHaveLength(0)
+    expect(result).toMatchObject({ success: true, data: { simulated: true } })
+    expect(state.rows).toEqual([])
+  })
+
+  it('a send Hubtel refused writes no failed row of its own, and the result still says it failed', async () => {
+    state.card = CARD
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('bad request', { status: 400 }))
+    )
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    const result = await sendSMS(PATIENT_SMS, undefined, 'bulk', undefined, SKIP)
+
+    expect(result).toMatchObject({ success: false, error: 'Hubtel API error' })
+    expect(state.rows).toEqual([])
+  })
+
+  it('a send that threw writes no failed row of its own, and the result still says it failed', async () => {
+    state.card = CARD
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('fetch failed')
+      })
+    )
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    const result = await sendSMS(PATIENT_SMS, undefined, 'bulk', undefined, SKIP)
+
+    expect(result).toMatchObject({ success: false, error: 'fetch failed' })
+    expect(state.rows).toEqual([])
+  })
+
+  it('a text held back for a detail nobody filled writes no row of its own, and is still not sent', async () => {
+    state.card = CARD
+    const hubtel = stubHubtel()
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    const result = await sendSMS(
+      [{ phone: '0240000001', message: 'Hi {url}', patientId: 'p-1' }],
+      undefined,
+      'bulk',
+      undefined,
+      SKIP
+    )
+
+    expect(hubtel).toHaveLength(0)
+    expect(result).toMatchObject({
+      success: false,
+      error: 'The text still contains {url}; it was not sent',
+    })
+    expect(state.rows).toEqual([])
+  })
+
+  it('asking for no row does not change what is sent', async () => {
+    state.card = CARD
+    const hubtel = stubHubtel()
+    const { sendSMS } = await loadSms(PRODUCTION)
+
+    await sendSMS(PATIENT_SMS, undefined, 'bulk', undefined, SKIP)
+
+    expect(hubtel[0].body).toMatchObject({
+      From: 'CardSender',
+      To: '233240000001',
+      Content: 'Your appointment is tomorrow',
+    })
+  })
+})

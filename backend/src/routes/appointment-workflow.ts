@@ -8,12 +8,13 @@
  */
 
 import { clinicDayAndTime, firstNameOf, SMS_TEMPLATE_REGISTRY, textAudience } from '@denel/utils'
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { type DB, getDb } from '../db'
 import { appointments, patients } from '../db/schema'
 import { CheckInError, checkInAppointment } from '../lib/appointment-checkin'
+import { appointmentForAnswer } from '../lib/appointment-doctor'
 import {
   canChangeStatus,
   estimateFieldsOnCompletion,
@@ -236,7 +237,8 @@ appointmentWorkflowApp.patch('/:id/transition', async (c) => {
     .then((enriched) => syncAppointmentUpdated(enriched))
     .catch((err) => logError(err, { route: 'appointment-workflow.transition.sync' }))
 
-  return c.json({ success: true, data: updated })
+  // The confirm link's token is the patient's bearer credential and no screen reads it: left out of the answer.
+  return c.json({ success: true, data: appointmentForAnswer(updated) })
 })
 
 // ─── POST /api/appointment-workflow/:id/check-in ─────────────────────────────
@@ -397,7 +399,7 @@ appointmentWorkflowApp.post('/:id/check-in', async (c) => {
   return c.json({
     success: true,
     data: {
-      appointment: result.appointment,
+      appointment: appointmentForAnswer(result.appointment),
       payment: result.payment,
       // The paid invoice the payment settled, so the screen and the receipt can say which.
       invoice: result.invoice && {
@@ -448,6 +450,9 @@ const CONFIRMATION_NOT_UPCOMING = {
     'A confirmation link can only be sent for a visit that is still to come; this one has already started, ended or been cancelled.',
   code: 'APPOINTMENT_NOT_UPCOMING',
 } as const
+
+/** What a person is told when the confirmation text could not be sent at all (the provider call threw). */
+const CONFIRMATION_TEXT_FAILED = 'The confirmation text could not be sent.'
 
 // ─── POST /api/appointment-workflow/:id/send-confirmation ───────────────────
 // Generates/rotates a confirmation token and sends a reminder SMS with the confirmation URL.
@@ -512,25 +517,79 @@ appointmentWorkflowApp.post('/:id/send-confirmation', async (c) => {
     url: portalLink(`/c/${REDACTED_TOKEN_MARKER}`),
   })
 
-  // Save token first so the URL is valid before SMS fires
+  // The new token goes in first, so the link resolves the moment the text lands, and the patient's earlier
+  // answer is cleared (it was for the old link). Only the token and the answer: "sent" is not claimed yet.
+  // The values this overwrites are in `appt`, so a text that does not go out can put them back.
   await db
     .update(appointments)
     .set({
       confirmationToken: token,
-      confirmationSentAt: new Date(),
       confirmationResponse: null,
       confirmationRespondedAt: null,
       updatedAt: new Date(),
     })
     .where(eq(appointments.id, id))
 
-  // Send SMS
-  const smsResult = await sendSMS(
-    [{ phone: patientPhone, message, storedMessage, patientId: appt.patient?.id }],
-    undefined,
-    'appointment',
-    user.id
-  )
+  // Send the text. A refused text, one held back for a detail nobody filled, and a throw all end the same
+  // way below. No transaction is held over the call to the provider.
+  let smsResult: Awaited<ReturnType<typeof sendSMS>>
+  let threw = false
+  try {
+    smsResult = await sendSMS(
+      [{ phone: patientPhone, message, storedMessage, patientId: appt.patient?.id }],
+      undefined,
+      'appointment',
+      user.id
+    )
+  } catch (sendError) {
+    threw = true
+    // The detail goes to the log; the browser is told a sentence, in the shape of any refused text.
+    logError(sendError, {
+      route: 'appointment-workflow.send-confirmation',
+      userId: user.id,
+      appointmentId: id,
+    })
+    smsResult = { success: false, error: CONFIRMATION_TEXT_FAILED }
+  }
+
+  if (smsResult.success) {
+    // Only now is the visit "sent": the Activities card's marker and the confirmations-sent count read this.
+    // The text is already out, so a stamp that cannot be written is logged and changes nothing for the patient.
+    try {
+      await db
+        .update(appointments)
+        .set({ confirmationSentAt: new Date(), updatedAt: new Date() })
+        .where(eq(appointments.id, id))
+    } catch (stampError) {
+      logError(stampError, {
+        route: 'appointment-workflow.send-confirmation.stamp',
+        userId: user.id,
+        appointmentId: id,
+      })
+    }
+  } else {
+    // The text did not go out, so nothing about the visit's confirmation may have changed: the link the patient
+    // already holds works again and their earlier answer stands. One compare-and-set write: it lands only while
+    // the row still holds the token written above, so a second person's later press (which rotated the token
+    // again, and whose text may be on its way) is not undone.
+    try {
+      await db
+        .update(appointments)
+        .set({
+          confirmationToken: appt.confirmationToken,
+          confirmationResponse: appt.confirmationResponse,
+          confirmationRespondedAt: appt.confirmationRespondedAt,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(appointments.id, id), eq(appointments.confirmationToken, token)))
+    } catch (restoreError) {
+      logError(restoreError, {
+        route: 'appointment-workflow.send-confirmation.restore',
+        userId: user.id,
+        appointmentId: id,
+      })
+    }
+  }
 
   await createAuditLog(db, {
     userId: user.id,
@@ -539,14 +598,16 @@ appointmentWorkflowApp.post('/:id/send-confirmation', async (c) => {
     entityId: id,
     entityName: `Confirmation SMS ${smsResult.success ? 'sent' : 'FAILED'} to ${appt.patient?.name}`,
     changes: {
-      confirmationSentAt: new Date().toISOString(),
+      // Only for a text that went out (the stamp is written only then).
+      ...(smsResult.success ? { confirmationSentAt: new Date().toISOString() } : {}),
       smsSent: smsResult.success,
       smsError: smsResult.success ? null : (smsResult.error ?? 'unknown'),
     },
   })
 
-  if (!smsResult.success) {
-    // The visit, never the recipient's number: the log is not a place for a patient's phone (V-15).
+  if (!smsResult.success && !threw) {
+    // The visit, never the recipient's number: the log is not a place for a patient's phone (V-15). (A throw
+    // was logged with its error where it was caught.)
     logError(smsResult.error, {
       route: 'appointment-workflow.send-confirmation',
       userId: user.id,
@@ -554,11 +615,12 @@ appointmentWorkflowApp.post('/:id/send-confirmation', async (c) => {
     })
   }
 
+  // The link is given back only when it is the live one: after a text that did not go out it was withdrawn.
   return c.json({
     success: smsResult.success,
     smsSent: smsResult.success,
     smsError: smsResult.success ? undefined : String(smsResult.error ?? 'SMS provider error'),
-    confirmationUrl,
+    ...(smsResult.success ? { confirmationUrl } : {}),
   })
 })
 

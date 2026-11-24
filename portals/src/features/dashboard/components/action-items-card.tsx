@@ -1,4 +1,4 @@
-import { paymentReminderText } from '@denel/utils'
+import { clinicDate, clinicStamp, paymentReminderText } from '@denel/utils'
 import { format, formatDistanceToNow } from 'date-fns'
 import { Bell, BellRing, Cake, CheckCircle2, Loader2, Phone, Send } from 'lucide-react'
 import { useMemo, useState } from 'react'
@@ -38,6 +38,7 @@ import { Label } from '@/shared/components/ui/label'
 import { Skeleton } from '@/shared/components/ui/skeleton'
 import { Textarea } from '@/shared/components/ui/textarea'
 import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
+import { useConfirm } from '@/shared/hooks/use-confirm'
 import { formatCurrency } from '@/shared/utils/currency'
 import type { AppointmentRow } from '../types'
 
@@ -110,6 +111,22 @@ function buildPaymentMessage(p: OverduePaymentPlan, all: OverduePaymentPlan[], c
   })
 }
 
+/**
+ * When a visit's confirmation text was last sent, as the clinic reads it: the time (`10:15`) for a send
+ * today, the day and the time (`23 Nov 10:15`) for an earlier one. `null` when it never was (P2-174).
+ * `confirmationSentAt` is kept as history when a visit moves, so it says "a confirmation went out", not
+ * "this time's confirmation went out".
+ */
+function confirmationSentLabel(appt: AppointmentRow): string | null {
+  const sent = appt.confirmationSentAt
+  if (!sent) return null
+  const at = new Date(sent)
+  if (Number.isNaN(at.getTime())) return null
+  const stamp = clinicStamp(at)
+  const today = clinicDate(new Date(), { year: false })
+  return stamp.startsWith(`${today} `) ? stamp.slice(today.length + 1) : stamp
+}
+
 /** What the patient owes overdue across every plan of theirs on this list, in cents — the figure the server states. */
 function patientOverdueTotal(p: OverduePaymentPlan, all: OverduePaymentPlan[]): number {
   return all
@@ -168,6 +185,7 @@ export function ActionItemsCard({
   const { recalls, reminders, unconfirmedAppts } = data
   // The clinic's name as every patient text says it (Clinic Info's Short name).
   const clinicName = useClinicSmsName()
+  const { confirm, confirmDialog } = useConfirm()
 
   // ── Existing state ───────────────────────────────────────────────────────
   const [contactDialog, setContactDialog] = useState<{
@@ -386,9 +404,23 @@ export function ActionItemsCard({
     }
   }
 
-  async function sendReminderSms(apptId: string) {
+  async function sendReminderSms(appt: AppointmentRow) {
+    // A confirmation that already went out is not sent again by a second press without a word: the
+    // endpoint has no cooldown of its own (P2-174).
+    const sentAt = confirmationSentLabel(appt)
+    if (
+      sentAt &&
+      !(await confirm({
+        title: 'Send the confirmation again?',
+        description: `A confirmation was already sent at ${sentAt}. Send it again?`,
+        confirmLabel: 'Send again',
+        tone: 'default',
+      }))
+    ) {
+      return
+    }
     const res = await api.post<{ smsError?: string }>(
-      `/api/appointment-workflow/${apptId}/send-confirmation`,
+      `/api/appointment-workflow/${appt.id}/send-confirmation`,
       {}
     )
     if (res.success) {
@@ -484,18 +516,24 @@ export function ActionItemsCard({
             <Phone className="h-3.5 w-3.5" />
           </a>
         ) : null
-      case 'unconfirmed':
+      case 'unconfirmed': {
+        const appt = item.appt!
+        const sentAt = confirmationSentLabel(appt)
         return (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 text-xs shrink-0"
-            onClick={() => sendReminderSms(item.appt!.id)}
-          >
-            <Send className="h-3.5 w-3.5 mr-1" />
-            Send SMS
-          </Button>
+          <div className="flex shrink-0 items-center gap-1">
+            {sentAt && <span className="text-xs text-muted-foreground">{`Sent ${sentAt}`}</span>}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 text-xs shrink-0"
+              onClick={() => sendReminderSms(appt)}
+            >
+              <Send className="h-3.5 w-3.5 mr-1" />
+              Send SMS
+            </Button>
+          </div>
         )
+      }
       case 'overdue': {
         const p = item.overdue!
         const isReminded = remindedIds.has(p.id)
@@ -807,6 +845,8 @@ export function ActionItemsCard({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {confirmDialog}
     </Card>
   )
 }

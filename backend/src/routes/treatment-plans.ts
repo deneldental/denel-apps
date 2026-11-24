@@ -1,8 +1,9 @@
-import { and, asc, count, desc, eq, inArray } from 'drizzle-orm'
+import { and, asc, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { type DB, getDb } from '../db'
 import {
+  caseStages,
   invoiceLines,
   invoices,
   patientCases,
@@ -13,6 +14,7 @@ import {
   user as userTable,
 } from '../db/schema'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
+import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import {
   attachPlanToVisitCase,
@@ -20,6 +22,7 @@ import {
   visitClinicDay,
 } from '../lib/patient-case-service'
 import { patientVisibleSql } from '../lib/patient-visibility'
+import { findAppendablePlan } from '../lib/plan-supplement'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { gateByPlan } from '../lib/treatment-gate'
 import type { HonoEnv } from '../lib/types'
@@ -76,6 +79,219 @@ export async function resolveCatalogPlanItems(db: DB, items: any[]) {
       sortOrder: idx,
     }
   })
+}
+
+/**
+ * A refusal decided while a plan's items are being replaced (Task 8.21-B, P2-165). It is THROWN inside the
+ * transaction, so everything written before it (an administrator's gate override, for one) is rolled back;
+ * the route answers `status` and `body`.
+ */
+class PlanItemsRefusal extends Error {
+  constructor(
+    readonly status: 400 | 402 | 409,
+    readonly body: Record<string, unknown>
+  ) {
+    super(typeof body.error === 'string' ? body.error : 'Plan items refused')
+    this.name = 'PlanItemsRefusal'
+  }
+}
+
+/** The columns a body item may change on an item that already exists: nothing that prices or links it. */
+type ItemEdit = Partial<
+  Pick<
+    typeof treatmentPlanItems.$inferInsert,
+    'status' | 'notes' | 'toothNumber' | 'phase' | 'sortOrder'
+  >
+>
+
+/**
+ * What a body item changes on the stored item it names: only the editable columns it carries AND that differ
+ * from what is stored (an item sent back as it was loaded changes nothing). `procedureName`, `estimatedCost`,
+ * `serviceId`, `treatmentTypeId`, `appointmentId`, `patientCaseId` and `createdAt` are never read from the
+ * body: a quoted price is the estimate's, and the links belong to the visit and the case. A value the column
+ * cannot hold is the sentence that refuses the request.
+ */
+/** A whole number in `[min, max]`: the ranges below are sane ones, far inside what the integer columns hold. */
+function wholeNumberIn(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+}
+
+function itemEdit(
+  it: Record<string, unknown>,
+  stored: typeof treatmentPlanItems.$inferSelect
+): ItemEdit | string {
+  const edit: ItemEdit = {}
+  if (it.status !== undefined && it.status !== stored.status) {
+    if (typeof it.status !== 'string' || !VALID_ITEM_STATUS.includes(it.status)) {
+      return 'Invalid item status'
+    }
+    edit.status = it.status
+  }
+  if (it.notes !== undefined && it.notes !== stored.notes) {
+    if (it.notes !== null && typeof it.notes !== 'string') return 'Invalid item notes'
+    edit.notes = it.notes
+  }
+  if (it.toothNumber !== undefined && it.toothNumber !== stored.toothNumber) {
+    if (it.toothNumber !== null && !wholeNumberIn(it.toothNumber, 1, 99)) {
+      return 'A tooth number is a whole number from 1 to 99.'
+    }
+    edit.toothNumber = it.toothNumber as number | null
+  }
+  if (it.phase !== undefined && it.phase !== stored.phase) {
+    if (!wholeNumberIn(it.phase, 1, 100)) return 'A phase is a whole number from 1 to 100.'
+    edit.phase = it.phase
+  }
+  if (it.sortOrder !== undefined && it.sortOrder !== stored.sortOrder) {
+    if (!wholeNumberIn(it.sortOrder, -1_000_000, 1_000_000)) {
+      return 'The order of a procedure is a whole number between -1,000,000 and 1,000,000.'
+    }
+    edit.sortOrder = it.sortOrder
+  }
+  return edit
+}
+
+/**
+ * `items` of `PATCH /api/treatment-plans/:id` (Task 8.21-B, P2-165). It used to delete every item and insert
+ * `resolveCatalogPlanItems` copies, so the plan sheet's status select turned a plan made from a discounted
+ * estimate (items 18000 and 55000) into catalogue-priced rows (20000 and 15000) with new ids, lost the links
+ * of each item and skipped the payment gate. Now, on the caller's transaction (the plan's row is locked):
+ *
+ *   - an item that carries the id of one of THIS plan's items is UPDATED IN PLACE (`itemEdit`); an id that is
+ *     not one of them (another plan's included) is a 400;
+ *   - an item with no id is inserted from the catalogue, after the items that stay, as a new plan item always
+ *     was;
+ *   - an item of the plan the body does not mention is deleted, unless a live case stage points at it (its
+ *     "Related Plan Item"): 409 PLAN_ITEM_IN_USE, nothing changed;
+ *   - a status that CHANGES to a delivery status goes through the treatment payment gate exactly as
+ *     `PATCH /items/:itemId` does (the same arguments), before anything is written;
+ *   - the plan's total is the SUM of the final items, read back from the database.
+ *
+ * Every refusal is thrown before the first write of this function.
+ */
+async function replacePlanItems(
+  tx: DB,
+  args: {
+    planId: string
+    items: unknown[]
+    user: { id: string; roleId?: string | null }
+    override: boolean
+    overrideReason: string | null
+  }
+): Promise<{ total: number; updated: number; added: number; removed: number }> {
+  const current = await tx
+    .select()
+    .from(treatmentPlanItems)
+    .where(eq(treatmentPlanItems.planId, args.planId))
+    .orderBy(asc(treatmentPlanItems.sortOrder))
+  const stored = new Map(current.map((i) => [i.id, i]))
+
+  const edits = new Map<string, ItemEdit>()
+  const fresh: Array<Record<string, unknown>> = []
+  for (const raw of args.items) {
+    const it = (raw !== null && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    if (it.id === undefined || it.id === null || it.id === '') {
+      fresh.push(it)
+      continue
+    }
+    const item = typeof it.id === 'string' ? stored.get(it.id) : undefined
+    if (!item) {
+      throw new PlanItemsRefusal(400, {
+        error: 'A procedure in this request does not belong to this treatment plan.',
+      })
+    }
+    if (edits.has(item.id)) {
+      throw new PlanItemsRefusal(400, { error: 'A procedure appears twice in this request.' })
+    }
+    const edit = itemEdit(it, item)
+    if (typeof edit === 'string') throw new PlanItemsRefusal(400, { error: edit })
+    edits.set(item.id, edit)
+  }
+  const removed = current.filter((i) => !edits.has(i.id))
+
+  if (removed.length > 0) {
+    const [held] = await tx
+      .select({ planItemId: caseStages.planItemId })
+      .from(caseStages)
+      .innerJoin(patientCases, eq(patientCases.id, caseStages.caseId))
+      .where(
+        and(
+          inArray(
+            caseStages.planItemId,
+            removed.map((i) => i.id)
+          ),
+          isNull(caseStages.deletedAt),
+          // A stage of a case that was deleted holds nothing (as the repo's other live-stage reads).
+          isNull(patientCases.deletedAt)
+        )
+      )
+      .limit(1)
+    if (held) {
+      const name = removed.find((i) => i.id === held.planItemId)?.procedureName
+      throw new PlanItemsRefusal(409, {
+        error: `${name ? `"${name}"` : 'A procedure'} is linked to a case stage (its Related Plan Item), so it cannot be removed from the plan. Unlink it there first.`,
+        code: 'PLAN_ITEM_IN_USE',
+      })
+    }
+  }
+
+  // Treatment payment gate: moving an item to a delivery status IS treatment delivery, as on the item route.
+  for (const [itemId, edit] of edits) {
+    if (!edit.status || !DELIVERY_ITEM_STATUSES.includes(edit.status)) continue
+    const gate = await gateByPlan(
+      {
+        db: tx,
+        userId: args.user.id,
+        isAdmin: args.user.roleId === 'admin',
+        override: args.override,
+        overrideReason: args.overrideReason,
+        action: `plan_item:${edit.status}`,
+        entityId: itemId,
+      },
+      args.planId
+    )
+    if (gate) throw new PlanItemsRefusal(gate.status, gate.body)
+  }
+
+  const now = new Date()
+  let updated = 0
+  for (const [itemId, edit] of edits) {
+    if (Object.keys(edit).length === 0) continue
+    await tx
+      .update(treatmentPlanItems)
+      .set({ ...edit, updatedAt: now })
+      .where(and(eq(treatmentPlanItems.id, itemId), eq(treatmentPlanItems.planId, args.planId)))
+    updated += 1
+  }
+  if (removed.length > 0) {
+    await tx.delete(treatmentPlanItems).where(
+      and(
+        eq(treatmentPlanItems.planId, args.planId),
+        inArray(
+          treatmentPlanItems.id,
+          removed.map((i) => i.id)
+        )
+      )
+    )
+  }
+  if (fresh.length > 0) {
+    // §6.3 — a NEW item takes its name and cost from the catalogue where it names a service.
+    const resolved = await resolveCatalogPlanItems(tx, fresh)
+    const lastKept = Math.max(
+      -1,
+      ...current
+        .filter((i) => edits.has(i.id))
+        .map((i) => edits.get(i.id)?.sortOrder ?? i.sortOrder)
+    )
+    await tx
+      .insert(treatmentPlanItems)
+      .values(resolved.map((r, k) => ({ ...r, planId: args.planId, sortOrder: lastKept + 1 + k })))
+  }
+
+  const [sum] = await tx
+    .select({ total: sql<number>`coalesce(sum(${treatmentPlanItems.estimatedCost}), 0)::int` })
+    .from(treatmentPlanItems)
+    .where(eq(treatmentPlanItems.planId, args.planId))
+  return { total: Number(sum?.total ?? 0), updated, added: fresh.length, removed: removed.length }
 }
 
 // GET /api/treatment-plans — global list (newest first, with patient name)
@@ -621,6 +837,7 @@ treatmentPlansApp.post('/from-invoice', async (c) => {
           status: invoices.status,
           type: invoices.type,
           appointmentId: invoices.appointmentId,
+          treatmentPlanId: invoices.treatmentPlanId,
           issuedAt: invoices.issuedAt,
           createdAt: invoices.createdAt,
         })
@@ -673,12 +890,31 @@ treatmentPlansApp.post('/from-invoice', async (c) => {
         })
         .from(invoiceLines)
         .where(eq(invoiceLines.invoiceId, invoice.id))
+        .orderBy(asc(invoiceLines.lineNumber))
       if (lines.length === 0) {
         return { ok: false as const, status: 400 as const, error: 'Estimate has no lines' }
       }
 
-      const title = (body.title as string) || `Plan from Estimate ${invoice.invoiceNumber}`
+      // A supplemental estimate names the plan it adds to (Task 8.21-B, P2-167), and its lines were ADDED to
+      // that plan when it was issued (reception's Confirm and the issue route both do it, once). Nothing
+      // records that an estimate's lines are already on a plan, so adding them again here would double them:
+      // an estimate that names a plan this patient's plan could take is refused, writing nothing. A plan that
+      // cannot take it (another patient's, declined, completed, missing) leaves the estimate a plan of its own.
+      const named = await findAppendablePlan(tx, {
+        patientId: invoice.patientId,
+        treatmentPlanId: invoice.treatmentPlanId,
+      })
+      if (named) {
+        return {
+          ok: false as const,
+          status: 409 as const,
+          code: 'ALREADY_SUPPLEMENTED' as const,
+          error: `Estimate ${invoice.invoiceNumber} was added to treatment plan "${named.title}" when it was issued, so no plan is built from it.`,
+        }
+      }
+
       const total = lines.reduce((s, l) => s + Number(l.lineTotal), 0)
+      const title = (body.title as string) || `Plan from Estimate ${invoice.invoiceNumber}`
 
       const [plan] = await tx
         .insert(treatmentPlans)
@@ -727,7 +963,12 @@ treatmentPlansApp.post('/from-invoice', async (c) => {
         invoiceId: invoice.id,
       }
     })
-    if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status)
+    if (!outcome.ok) {
+      return c.json(
+        { error: outcome.error, ...('code' in outcome ? { code: outcome.code } : {}) },
+        outcome.status
+      )
+    }
     const { plan, patientCase, total, lineCount } = outcome
 
     await createAuditLog(db, {
@@ -748,7 +989,8 @@ treatmentPlansApp.post('/from-invoice', async (c) => {
       success: true,
       data: { ...plan, caseId: patientCase.id, caseNumber: patientCase.caseNumber },
     })
-  } catch (_error: unknown) {
+  } catch (error: unknown) {
+    logError(error, { context: 'Treatment plan from estimate' })
     return c.json({ error: 'Failed to create treatment plan from estimate' }, 500)
   }
 })
@@ -789,29 +1031,40 @@ treatmentPlansApp.patch('/:id', async (c) => {
   if (body.signedRelationship !== undefined) updates.signedRelationship = body.signedRelationship
 
   try {
-    const [existing] = await db
-      .select()
-      .from(treatmentPlans)
-      .where(and(eq(treatmentPlans.id, id), patientVisibleSql(treatmentPlans.patientId, user)))
-      .limit(1)
-    if (!existing) return c.json({ error: 'Not found' }, 404)
+    // ONE transaction on the plan's locked row (Task 8.21-B, P2-165): the header, the items and the total
+    // change together or not at all, and two edits of one plan take turns.
+    const outcome = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as DB
+      const [existing] = await tx
+        .select()
+        .from(treatmentPlans)
+        .where(and(eq(treatmentPlans.id, id), patientVisibleSql(treatmentPlans.patientId, user)))
+        .limit(1)
+        .for('update')
+      if (!existing) return null
 
-    // Replace items if provided
-    if (Array.isArray(body.items)) {
-      await db.delete(treatmentPlanItems).where(eq(treatmentPlanItems.planId, id))
-      // §6.3 — re-source name/cost from the catalog on replace.
-      const resolved = await resolveCatalogPlanItems(db, body.items)
-      if (resolved.length > 0) {
-        await db.insert(treatmentPlanItems).values(resolved.map((r) => ({ ...r, planId: id })))
+      // Items, if provided: changed in place, never replaced by catalogue copies (`replacePlanItems`).
+      let itemChanges: Awaited<ReturnType<typeof replacePlanItems>> | null = null
+      if (Array.isArray(body.items)) {
+        itemChanges = await replacePlanItems(tx, {
+          planId: id,
+          items: body.items,
+          user,
+          override: body.override === true,
+          overrideReason: body.overrideReason ?? null,
+        })
+        updates.totalEstimated = itemChanges.total
       }
-      updates.totalEstimated = resolved.reduce((s, i) => s + i.estimatedCost, 0)
-    }
 
-    const [updated] = await db
-      .update(treatmentPlans)
-      .set(updates)
-      .where(eq(treatmentPlans.id, id))
-      .returning()
+      const [updated] = await tx
+        .update(treatmentPlans)
+        .set(updates)
+        .where(eq(treatmentPlans.id, id))
+        .returning()
+      return { updated, itemChanges }
+    })
+    if (!outcome) return c.json({ error: 'Not found' }, 404)
+    const { updated, itemChanges } = outcome
 
     await createAuditLog(db, {
       userId: user.id,
@@ -819,11 +1072,20 @@ treatmentPlansApp.patch('/:id', async (c) => {
       module: 'medical_records',
       entityId: id,
       entityName: `Treatment Plan: ${updated.title}`,
-      changes: updates,
+      changes: itemChanges
+        ? {
+            ...updates,
+            itemsUpdated: itemChanges.updated,
+            itemsAdded: itemChanges.added,
+            itemsRemoved: itemChanges.removed,
+          }
+        : updates,
     })
 
     return c.json({ success: true, data: updated })
-  } catch (_error: unknown) {
+  } catch (error: unknown) {
+    if (error instanceof PlanItemsRefusal) return c.json(error.body, error.status)
+    logError(error, { context: 'Treatment plan update' })
     return c.json({ error: 'Failed' }, 500)
   }
 })
@@ -851,7 +1113,14 @@ treatmentPlansApp.patch('/items/:itemId', async (c) => {
 
   try {
     const updates: any = {}
-    if (body.status !== undefined) updates.status = body.status
+    if (body.status !== undefined) {
+      // Only the statuses an item can have (Task 8.21-B, fix round 1): the plan sheet sends every change of a
+      // procedure's status here, and the route used to store any text it was sent.
+      if (typeof body.status !== 'string' || !VALID_ITEM_STATUS.includes(body.status)) {
+        return c.json({ error: 'Invalid item status' }, 400)
+      }
+      updates.status = body.status
+    }
 
     // ── Treatment payment gate ──────────────────────────────────────────────
     // Moving an item to `scheduled` or `completed` IS treatment delivery — the
@@ -883,7 +1152,7 @@ treatmentPlansApp.patch('/items/:itemId', async (c) => {
     if (Object.keys(updates).length > 0) {
       const [updated] = await db
         .update(treatmentPlanItems)
-        .set(updates)
+        .set({ ...updates, updatedAt: new Date() })
         .where(eq(treatmentPlanItems.id, itemId))
         .returning()
       if (!updated) return c.json({ error: 'Item not found' }, 404)

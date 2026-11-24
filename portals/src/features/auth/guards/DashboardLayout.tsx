@@ -7,6 +7,7 @@ import { getModuleForPath, isPortalPathAllowed, PORTAL_HOME } from '@/app/route-
 import { AppointmentAlertMonitor } from '@/features/appointments/components/appointment-alert-monitor'
 import { NO_PORTAL_ACCESS_MESSAGE } from '@/features/auth/portal-access'
 import { DashboardShell } from '@/features/dashboard/components/dashboard-shell'
+import { clearTodaySalesCart, todaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
 import { authClient } from '@/lib/auth-client'
 import { SignedInBrandingProvider } from '@/lib/branding-context'
 import { useLoading } from '@/lib/loading-context'
@@ -64,6 +65,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       }
 
       setUserWithRole(sessionData.user)
+      // Today's sales draft belongs to the person the session names: one left by someone else is ignored.
+      todaySalesCart.setOwner(sessionData.user.id)
 
       // Fetch full permission payload — must include X-App-Id so the backend
       // reads the portal session cookie (portal.session_token) instead of the
@@ -103,8 +106,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   const signOut = async () => {
     await authClient.signOut().catch(() => {})
-    // This navigates instead of reloading, so the cache would carry what this person read (an archived record
-    // an administrator had open) to whoever signs in on the tab next.
+    // This navigates instead of reloading, so today's sales draft would be the next person's too.
+    clearTodaySalesCart()
+    // The cache would carry what this person read (an archived record an administrator had open) to
+    // whoever signs in on the tab next.
     queryClient.clear()
     navigate('/auth/login', { replace: true })
   }

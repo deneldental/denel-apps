@@ -22,8 +22,10 @@ const ProductWriteSchema = z.object({
   sizeUnit: z.string().nullish(),
   price: z.union([z.string(), z.number()]),
   costPrice: z.union([z.string(), z.number()]).nullish(),
+  // A retail product is counted in single ITEMS (Task 8.21-D1, P2-175): `stockQuantity` is a number of items
+  // and `costPrice` the cost of ONE item. A pack is not accepted: an older form that still sends
+  // `quantityPerPack` has it dropped (zod strips the key), and it is never stored above 1.
   stockQuantity: z.number().int().optional(),
-  quantityPerPack: z.number().int().optional(),
   reorderLevel: z.number().int().nullish(),
   image: z.string().nullish(),
   isLocked: z.boolean().optional(),
@@ -37,6 +39,14 @@ const productsApp = new Hono<HonoEnv>()
 
 const MODULE = MODULES.PRODUCTS
 
+/**
+ * A product as the portal reads it. Retail stock is counted in single items, so the pack column is read by
+ * nothing and always answers 1 (migration 0247 converts every product that was made with a pack).
+ */
+function toProduct<T extends { quantityPerPack: number }>(row: T): T {
+  return { ...row, quantityPerPack: 1 }
+}
+
 productsApp.get('/', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -48,7 +58,7 @@ productsApp.get('/', async (c) => {
     const db = getDb(process.env.DATABASE_URL!)
     // §12.1 — products is now a capability view over items (sellable).
     const data = await db.select().from(items).where(eq(items.sellable, true))
-    return c.json({ success: true, data })
+    return c.json({ success: true, data: data.map(toProduct) })
   } catch (error: unknown) {
     logError(error, { context: 'Products GET Error' })
     return c.json({ error: 'Failed' }, 500)
@@ -71,7 +81,7 @@ productsApp.get('/:id', async (c) => {
       .where(and(eq(items.id, id), eq(items.sellable, true)))
       .limit(1)
     if (!data) return c.json({ error: 'Not found' }, 404)
-    return c.json({ success: true, data })
+    return c.json({ success: true, data: toProduct(data) })
   } catch (_error: unknown) {
     return c.json({ error: 'Failed' }, 500)
   }
@@ -111,7 +121,7 @@ productsApp.post('/', async (c) => {
       sizeValue,
       sizeUnit,
       stockQuantity: data.stockQuantity,
-      quantityPerPack: data.quantityPerPack ?? 1,
+      quantityPerPack: 1,
       reorderLevel: data.reorderLevel,
       image: data.image,
       isLocked: data.isLocked,
@@ -142,7 +152,7 @@ productsApp.post('/', async (c) => {
       changes: productData,
     })
 
-    return c.json({ success: true, data: newItem })
+    return c.json({ success: true, data: toProduct(newItem) })
   } catch (_error: unknown) {
     return c.json({ error: 'Failed to create product' }, 500)
   }
@@ -174,7 +184,6 @@ productsApp.patch('/:id', async (c) => {
       price?: number
       costPrice?: number | null
       stockQuantity?: number
-      quantityPerPack?: number
       reorderLevel?: number | null
       image?: string | null
       isLocked?: boolean
@@ -188,7 +197,6 @@ productsApp.patch('/:id', async (c) => {
     if (data.unit !== undefined) patchData.unit = data.unit
     if (data.sizeUnit !== undefined) patchData.sizeUnit = data.sizeUnit
     if (data.stockQuantity !== undefined) patchData.stockQuantity = data.stockQuantity
-    if (data.quantityPerPack !== undefined) patchData.quantityPerPack = data.quantityPerPack
     if (data.reorderLevel !== undefined) patchData.reorderLevel = data.reorderLevel
     if (data.image !== undefined) patchData.image = data.image
     if (data.isLocked !== undefined) patchData.isLocked = data.isLocked
@@ -220,11 +228,32 @@ productsApp.patch('/:id', async (c) => {
     }
 
     const db = getDb(process.env.DATABASE_URL!)
-    const [updated] = await db
-      .update(items)
-      .set(patchData)
-      .where(and(eq(items.id, id), eq(items.sellable, true)))
-      .returning()
+    // The row is read under a lock and written in the same transaction, so the stock the audit row names as
+    // replaced is the figure this save overwrote, not one a report submit changed a moment before.
+    const saved = await db.transaction(async (tx) => {
+      const [before] = await tx
+        .select({ stockQuantity: items.stockQuantity })
+        .from(items)
+        .where(and(eq(items.id, id), eq(items.sellable, true)))
+        .for('update')
+      if (!before) return null
+      const [updated] = await tx
+        .update(items)
+        .set(patchData)
+        .where(and(eq(items.id, id), eq(items.sellable, true)))
+        .returning()
+      return { before, updated }
+    })
+    if (!saved) return c.json({ error: 'Not found' }, 404)
+    const { before, updated } = saved
+
+    // A stock edit is no longer anonymous (P2-178): the audit row carries the figure it replaced and the one
+    // it wrote. A stock sent back unchanged (the edit sheet sends every field on every save) is no change.
+    const changes: Record<string, unknown> = { ...data }
+    if (data.stockQuantity !== undefined) {
+      if (data.stockQuantity === before.stockQuantity) delete changes.stockQuantity
+      else changes.stockQuantity = { from: before.stockQuantity, to: data.stockQuantity }
+    }
 
     c.set('skipAudit', true)
     await createAuditLog(db, {
@@ -233,10 +262,10 @@ productsApp.patch('/:id', async (c) => {
       module: 'products',
       entityId: id,
       entityName: updated.name,
-      changes: data,
+      changes,
     })
 
-    return c.json({ success: true, data: updated })
+    return c.json({ success: true, data: toProduct(updated) })
   } catch (_error: unknown) {
     return c.json({ error: 'Failed' }, 500)
   }

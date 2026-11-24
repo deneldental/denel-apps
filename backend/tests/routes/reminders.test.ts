@@ -617,3 +617,101 @@ describe('POST /api/reminders/payment — the log row (3-10)', () => {
     expect(state.rows[0].content).toBe(message)
   })
 })
+
+// Task 8.21-C fix round 1 (minor 1): with `sendSMS`'s own row gone, the reservation row is the only record of
+// the text, so it also learns the provider's message id (the SMS history's Check button reads
+// `batchId || messageId`), in the same update that names the sender. A failed row stays the bare word
+// `failed` (the patient app compares it exactly).
+describe('POST /api/reminders/payment — the reservation row keeps the provider’s message id', () => {
+  it('stores the message id with the sender, in ONE update', async () => {
+    vi.mocked(sendSMS).mockResolvedValue({
+      success: true,
+      from: 'CardSender',
+      data: { messageId: 'hubtel-msg-1', status: 0 },
+    })
+
+    await reminded()
+
+    expect(state.rows[0]).toMatchObject({
+      status: 'sent',
+      from: 'CardSender',
+      messageId: 'hubtel-msg-1',
+    })
+    expect(state.steps.filter((step) => step === 'update')).toHaveLength(1)
+  })
+
+  it('a message id with no sender is still stored', async () => {
+    vi.mocked(sendSMS).mockResolvedValue({ success: true, data: { data: { messageId: 'm-2' } } })
+
+    await reminded()
+
+    expect(state.rows[0].messageId).toBe('m-2')
+    expect('from' in state.rows[0]).toBe(false)
+  })
+
+  it.each([
+    ['a simulated send', { simulated: true, reason: 'No Hubtel credentials' }],
+    ['a stubbed send', { stubbed: true }],
+    ['no data at all', undefined],
+  ])('%s has no id to store: the row has none', async (_what, data) => {
+    vi.mocked(sendSMS).mockResolvedValue({ success: true, data })
+
+    await reminded()
+
+    expect('messageId' in state.rows[0]).toBe(false)
+  })
+
+  it('a refused send keeps the bare status "failed" and no id', async () => {
+    vi.mocked(sendSMS).mockResolvedValueOnce({ success: false, error: 'Hubtel API error' })
+
+    await reminded()
+
+    expect(state.rows[0].status).toBe('failed')
+    expect('messageId' in state.rows[0]).toBe(false)
+  })
+})
+
+// Task 8.21-C (P2-173): one reminder wrote TWO rows in the SMS log. The route writes the cooldown row
+// itself (type `payment_reminder`, with the patient) before it sends, and `sendSMS` then wrote its own
+// (type `bulk`, no patient, the same text), so the log read as two texts and a count of texts sent
+// doubled. The reservation row is the record (the cooldown reads it), so this one call tells `sendSMS` to
+// keep no row of its own (`skipLog`); every other sender is unchanged (tests/unit/sms-delivery.test.ts).
+// tests/routes/reminders-one-log-row.test.ts runs the same route over the REAL `sendSMS`.
+describe('POST /api/reminders/payment — one text, one log row (P2-173)', () => {
+  it('asks sendSMS to write no log row of its own, and names the text a payment reminder', async () => {
+    await reminded()
+
+    expect(sendSMS).toHaveBeenCalledTimes(1)
+    const [recipients, from, type, sentById, options] = vi.mocked(sendSMS).mock.calls[0]
+    expect(recipients).toHaveLength(1)
+    expect(from).toBeUndefined()
+    expect(type).toBe('payment_reminder')
+    expect(sentById).toBe('u-1')
+    expect(options).toEqual({ skipLog: true })
+  })
+
+  it('the log holds one row for the reminder: the reservation, with the patient and the text', async () => {
+    await reminded()
+
+    expect(state.rows).toHaveLength(1)
+    expect(state.rows[0]).toMatchObject({
+      type: 'payment_reminder',
+      status: 'sent',
+      patientId: PATIENT.id,
+      content: sentTexts()[0],
+    })
+  })
+
+  it('a send that fails is still one row, marked failed, and the cooldown is released as before', async () => {
+    vi.mocked(sendSMS).mockResolvedValueOnce({ success: false, error: 'Hubtel API error' })
+
+    const failed = await reminded()
+
+    expect(failed.status).toBe(500)
+    expect(state.rows).toEqual([
+      expect.objectContaining({ type: 'payment_reminder', status: 'failed' }),
+    ])
+    expect(vi.mocked(sendSMS).mock.calls[0][4]).toEqual({ skipLog: true })
+    expect((await reminded()).status).toBe(200)
+  })
+})

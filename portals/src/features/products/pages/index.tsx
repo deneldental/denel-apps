@@ -1,17 +1,16 @@
 import { useQuery } from '@tanstack/react-query'
 import { getProducts } from '@/lib/actions/products'
 import { getProductsLockStatus } from '@/lib/actions/settings'
+import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
+import type { Product } from './columns'
 import { ProductsClient } from './products-client'
 
 export default function ProductsPage() {
-  const { data: products = [], isLoading: productsLoading } = useQuery({
-    queryKey: queryKeys.products.list(),
-    queryFn: async () => {
-      const result = await getProducts()
-      return result.success ? (result.data ?? []) : []
-    },
-  })
+  // A failed read is an ERROR in the cache, never an empty list: the daily report and the picker read this
+  // same key, and a cached `[]` told them every product was gone.
+  const productsQuery = useApiQuery<Product[]>(queryKeys.products.list(), () => getProducts())
+  const productsLoading = productsQuery.isLoading
 
   const { data: lockStatus = { isLocked: false, isAdmin: false }, isLoading: lockLoading } =
     useQuery({
@@ -28,7 +27,7 @@ export default function ProductsPage() {
 
   return (
     <ProductsClient
-      products={products}
+      products={productsQuery.data ?? null}
       isLocked={lockStatus.isLocked}
       isAdmin={lockStatus.isAdmin}
     />

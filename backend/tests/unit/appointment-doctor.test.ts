@@ -7,6 +7,8 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
+  APPOINTMENT_ANSWER_COLUMNS,
+  appointmentForAnswer,
   DOCTOR_LOGIN_COLUMNS,
   DOCTOR_NAME_RELATIONS,
   DOCTOR_SPECIALIST_COLUMNS,
@@ -103,5 +105,49 @@ describe('the columns a doctor is read with', () => {
     ]) {
       expect(asking, column).not.toContain(`"${column}"`)
     }
+  })
+})
+
+// Task 8.21-C fix round 1: a visit's `confirmationToken` is the bearer credential of the patient's confirm
+// link (anyone who holds it can confirm or cancel the visit through the public routes) and no screen reads it,
+// yet seven staff answers and the patient app's list carried the whole appointment row. A read leaves it out
+// with `APPOINTMENT_ANSWER_COLUMNS`, a row already in hand with `appointmentForAnswer`; `confirmationSentAt`
+// stays (the Activities card's "Sent 10:15" reads it).
+describe('appointmentForAnswer and APPOINTMENT_ANSWER_COLUMNS', () => {
+  const row = {
+    id: 'appt-1',
+    status: 'scheduled',
+    confirmationToken: 'the-bearer-credential',
+    confirmationSentAt: '2026-11-24T10:15:00.000Z',
+    confirmationResponse: null,
+    notes: 'kept',
+  }
+
+  it('drops the token from a row in hand and keeps every other key as it was', () => {
+    const answered = appointmentForAnswer(row)
+
+    expect(answered).not.toHaveProperty('confirmationToken')
+    expect(answered).toEqual({
+      id: 'appt-1',
+      status: 'scheduled',
+      confirmationSentAt: '2026-11-24T10:15:00.000Z',
+      confirmationResponse: null,
+      notes: 'kept',
+    })
+    expect(JSON.stringify(answered)).not.toContain('the-bearer-credential')
+  })
+
+  it('leaves the row it was given untouched', () => {
+    appointmentForAnswer(row)
+
+    expect(row.confirmationToken).toBe('the-bearer-credential')
+  })
+
+  it('a row with no token is returned with the same keys', () => {
+    expect(appointmentForAnswer({ id: 'a', status: 'x' })).toEqual({ id: 'a', status: 'x' })
+  })
+
+  it('a read names the token as the one column to leave out, and nothing else', () => {
+    expect(APPOINTMENT_ANSWER_COLUMNS).toEqual({ confirmationToken: false })
   })
 })

@@ -5,18 +5,17 @@ import { ProductList } from '@/features/products/components/product-list'
 import { ProductsLockToggle } from '@/features/products/components/products-lock-toggle'
 import { getProducts } from '@/lib/actions/products'
 import { getProductsLockStatus } from '@/lib/actions/settings'
+import { useApiQuery } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
+import type { Product } from './columns'
 
 export default function ProductInventoryPage() {
   const queryClient = useQueryClient()
 
-  const { data: products = [], isLoading: productsLoading } = useQuery({
-    queryKey: queryKeys.products.list(),
-    queryFn: async () => {
-      const result = await getProducts()
-      return result.success ? (result.data ?? []) : []
-    },
-  })
+  // A failed read is an ERROR in the cache, never an empty list (the daily report and the picker share this key).
+  const productsQuery = useApiQuery<Product[]>(queryKeys.products.list(), () => getProducts())
+  const productsLoading = productsQuery.isLoading
+  const products = productsQuery.data
 
   // Same bare key `products/pages/index.tsx` reads for its own lock toggle —
   // both read the products sub-field of the shared `/api/settings/locks`
@@ -60,7 +59,13 @@ export default function ProductInventoryPage() {
         </div>
       </div>
 
-      <ProductList data={products} onReload={refreshProducts} />
+      {products ? (
+        <ProductList data={products} onReload={refreshProducts} />
+      ) : (
+        <p role="alert" className="text-sm text-destructive-text">
+          The product list could not be loaded. Reload the page to try again.
+        </p>
+      )}
     </div>
   )
 }

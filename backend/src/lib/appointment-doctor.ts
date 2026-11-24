@@ -74,3 +74,18 @@ export function doctorForAnswer<D extends LoadedDoctor>(
     user: login ? { ...login, name: withDoctorTitle(login.name || 'Unknown') } : null,
   }
 }
+
+/**
+ * What a read of a visit leaves out of its answer (Task 8.21-C fix round 1): a visit's `confirmationToken` is the
+ * bearer credential of the patient's confirm link (`/c/:token`: whoever holds it can confirm or cancel the visit
+ * through the public routes), and no screen reads it, yet the staff reads answered the whole appointment row.
+ * Drizzle's `columns: { x: false }` leaves one column out and keeps every other. `confirmationSentAt` stays: the
+ * Activities card marks a visit "Sent 10:15" from it.
+ */
+export const APPOINTMENT_ANSWER_COLUMNS = { confirmationToken: false } as const
+
+/** A visit row already in hand (from `.returning()`), as an answer sends it: without the confirm link's token. */
+export function appointmentForAnswer<A extends object>(row: A): Omit<A, 'confirmationToken'> {
+  const { confirmationToken: _token, ...rest } = row as A & { confirmationToken?: unknown }
+  return rest
+}

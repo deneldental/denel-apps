@@ -16,6 +16,7 @@ import {
   user as userTable,
 } from '../db/schema'
 import { appointmentDayFigures } from '../lib/appointment-day-figures'
+import { APPOINTMENT_ANSWER_COLUMNS } from '../lib/appointment-doctor'
 import { LIVE_APPOINTMENT_STATUSES } from '../lib/appointment-status'
 import { cache } from '../lib/cache'
 import { resolveDoctorIdForUser } from '../lib/doctor-identity'
@@ -347,6 +348,8 @@ dashboardApp.get('/upcoming-appointments', async (c) => {
       ),
       orderBy: [asc(appointments.date)],
       limit,
+      // Every column of the visit but the confirm link's token (APPOINTMENT_ANSWER_COLUMNS).
+      columns: APPOINTMENT_ANSWER_COLUMNS,
       with: {
         // The Overview card links a row to `/patients/<patient.id>` and draws the patient's photo
         // (`AppointmentRow`, portal `features/dashboard/types.ts`): the route sends what that type promises.

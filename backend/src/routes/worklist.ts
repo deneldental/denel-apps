@@ -37,6 +37,7 @@ import {
 import { LIVE_APPOINTMENT_STATUSES } from '../lib/appointment-status'
 import { createAuditLog } from '../lib/audit'
 import type { PaymentMethod } from '../lib/channel-accounts'
+import { lockInvoice } from '../lib/db-locks'
 import {
   resolveDoctorForUser,
   resolveDoctorIdForUser,
@@ -53,6 +54,7 @@ import { visiblePatientsWhere } from '../lib/patient-visibility'
 import { sendPaymentConfirmationSms } from '../lib/payment-confirmation-sms'
 import { createDraftPayment, type LegacyPaymentSource, postPayment } from '../lib/payment-service'
 import { PaymentInputError, parsePaymentSources } from '../lib/payment-sources'
+import { appendInvoiceToPlan, supplementChanges } from '../lib/plan-supplement'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { denyUnless } from '../lib/route-access'
 import { getInvoiceFundingBatch } from '../lib/treatment-funding'
@@ -938,6 +940,27 @@ worklistApp.post('/:id/confirm', async (c) => {
     const result = await db.transaction(async (tx) => {
       const now = new Date()
 
+      // The estimate's row is locked FIRST, before anything is written, and its status is read under the lock
+      // (Task 8.21-B, fix round 1). `issueInvoice` does not refuse an invoice that is already issued: it hands
+      // back the entry it posted. So a second confirm of the same estimate that waited behind the first used to
+      // go on regardless: it split the lines again, built its plan again and took its payment again (the invoice
+      // was paid, so the second payment had nothing to settle and became patient credit). An estimate that is not
+      // a draft any more was confirmed by another request: 409, from inside the transaction, so nothing of this
+      // request is kept.
+      const beforeIssue = await lockInvoice(tx as DB, draft.id)
+      if (!beforeIssue) {
+        throw new VisitRefusal(404, {
+          error: 'No draft estimate found for this visit',
+          code: 'ESTIMATE_NOT_FOUND',
+        })
+      }
+      if (beforeIssue.status !== 'draft') {
+        throw new VisitRefusal(409, {
+          error: 'This estimate was already confirmed.',
+          code: 'ESTIMATE_ALREADY_CONFIRMED',
+        })
+      }
+
       // ── Handle Line Splitting ──
       if (acceptedLineItemIds && acceptedLineItemIds.length > 0) {
         const lines = await tx.query.invoiceLines.findMany({
@@ -978,6 +1001,8 @@ worklistApp.post('/:id/confirm', async (c) => {
               taxTotal: newTax.toDbValue(),
               currency: draft.currency,
               visitFrequency: draft.visitFrequency,
+              // The lines left out of this confirm still supplement the plan the estimate named.
+              treatmentPlanId: draft.treatmentPlanId,
             })
             .returning()
 
@@ -1059,8 +1084,26 @@ worklistApp.post('/:id/confirm', async (c) => {
         ? []
         : await tx.query.invoiceLines.findMany({
             where: eq(invoiceLines.invoiceId, draft.id),
+            orderBy: [asc(invoiceLines.lineNumber)],
           })
-      if (acceptedLines.length > 0) {
+
+      // A supplemental estimate names the plan it adds to (`treatmentPlanId`, set by the doctor's "Create
+      // Supplemental Estimate"): its lines join THAT plan, and no new plan or case is made for it. A plan
+      // that cannot take them (another patient's, declined, completed, missing) answers null: the estimate
+      // gets a plan of its own, as before. Only one request gets here for an estimate (the lock and the status
+      // check at the top of the transaction), so its lines are added once.
+      const supplemented =
+        acceptedLines.length > 0 && invoice.treatmentPlanId !== null
+          ? await appendInvoiceToPlan(tx as DB, {
+              invoice: {
+                id: invoice.id,
+                patientId: invoice.patientId,
+                treatmentPlanId: invoice.treatmentPlanId,
+              },
+              lines: acceptedLines,
+            })
+          : null
+      if (acceptedLines.length > 0 && !supplemented) {
         const [plan] = await tx
           .insert(treatmentPlans)
           .values({
@@ -1141,10 +1184,27 @@ worklistApp.post('/:id/confirm', async (c) => {
         paymentId,
         invoiceNumber: invoice.invoiceNumber,
         doctorChanges,
+        // The plan the estimate's lines were added to, with the lines, for the audit row below.
+        supplement: supplemented
+          ? { plan: supplemented, lines: acceptedLines, invoiceId: invoice.id }
+          : null,
       }
     })
-    // What the browser is told is as it always was; the rest is for the audit row below.
-    const { doctorChanges, invoiceNumber, ...data } = result
+    // What the browser is told is as it always was; the rest is for the audit rows below.
+    const { doctorChanges, invoiceNumber, supplement, ...data } = result
+
+    // Committed. The lines went onto a plan: ONE audit row names the plan whose items and total changed (ids and
+    // numbers only, as the plan's own routes write theirs). `createAuditLog` swallows its own errors.
+    if (supplement) {
+      await createAuditLog(db, {
+        userId: user.id,
+        action: 'update',
+        module: 'medical_records',
+        entityId: supplement.plan.id,
+        entityName: `Treatment Plan: ${supplement.plan.title}`,
+        changes: supplementChanges(supplement.invoiceId, supplement.lines, supplement.plan),
+      })
+    }
 
     // Committed. Reception moved commission from one doctor to another: ONE audit row names each line
     // whose doctor really changed, who it was and who it is now (ids only), so the old doctor is not lost
@@ -1171,6 +1231,8 @@ worklistApp.post('/:id/confirm', async (c) => {
     }
     return c.json({ success: true, data, ...(smsError ? { smsError } : {}) })
   } catch (error) {
+    // The estimate was confirmed by another request, or is gone: its sentence, nothing recorded.
+    if (error instanceof VisitRefusal) return c.json(error.body, error.status)
     // A doctor that does not exist is the cashier's to fix: its sentence, nothing recorded.
     if (error instanceof LineDoctorError) return c.json({ error: error.message }, 400)
     logError(error, { context: 'Worklist estimate confirm' })
@@ -1378,6 +1440,13 @@ worklistApp.post('/:id/invoice', async (c) => {
 // Body: { requiresEstimate: boolean }. Re-routes a checked-in visit between
 // doctor-first (estimate) and reception-direct after the fact. Turning it off
 // discards any un-issued draft estimate.
+//
+// Sending a visit TO the doctor (Task 8.21-B, P2-163) is refused while the visit has an invoice: the visit
+// would go back to `awaiting_estimate`, lose View invoice / Collect Payment, and let the doctor bill it a
+// second time. As `POST /:id/invoice` does, the check runs in a transaction on the visit's locked row, over the
+// invoices of the visit that are not void (`invoicesOfVisit`); an invoice written off is no invoice either.
+// 409 VISIT_ALREADY_INVOICED names the newest one. A draft estimate counts: that visit goes back by cancelling
+// its estimate. The doctor's Skip (`requiresEstimate: false`) is never refused.
 worklistApp.post('/:id/route', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -1390,31 +1459,51 @@ worklistApp.post('/:id/route', async (c) => {
   const requiresEstimate = body.requiresEstimate === true
 
   try {
+    if (requiresEstimate) {
+      await db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as DB
+        const appt = await lockVisit(tx, id)
+        if (!appt) {
+          throw new VisitRefusal(404, {
+            error: 'Appointment not found',
+            code: 'APPOINTMENT_NOT_FOUND',
+          })
+        }
+        const [invoiced] = (await invoicesOfVisit(tx, id)).filter((i) => i.status !== 'written_off')
+        if (invoiced) {
+          throw new VisitRefusal(409, {
+            error: `This visit already has invoice ${invoiced.invoiceNumber}, so it cannot go back to the doctor for an estimate.`,
+            code: 'VISIT_ALREADY_INVOICED',
+            invoiceNumber: invoiced.invoiceNumber,
+          })
+        }
+        // Route to the doctor. A checked-in visit is immediately actionable.
+        const estimateStatus =
+          appt.status === 'checked_in' || appt.status === 'in_chair' ? 'awaiting_estimate' : null
+        await tx
+          .update(appointments)
+          .set({ requiresEstimate: true, estimateStatus, updatedAt: new Date() })
+          .where(eq(appointments.id, id))
+      })
+      return c.json({ success: true, data: { requiresEstimate } })
+    }
+
     const appt = await db.query.appointments.findFirst({ where: eq(appointments.id, id) })
     if (!appt) return c.json({ error: 'Appointment not found' }, 404)
 
-    if (requiresEstimate) {
-      // Route to the doctor. A checked-in visit is immediately actionable.
-      const estimateStatus =
-        appt.status === 'checked_in' || appt.status === 'in_chair' ? 'awaiting_estimate' : null
-      await db
-        .update(appointments)
-        .set({ requiresEstimate: true, estimateStatus, updatedAt: new Date() })
-        .where(eq(appointments.id, id))
-    } else {
-      // Back to reception-direct. Discard any un-issued draft estimate first.
-      const drafts = await db
-        .select({ id: invoices.id })
-        .from(invoices)
-        .where(and(eq(invoices.appointmentId, id), eq(invoices.status, 'draft')))
-      for (const d of drafts) await db.delete(invoices).where(eq(invoices.id, d.id))
-      await db
-        .update(appointments)
-        .set({ requiresEstimate: false, estimateStatus: null, updatedAt: new Date() })
-        .where(eq(appointments.id, id))
-    }
+    // Back to reception-direct. Discard any un-issued draft estimate first.
+    const drafts = await db
+      .select({ id: invoices.id })
+      .from(invoices)
+      .where(and(eq(invoices.appointmentId, id), eq(invoices.status, 'draft')))
+    for (const d of drafts) await db.delete(invoices).where(eq(invoices.id, d.id))
+    await db
+      .update(appointments)
+      .set({ requiresEstimate: false, estimateStatus: null, updatedAt: new Date() })
+      .where(eq(appointments.id, id))
     return c.json({ success: true, data: { requiresEstimate } })
   } catch (error) {
+    if (error instanceof VisitRefusal) return c.json(error.body, error.status)
     logError(error, { context: 'Worklist route flip' })
     return c.json({ error: 'Failed to change routing' }, 500)
   }

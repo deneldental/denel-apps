@@ -361,6 +361,7 @@ export async function createPlan(
     // 4. Schedule items (fixed only). Use Money.distribute so the remainder
     // cent goes on the last installment and the schedule sums exactly.
     let scheduleItems: (typeof paymentPlanScheduleItems.$inferSelect)[] = []
+    let planWithStatus = plan
     if (input.scheduleType === 'fixed' && input.numberOfInstallments) {
       const installments = total.distribute(input.numberOfInstallments)
       const rows = installments.map((amount, idx) => {
@@ -378,9 +379,23 @@ export async function createPlan(
         }
       })
       scheduleItems = await tx.insert(paymentPlanScheduleItems).values(rows).returning()
+
+      // A plan made with a past start date holds installments that are `overdue` from the first minute, and nothing
+      // else would move the plan itself off `activated` (the nightly job flags only `pending` items, and the overdue
+      // card, the list and the payment reminder read the STORED plan status). So the plan follows its schedule here,
+      // in the same transaction. Written straight, not through `refreshPlanStatus`: that reads the master invoice's
+      // balance, and the invoice may still be a draft at this point.
+      if (scheduleItems.some((item) => item.status === 'overdue')) {
+        const [overdue] = await tx
+          .update(paymentPlans)
+          .set({ status: 'overdue', updatedAt: new Date() })
+          .where(eq(paymentPlans.id, plan.id))
+          .returning()
+        planWithStatus = overdue
+      }
     }
 
-    return { plan, invoice, scheduleItems }
+    return { plan: planWithStatus, invoice, scheduleItems }
   })
 }
 

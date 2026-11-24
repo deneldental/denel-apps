@@ -47,6 +47,17 @@ import {
   TableRow,
 } from '@/shared/components/ui/table'
 
+/**
+ * When a sale was RECORDED (`createdAt`: the moment its report was submitted): the clock time, and the date
+ * too when that is not the sale's own day (a late report). A sale's own date is its report's midnight, so
+ * showing that read 12:00 AM for every sale.
+ */
+function recordedAt(sale: Sale): string {
+  const recorded = new Date(sale.createdAt)
+  const ownDay = format(new Date(sale.saleDate), 'yyyy-MM-dd')
+  return format(recorded, format(recorded, 'yyyy-MM-dd') === ownDay ? 'h:mm a' : 'MMM d, h:mm a')
+}
+
 interface SalesViewProps {
   /** When true, hide the date picker, edit/delete actions and the edit dialog. */
   readOnly?: boolean
@@ -248,7 +259,7 @@ export function SalesView({ readOnly = false, initialDate }: SalesViewProps = {}
                     <TableHead>Cost Price</TableHead>
                     <TableHead>Total Amount</TableHead>
                     <TableHead>Profit/Loss</TableHead>
-                    <TableHead>Time</TableHead>
+                    <TableHead>Recorded</TableHead>
                     <TableHead>Status</TableHead>
                     {!readOnly && <TableHead className="text-right">Actions</TableHead>}
                   </TableRow>
@@ -276,7 +287,7 @@ export function SalesView({ readOnly = false, initialDate }: SalesViewProps = {}
                             </Badge>
                           </TableCell>
                           <TableCell className="text-sm text-muted-foreground">
-                            {format(new Date(item.sale.saleDate), 'h:mm a')}
+                            {recordedAt(item.sale)}
                           </TableCell>
                           <TableCell>
                             <Badge
@@ -370,7 +381,7 @@ export function SalesView({ readOnly = false, initialDate }: SalesViewProps = {}
             </DialogHeader>
             <div className="grid gap-4 py-4">
               <div className="space-y-2">
-                <Label htmlFor="edit-quantity">Quantity (Packs/Items)</Label>
+                <Label htmlFor="edit-quantity">Quantity (items)</Label>
                 <Input
                   id="edit-quantity"
                   type="number"

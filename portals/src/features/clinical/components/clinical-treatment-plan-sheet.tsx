@@ -25,6 +25,10 @@ import {
 } from '@/shared/components/ui/select'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/shared/components/ui/sheet'
 import { Skeleton } from '@/shared/components/ui/skeleton'
+import {
+  type OverridePayload,
+  useTreatmentGateOverride,
+} from '@/shared/hooks/use-treatment-gate-override'
 import { surfaceApiError } from '@/shared/lib/api-error'
 import { formatAmount } from '@/shared/utils/currency'
 
@@ -164,6 +168,9 @@ export function ClinicalTreatmentPlanSheet({
   const canCreateEstimate = useCan('estimates', 'create')
   const [selectedStatus, setSelectedStatus] = useState<string>('created')
   const [saving, setSaving] = useState(false)
+  // Moving a procedure to scheduled or completed IS treatment delivery: the payment gate can refuse it, and an
+  // administrator may override it with a reason (the same dialog as on the case page).
+  const { promptOverride, overrideDialog } = useTreatmentGateOverride()
 
   // Single derived lock — disables ALL interactive controls while any request is in-flight.
   const isAnyMutating = updatingPlanStatus || updatingItemId !== null || saving
@@ -184,6 +191,16 @@ export function ClinicalTreatmentPlanSheet({
   useEffect(() => {
     if (open) load()
   }, [open, load])
+
+  // Read the plan again after a change the server made, WITHOUT the loading skeleton: the sheet stays as it is
+  // (an open procedure stays open) while the server's figures replace the ones on screen. `load` is the first
+  // read and does draw the skeleton. The plan status picker in the footer is left as the person set it.
+  const refresh = useCallback(async (): Promise<boolean> => {
+    const res = await api.get<FullPlan>(`/api/treatment-plans/${planId}`)
+    if (!res.success || !res.data) return false
+    setPlan(res.data as FullPlan)
+    return true
+  }, [planId])
 
   function toggleItem(id: string) {
     setOpenItemIds((prev) => {
@@ -215,23 +232,44 @@ export function ClinicalTreatmentPlanSheet({
     }
   }
 
-  async function updateItemStatus(itemId: string, status: string) {
+  async function updateItemStatus(itemId: string, status: string, override?: OverridePayload) {
     if (!plan) return
     if (!isValidItemStatus(status)) {
       toast.error('Invalid item status')
       return
     }
-    // The backend has no per-item sub-route; use the existing replace-items path on
-    // PATCH /api/treatment-plans/:id by sending the full updated items array.
-    const updatedItems = plan.items.map((it) => (it.id === itemId ? { ...it, status } : it))
+    // One procedure's status goes through the item route (Task 8.21-B, P2-165): only the status is written,
+    // and the payment gate applies there. This used to send the whole list to the plan route, which replaced
+    // every procedure with a catalogue-priced copy (a plan quoted GHS 730 became GHS 350).
     setUpdatingItemId(itemId)
     try {
-      const res = await api.patch(`/api/treatment-plans/${planId}`, { items: updatedItems })
+      const res = await api.patch(`/api/treatment-plans/items/${itemId}`, {
+        status,
+        ...(override ?? {}),
+      })
       if (res.success) {
         toast.success('Item status updated')
-        setPlan((prev) => (prev ? { ...prev, items: updatedItems } : prev))
+        // The total and the prices shown are the server's, read again; not a patch of the local copy.
+        if (!(await refresh())) {
+          // Saved, but the plan could not be read again: show the one thing that is known, and say so.
+          setPlan((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((it) => (it.id === itemId ? { ...it, status } : it)),
+                }
+              : prev
+          )
+          toast.warning(
+            'The status was saved, but the plan could not be refreshed. Reopen it to see the latest figures.'
+          )
+        }
       } else {
-        surfaceApiError(res, 'Failed to update item status')
+        // Scheduled and completed can come back 402 from the payment gate: an administrator is offered the
+        // audited override (once); anyone else gets the server's reason, which names the outstanding balance.
+        const offered =
+          !override && promptOverride(res, (payload) => updateItemStatus(itemId, status, payload))
+        if (!offered) surfaceApiError(res, 'Failed to update item status')
       }
     } finally {
       setUpdatingItemId(null)
@@ -542,6 +580,9 @@ export function ClinicalTreatmentPlanSheet({
           </>
         )}
       </SheetContent>
+
+      {/* The payment gate's override dialog (a Dialog of its own, in a portal) */}
+      {overrideDialog}
     </Sheet>
   )
 }

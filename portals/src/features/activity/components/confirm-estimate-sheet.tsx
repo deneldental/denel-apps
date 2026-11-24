@@ -16,7 +16,7 @@ import { Label } from '@/shared/components/ui/label'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { centsToInput, parseCurrency } from '@/shared/utils/currency'
 import { DoctorNote } from './doctor-note'
-import { ghs } from './shared'
+import { ghs, VisitFrequencyLine } from './shared'
 
 type PaymentSource = {
   key: string
@@ -88,9 +88,12 @@ export function ConfirmEstimateSheet({
   const linesQuery = useApiQuery(
     queryKeys.invoices.detail(estimateInvoiceId || 'none'),
     () =>
-      api.get<{ lines?: InvoiceLine[]; internalNote?: string | null }>(
-        `/api/invoices/${estimateInvoiceId}`
-      ),
+      api.get<{
+        lines?: InvoiceLine[]
+        internalNote?: string | null
+        /** The doctor's answer to "Visit frequency" on the estimate: `single` or `multiple`. */
+        visitFrequency?: string | null
+      }>(`/api/invoices/${estimateInvoiceId}`),
     { enabled: open && !!estimateInvoiceId }
   )
   const lines = useMemo(
@@ -298,6 +301,7 @@ export function ConfirmEstimateSheet({
       <div className="space-y-4">
         {/* What the doctor wrote on the estimate, for reception to read before it is issued. */}
         <DoctorNote note={linesQuery.data?.internalNote} />
+        <VisitFrequencyLine frequency={linesQuery.data?.visitFrequency} />
 
         {loadingLines ? (
           <div className="flex justify-center p-4">
@@ -345,12 +349,12 @@ export function ConfirmEstimateSheet({
             <div>
               <p className="text-sm font-medium">Take payment now</p>
               {/* Spell out the consequence: unchecked, this reads as a neutral
-                  convenience, but it leaves the visit unfunded and treatment
-                  gated. A deposit or a payment plan both clear it. */}
+                  convenience, but it leaves the invoice unpaid. The treatment gate ships in `log`
+                  mode and never blocks, so the sentence says only what is true in both modes (P2-164). */}
               <p className="text-xs text-muted-foreground">
                 {takePayment
                   ? 'Uncheck to issue and collect later.'
-                  : 'Issue now, collect later — treatment stays blocked until a payment or a payment plan is recorded.'}
+                  : 'Issue now, collect later — the invoice stays unpaid until a payment or a payment plan is recorded.'}
               </p>
             </div>
           </label>

@@ -150,7 +150,7 @@ const DOORS: Record<string, FileDoors> = {
   },
   'labs.ts': {
     classes: ['guarded', 'body-keyed', 'list-filtered'],
-    why: 'GET /cases?patientId= is guarded; POST /cases takes patientId in the body; the case list (the Team app’s lab technician included) and GET /cases/:id leave an archived patient’s cases to the Administrator; GET /cases/expense-ready, the daily report’s lab bills to pay, keeps every case (the lab must be paid) and answers patient: null for an archived patient to a non-administrator (B2b)',
+    why: 'GET /cases?patientId= is guarded; POST /cases takes patientId in the body; the case list (the Team app’s lab technician included) and every door that names a case or a photo by its id (GET, PATCH and DELETE /cases/:id, sms-preview, notify-patient, status-history, POST /cases/:id/photos, DELETE /photos/:id) leave an archived patient’s cases to the Administrator, a hidden case being the route’s own 404 (B2b, 8.21-E); GET /cases/expense-ready, the daily report’s lab bills to pay, keeps every case (the lab must be paid) and answers patient: null for an archived patient to a non-administrator (B2b); POST /cases/:id/clear-expense pays such a bill for everyone and answers the expense and the case id only (8.21-E)',
   },
   'ledger-adjustments.ts': {
     classes: ['admin-only'],
@@ -696,7 +696,7 @@ const READS_PATIENTS: Record<string, ReadsPatients> = {
   'lib/lab-sms.ts': {
     class: 'known-limit',
     reason:
-      'the lab texting doors read the ONE patient of a lab case to text them: transactional, keyed by the case',
+      'composeLabUpdateMessage reads the ONE patient of a lab case to text them, and takes no viewer: the two routes that call it (sms-preview, notify-patient) ask the visibility rule first (labCaseVisibleTo, Task 8.21-E), the lib does not, so a later caller of it must ask the rule itself',
   },
   'lib/patient-name.ts': {
     class: 'known-limit',
@@ -847,7 +847,7 @@ const READS_PATIENTS: Record<string, ReadsPatients> = {
   'routes/labs.ts': {
     class: 'filtered',
     reason:
-      'the case list and a case by its id ask patientVisibleSql; "Lab bills to pay" keeps every bill and answers patient: null and patientId: null for an archived patient',
+      'the case list, a case by its id and every other door that names a case or a photo by its id ask patientVisibleSql; "Lab bills to pay" keeps every bill and answers patient: null and patientId: null for an archived patient; paying a bill (clear-expense) asks nothing and answers no patient',
   },
   'routes/ledger-adjustments.ts': {
     class: 'admin-only',

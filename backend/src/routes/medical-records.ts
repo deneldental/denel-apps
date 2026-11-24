@@ -10,6 +10,7 @@ import {
   treatmentTypes,
   user as userSchema,
 } from '../db/schema'
+import { APPOINTMENT_ANSWER_COLUMNS } from '../lib/appointment-doctor'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { resolveDoctorIdForUser } from '../lib/doctor-identity'
 import { logError } from '../lib/logger'
@@ -250,7 +251,12 @@ medicalRecordsApp.get('/pending', async (c) => {
         targetDoctorId ? eq(pendingMedicalRecords.doctorId, targetDoctorId) : undefined,
         patientVisibleSql(pendingMedicalRecords.patientId, user)
       ),
-      with: { patient: true, doctor: { with: { user: true } }, appointment: true },
+      // The visit without the confirm link's token (APPOINTMENT_ANSWER_COLUMNS).
+      with: {
+        patient: true,
+        doctor: { with: { user: true } },
+        appointment: { columns: APPOINTMENT_ANSWER_COLUMNS },
+      },
       orderBy: [desc(pendingMedicalRecords.checkedInAt)],
     })
     return c.json({ success: true, data })

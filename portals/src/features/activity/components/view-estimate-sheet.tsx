@@ -5,7 +5,7 @@ import { SheetFormLayout } from '@/shared/components/sheet-form-layout'
 import { Button } from '@/shared/components/ui/button'
 import { linePriceReading } from '@/shared/utils/invoice-line-display'
 import { DoctorNote } from './doctor-note'
-import { ghs } from './shared'
+import { ghs, VisitFrequencyLine } from './shared'
 
 type EstimateLine = {
   id: string
@@ -25,6 +25,8 @@ type Estimate = {
   total?: number | string | null
   /** The doctor's own note (`invoices.internal_note`): for the clinic, never on the invoice. */
   note?: string | null
+  /** The doctor's answer to "Visit frequency": `single` or `multiple` (`invoices.visit_frequency`). */
+  visitFrequency?: string | null
   lines?: EstimateLine[]
 }
 
@@ -132,6 +134,10 @@ export function ViewEstimateSheet({ estimateInvoiceId, patientName, open, onOpen
       ) : (
         <>
           <DoctorNote note={estimate?.note} className="mb-3" />
+          <VisitFrequencyLine
+            frequency={estimate?.visitFrequency}
+            className="mb-2 text-xs text-muted-foreground"
+          />
           {lines.length === 0 ? (
             <p className="rounded-md border border-dashed py-8 text-center text-sm text-muted-foreground">
               No lines on this estimate.

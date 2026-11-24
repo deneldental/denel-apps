@@ -3,6 +3,13 @@ import { FlaskConical, PackagePlus, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { useTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
+import {
+  cartLinesForReport,
+  linesToSend,
+  type PricedProduct,
+  type RetailTakings,
+  retailTakings,
+} from '@/features/reports/lib/daily-report-retail'
 import { dailyReportHasWork, type ReportProduct } from '@/features/reports/lib/daily-report-work'
 import { getAppointments } from '@/lib/actions/appointments'
 import { getExpenses } from '@/lib/actions/expenses'
@@ -12,6 +19,7 @@ import {
   type LabExpenseReadyCase,
 } from '@/lib/actions/labs'
 import { getPatients } from '@/lib/actions/patients'
+import { getProducts } from '@/lib/actions/products'
 import {
   type DailyExpenseTotal,
   type DailyPayments,
@@ -52,6 +60,10 @@ const restockDraftsKey = (date: string) => ['reports', 'restock-drafts', date] a
 // Shares the `labs` prefix so a `queryKeys.labs.all` invalidation elsewhere
 // (e.g. after a lab-case status change) also refreshes this list.
 const LAB_EXPENSE_READY_CASES_KEY = ['labs', 'expense-ready-cases'] as const
+
+/** The server's own sentence for a report that sells a product the clinic no longer sells (`POST /api/reports`, 400). */
+const NO_LONGER_SOLD_MESSAGE =
+  'A product in this report is no longer sold. Remove it and submit again.'
 
 export function DailyReportForm({
   submittedBy,
@@ -119,7 +131,8 @@ export function DailyReportForm({
   interface SaleItem {
     sale: {
       id: string
-      productId?: string
+      /** The product the sale is of (`sales.itemId`: a sale row has no `productId`). */
+      itemId?: string
       status?: string
       saleDate: string | Date
       quantity: number
@@ -177,6 +190,27 @@ export function DailyReportForm({
       surfaceApiError({ error: salesQuery.error?.message }, 'Failed to load sales')
     }
   }, [salesQuery.isError, salesQuery.error])
+
+  // The live product list. The retail a report sells is priced from it (the server prices every line at the
+  // item's own price), and a product it no longer holds is a line the server refuses. Asked only of a role
+  // that can read products: asking would 403 for the others, who have no products to sell either.
+  const canReadProducts = useCan('products', 'read')
+  const productsQuery = useApiQuery<PricedProduct[]>(
+    queryKeys.products.list(),
+    () => getProducts(),
+    { enabled: canReadProducts }
+  )
+  const products = productsQuery.data
+  // The list has been READ, or this role is not asked. A list that could not be read has not settled: the
+  // draft's lines wait for it (the retail stays unread and Submit off) instead of being handed over, or
+  // dropped, against a list nobody read.
+  const productsSettled = !canReadProducts || products !== undefined
+  useEffect(() => {
+    // Only for a role that is asked: the picker shares this query, and its 403 for another role is not news.
+    if (canReadProducts && productsQuery.isError) {
+      surfaceApiError({ error: productsQuery.error?.message }, 'Failed to load the product prices')
+    }
+  }, [canReadProducts, productsQuery.isError, productsQuery.error])
 
   // Day's expense total from the server. `null` while loading / on failure, so
   // a failed fetch never silently reads as GHS 0.00.
@@ -248,21 +282,31 @@ export function DailyReportForm({
   // Pre-fill productsSold from the on-device today-sales cart whenever the
   // report's date is today. Cart entries take precedence over manual selections
   // for the same product id so the totals reflect what the user collected on
-  // the Products page.
+  // the Products page. A product the live list no longer holds is not handed over (the Products page
+  // flags it "No longer sold"), so the hand-over waits for the list to be READ: against a list that failed it
+  // would hand every line over unchecked or, worse, drop them.
+  // Until it has been done, the retail is not worked out (`cartWaitsForHandOver` below): a report must never
+  // be made, and the draft emptied, before the lines the draft holds are in it.
+  const [cartHandedOver, setCartHandedOver] = useState(false)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the list first settles (`productsSettled`), not on every refetch of it: a refetch must not put the cart's quantities back over what the person has changed since
   useEffect(() => {
+    if (!productsSettled) return
     if (selectedDate !== todaySalesCart.date) return
-    if (todaySalesCart.items.length === 0) return
-    setPreloadedProducts(
-      todaySalesCart.items.map((item) => ({ id: item.productId, quantity: item.quantity }))
-    )
-    setSelectedProducts((prev) => {
-      const byId = new Map(prev.map((p) => [p.id, p.quantity]))
-      for (const item of todaySalesCart.items) {
-        byId.set(item.productId, item.quantity)
-      }
-      return Array.from(byId.entries()).map(([id, quantity]) => ({ id, quantity }))
-    })
-  }, [selectedDate, todaySalesCart])
+    const handedOver = cartLinesForReport(todaySalesCart.items, products)
+    if (handedOver.length > 0) {
+      setPreloadedProducts(handedOver)
+      setSelectedProducts((prev) => {
+        const byId = new Map(prev.map((p) => [p.id, p.quantity]))
+        for (const line of handedOver) {
+          byId.set(line.id, line.quantity)
+        }
+        return Array.from(byId.entries()).map(([id, quantity]) => ({ id, quantity }))
+      })
+    }
+    setCartHandedOver(true)
+  }, [selectedDate, todaySalesCart, productsSettled])
+  const cartWaitsForHandOver =
+    selectedDate === todaySalesCart.date && todaySalesCart.items.length > 0 && !cartHandedOver
 
   // Is this report being submitted for a past date?
   const isMissedReport = useMemo(() => {
@@ -338,26 +382,53 @@ export function DailyReportForm({
   // that cannot read individual expenses.
   const totalExpenses = dailyExpenseTotal ?? 0
 
+  // What the report sells: the picked lines (less any product a legacy draft sale of the day already
+  // covers: the server takes stock for both) at the live product list's prices, plus the draft sales' own
+  // totals. A retail sale puts cash in the drawer with no payment behind it, so it is part of the till
+  // (Task 8.21-D2, P2-176); the server works it out from the lines the same way and refuses a count that
+  // differs.
+  const draftItemIds = new Set(
+    dailyDraftSales.map((s) => s.sale.itemId).filter((id): id is string => id != null)
+  )
+  const linesForReport = linesToSend(selectedProducts, draftItemIds)
+  const retail: RetailTakings = cartWaitsForHandOver
+    ? { status: 'prices-unread' }
+    : retailTakings({
+        lines: linesForReport,
+        products,
+        draftTotals: dailyDraftSales.map((s) => s.sale.totalAmount),
+      })
+  const retailAmount = retail.status === 'ready' ? retail.amount : null
+
   // The figures the report is made of, once every one of them has been READ (a figure that could not
   // be read is never zero, and a report is never made from one). `totalBalance` is what should be in
-  // the till: the money received, less the refunds paid back out of it, less what was spent.
+  // the till: the money received, less the refunds paid back out of it, less what was spent, plus the
+  // retail takings.
   const figures =
-    dailyPayments && dailyExpenseTotal !== null
+    dailyPayments && dailyExpenseTotal !== null && retailAmount !== null
       ? {
           totalPayments: dailyPayments.totalPayments,
           refundsTotal: dailyPayments.refundsTotal,
           totalExpenses: dailyExpenseTotal,
+          retail: retailAmount,
           totalBalance:
-            dailyPayments.totalPayments - dailyPayments.refundsTotal - dailyExpenseTotal,
+            dailyPayments.totalPayments -
+            dailyPayments.refundsTotal -
+            dailyExpenseTotal +
+            retailAmount,
         }
       : null
   const isOverspent = figures !== null && figures.totalBalance < 0
 
-  // Pull the day's figures again (after the server said they moved, or a load failed).
+  // Pull the day's figures again (after the server said they moved, or a load failed). The product prices
+  // too: a price edited since this page loaded is what the server counts the retail at.
   const reloadFigures = () => {
     void dailyPaymentsQuery.refetch()
     void dailyExpenseTotalQuery.refetch()
     if (canReadLabs) void labReadyCasesQuery.refetch()
+    if (canReadProducts) void productsQuery.refetch()
+    // The legacy draft sales too: one someone else submitted since is not in the server's retail.
+    void salesQuery.refetch()
   }
 
   const addBalanceRow = () => {
@@ -371,9 +442,13 @@ export function DailyReportForm({
   const handleSubmit = () => {
     if (!onSubmit) return
 
-    // The button is off until the day's payments and expenses have been read; this holds the line.
+    // The button is off until the day's payments, expenses and product prices have been read; this holds the line.
     if (!figures) {
-      toast.error('The day’s payments and expenses have not loaded yet. Press Reload figures.')
+      toast.error(
+        retail.status === 'no-longer-sold'
+          ? NO_LONGER_SOLD_MESSAGE
+          : 'The day’s payments, expenses and product prices have not loaded yet. Press Reload figures.'
+      )
       return
     }
 
@@ -397,12 +472,9 @@ export function DailyReportForm({
       location: d.location,
     }))
 
-    // Exclude products already covered by saleIds to avoid double stock deduction.
-    // The backend deducts stock for saleIds and productsSold separately.
-    const draftSaleProductIds = new Set(
-      dailyDraftSales.map((s) => s.sale.productId).filter((id): id is string => id != null)
-    )
-    const deduplicatedProducts = selectedProducts.filter((p) => !draftSaleProductIds.has(p.id))
+    // Products already covered by saleIds are not sent again (`linesForReport`): the backend deducts stock
+    // for saleIds and productsSold separately.
+    const deduplicatedProducts = linesForReport
 
     const saleIds = dailyDraftSales.map((s) => s.sale.id)
 
@@ -572,6 +644,14 @@ export function DailyReportForm({
             {dailyPayments ? formatCurrency(dailyPayments.refundsTotal) : '—'}
           </span>
         </div>
+        {/* What the store sold: cash in the drawer with no payment behind it, so it is part of what should
+            be in the till (a figure that could not be worked out is a dash, never zero). */}
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-medium text-muted-foreground">Retail sales (cash)</h3>
+          <span className="text-sm font-semibold text-green-600">
+            {figures ? formatCurrency(figures.retail) : '—'}
+          </span>
+        </div>
         <div className="grid gap-3 md:grid-cols-2">
           {dailyPayments === null ? (
             <Card>
@@ -689,6 +769,21 @@ export function DailyReportForm({
             onChange={setSelectedProducts}
             placeholder="Select products..."
           />
+          {/* The retail takings need the product prices: why they are not shown when they are not. */}
+          {retail.status === 'prices-unread' && (
+            <p className="text-xs text-muted-foreground">
+              {!canReadProducts
+                ? 'The product prices are not available to your role.'
+                : productsQuery.isError
+                  ? 'The product prices could not be loaded. Press Reload figures to try again.'
+                  : 'Loading the product prices…'}
+            </p>
+          )}
+          {retail.status === 'no-longer-sold' && (
+            <p role="alert" className="text-sm text-destructive-text">
+              {NO_LONGER_SOLD_MESSAGE}
+            </p>
+          )}
           {dailyDraftSales.length > 0 && (
             <div className="mt-4 p-4 border rounded-md bg-muted/50">
               <h3 className="text-sm font-medium mb-2">Draft Sales Queue (Auto-included)</h3>
@@ -828,7 +923,8 @@ export function DailyReportForm({
         {figures && isOverspent ? (
           <div className="rounded-lg border border-red-200 bg-red-50 p-4">
             <p className="text-sm font-medium text-red-800 mb-2">
-              ⚠️ {figures.refundsTotal > 0 ? 'Expenses and refunds' : 'Expenses'} exceed payments by{' '}
+              ⚠️ {figures.refundsTotal > 0 ? 'Expenses and refunds' : 'Expenses'} exceed payments
+              {figures.retail > 0 ? ' and retail sales' : ''} by{' '}
               {formatCurrency(Math.abs(figures.totalBalance))}
             </p>
             <p className="text-xs text-red-600 mb-3">
@@ -853,8 +949,8 @@ export function DailyReportForm({
           <>
             <p className="text-sm text-muted-foreground">
               {figures
-                ? `Note: Individual balances must add up to ${formatCurrency(figures.totalBalance)} (payments received, less refunds paid out and expenses)`
-                : 'Note: The balances can be counted once the day’s payments and expenses have loaded.'}
+                ? `Note: Individual balances must add up to ${formatCurrency(figures.totalBalance)} (payments received and retail sales, less refunds paid out and expenses)`
+                : 'Note: The balances can be counted once the day’s payments, expenses and product prices have loaded.'}
             </p>
             <div className="space-y-3">
               {balances.map((row) => (
@@ -918,7 +1014,9 @@ export function DailyReportForm({
         <div className="flex items-center justify-end gap-3">
           {!figures && (
             <p className="text-xs text-muted-foreground">
-              Submit is available once the day’s payments and expenses have loaded.
+              {retail.status === 'no-longer-sold'
+                ? 'Submit is available once the product that is no longer sold is removed.'
+                : 'Submit is available once the day’s payments, expenses and product prices have loaded.'}
             </p>
           )}
           <Button onClick={handleSubmit} disabled={isSubmitting || !figures}>

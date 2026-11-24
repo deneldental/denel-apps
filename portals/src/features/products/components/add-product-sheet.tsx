@@ -51,7 +51,6 @@ export function AddProductSheet({
   const [productName, setProductName] = useState<string>('')
   const [sizeValue, setSizeValue] = useState<string>('')
   const [sizeUnit, setSizeUnit] = useState<string>('')
-  const [quantityPerPack, setQuantityPerPack] = useState<string>('1')
   const [stockQuantity, setStockQuantity] = useState<string>('0')
   const [price, setPrice] = useState<string>('')
   const [costPrice, setCostPrice] = useState<string>('')
@@ -68,7 +67,6 @@ export function AddProductSheet({
       productName !== '' ||
       sizeValue !== '' ||
       sizeUnit !== '' ||
-      quantityPerPack !== '1' ||
       stockQuantity !== '0' ||
       price !== '' ||
       costPrice !== '' ||
@@ -81,7 +79,6 @@ export function AddProductSheet({
     productName,
     sizeValue,
     sizeUnit,
-    quantityPerPack,
     stockQuantity,
     price,
     costPrice,
@@ -95,7 +92,6 @@ export function AddProductSheet({
     setProductName('')
     setSizeValue('')
     setSizeUnit('')
-    setQuantityPerPack('1')
     setStockQuantity('0')
     setPrice('')
     setCostPrice('')
@@ -119,7 +115,6 @@ export function AddProductSheet({
       setStatusMessage(undefined)
 
       const priceCents = inputToCents(price)
-      const quantityPerPackNum = parseInt(quantityPerPack, 10)
       const stockQuantityNum = parseInt(stockQuantity, 10)
       const sizeValueNum = sizeValue ? parseInt(sizeValue, 10) : null
       // Treat 0 as 'not entered' to match backend normalisation (0 → null)
@@ -138,13 +133,14 @@ export function AddProductSheet({
         return
       }
 
-      if (Number.isNaN(quantityPerPackNum) || quantityPerPackNum < 1) {
-        toast.error('Quantity per pack must be at least 1')
+      if (Number.isNaN(stockQuantityNum) || stockQuantityNum < 0) {
+        toast.error('Quantity in stock must be 0 or more')
         return
       }
 
-      if (Number.isNaN(stockQuantityNum) || stockQuantityNum < 0) {
-        toast.error('Number of packs must be 0 or more')
+      // Stock is a number of items: "5.5" would be cut to 5 without a word.
+      if (!/^\d+$/.test(stockQuantity.trim())) {
+        toast.error('Quantity in stock must be a whole number')
         return
       }
 
@@ -174,7 +170,6 @@ export function AddProductSheet({
         category?: string | null
         image?: string | null
         stockQuantity: number
-        quantityPerPack: number
         /** Default reorder threshold — no UI input at creation time */
         reorderLevel?: number
         sizeValue?: number | null
@@ -188,9 +183,8 @@ export function AddProductSheet({
         name: productName,
         sku: `PRD-${skuTimestamp}`, // Auto-generate SKU with base36 timestamp
         price: priceCents, // Selling price per single item (integer cents)
-        costPrice: costPriceCents, // Cost price per pack (integer cents, null when not set)
-        stockQuantity: stockQuantityNum, // Number of packs/units
-        quantityPerPack: quantityPerPackNum, // Number of items per pack
+        costPrice: costPriceCents, // Cost of ONE item (integer cents, null when not set)
+        stockQuantity: stockQuantityNum, // Items in stock
         reorderLevel: 10, // Default — deferred: no reorderLevel field at creation
         description: null, // nullable column; no description field at creation time
         image: image || null, // Product image
@@ -300,34 +294,19 @@ export function AddProductSheet({
             </div>
             <p className="text-xs text-muted-foreground">Values like 20ml, 500g, etc.</p>
           </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <Label htmlFor="quantityPerPack">Quantity per Pack</Label>
-              <Input
-                id="quantityPerPack"
-                name="quantityPerPack"
-                type="number"
-                placeholder="12"
-                value={quantityPerPack}
-                onChange={(e) => setQuantityPerPack(e.target.value)}
-                min="1"
-                required
-              />
-              <p className="text-xs text-muted-foreground">Items in one pack</p>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="stockQuantity">Number of Packs</Label>
-              <Input
-                id="stockQuantity"
-                name="stockQuantity"
-                type="number"
-                value={stockQuantity}
-                onChange={(e) => setStockQuantity(e.target.value)}
-                min="0"
-                required
-              />
-              <p className="text-xs text-muted-foreground">Packs in stock</p>
-            </div>
+          <div className="space-y-2">
+            <Label htmlFor="stockQuantity">Quantity in stock</Label>
+            <Input
+              id="stockQuantity"
+              name="stockQuantity"
+              type="number"
+              step="1"
+              value={stockQuantity}
+              onChange={(e) => setStockQuantity(e.target.value)}
+              min="0"
+              required
+            />
+            <p className="text-xs text-muted-foreground">Items in stock</p>
           </div>
           <div className="space-y-2">
             <Label htmlFor="price">Selling Price per Item (₵)</Label>
@@ -341,11 +320,11 @@ export function AddProductSheet({
               onChange={(e) => setPrice(e.target.value)}
               required
             />
-            <p className="text-xs text-muted-foreground">Price for a single item (not per pack)</p>
+            <p className="text-xs text-muted-foreground">Price for one item</p>
           </div>
           <div className="space-y-2">
             <Label htmlFor="costPrice">
-              Cost Price per Pack (₵) <span className="text-muted-foreground">(optional)</span>
+              Cost price per item (₵) <span className="text-muted-foreground">(optional)</span>
             </Label>
             <Input
               id="costPrice"
@@ -356,7 +335,7 @@ export function AddProductSheet({
               value={costPrice}
               onChange={(e) => setCostPrice(e.target.value)}
             />
-            <p className="text-xs text-muted-foreground">Cost price for a pack</p>
+            <p className="text-xs text-muted-foreground">What one item costs you</p>
           </div>
           <ExpiryDateField
             hasExpiry={hasExpiry}

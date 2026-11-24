@@ -231,12 +231,6 @@ export default function ProductDetailPage() {
               <p>{[product.sizeValue, product.sizeUnit].filter(Boolean).join(' ')}</p>
             </div>
           )}
-          <div className="space-y-1">
-            <p className="text-xs text-muted-foreground uppercase tracking-wide font-medium">
-              Per Pack
-            </p>
-            <p>{product.quantityPerPack ?? 1}</p>
-          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-4 pt-4 border-t border-border text-sm text-muted-foreground">

@@ -165,6 +165,42 @@ describe('ViewEstimateSheet', () => {
   })
 })
 
+// Task 8.21-C (P2-169): "Visit frequency" is asked of the doctor and stored on the estimate
+// (`GET /api/estimates/:id` answers `visitFrequency`); the view shows it read-only.
+describe('ViewEstimateSheet — the visit frequency', () => {
+  it('shows "Visits: Multiple visits" for an estimate marked multiple', async () => {
+    vi.mocked(api.get).mockResolvedValue(estimate({ visitFrequency: 'multiple' }))
+    renderSheet()
+
+    await screen.findByText('Scale and polish')
+    expect(screen.getByText('Visits: Multiple visits')).toBeInTheDocument()
+    expect(screen.queryByText('Visits: Single visit')).not.toBeInTheDocument()
+  })
+
+  it('shows "Visits: Single visit" for an estimate marked single', async () => {
+    vi.mocked(api.get).mockResolvedValue(estimate({ visitFrequency: 'single' }))
+    renderSheet()
+
+    await screen.findByText('Scale and polish')
+    expect(screen.getByText('Visits: Single visit')).toBeInTheDocument()
+    expect(screen.queryByText('Visits: Multiple visits')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['no frequency', undefined],
+    ['an unknown value', 'fortnightly'],
+    // The labels are looked up as own keys: `constructor` is not a frequency.
+    ['a name every object has', 'constructor'],
+    ['another name every object has', 'toString'],
+  ])('draws no line for %s', async (_what, visitFrequency) => {
+    vi.mocked(api.get).mockResolvedValue(estimate({ visitFrequency }))
+    renderSheet()
+
+    await screen.findByText('Scale and polish')
+    expect(screen.queryByText(/^Visits:/)).not.toBeInTheDocument()
+  })
+})
+
 // Task 8.6 (P2-22): the note a doctor types on an estimate is the estimate's `note`. The sheet had the
 // field in its type and never drew it, so the note was write-only.
 describe('ViewEstimateSheet — the doctor’s note', () => {

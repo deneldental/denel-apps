@@ -19,10 +19,17 @@ import {
 } from '@/shared/components/ui/select'
 import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useInventoryLocations } from '@/shared/hooks/use-inventory-locations'
-import { useLookup } from '@/shared/hooks/use-lookup'
+import { type LookupRow, useLookup } from '@/shared/hooks/use-lookup'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { surfaceApiError } from '@/shared/lib/api-error'
 import { parseLocalDate } from '@/shared/lib/dates'
+
+/** A row of the categories lookup: what the category holds (`consumable`, `medication`, `lab`, `product`). */
+type CategoryRow = LookupRow & { purpose?: string | null }
+
+/** A retail product is made by Add Product: a category that holds products is not for an inventory item. */
+const isProductCategory = (category: CategoryRow) =>
+  (category.purpose ?? '').trim().toLowerCase() === 'product'
 
 interface AddInventorySheetProps {
   buttonText?: string
@@ -46,7 +53,10 @@ export function AddInventorySheet({
 
   // Shared lookups — refresh when Settings → Units / Categories are edited, no reload.
   const { rows: unitsList } = useLookup('units', { enabled: open })
-  const { rows: categoriesList } = useLookup('categories', { enabled: open })
+  const { rows: allCategories } = useLookup('categories', { enabled: open })
+  // Add Item makes a consumable with no price. An item filed under a retail category would never reach the
+  // Store (only Add Product makes a sellable item), so those categories are not offered here.
+  const categoriesList = (allCategories as CategoryRow[]).filter((cat) => !isProductCategory(cat))
   const [suppliersList, setSuppliersList] = useState<Supplier[]>([])
   const { locations: locationsList } = useInventoryLocations({ enabled: open })
   const [supplierId, setSupplierId] = useState('')
@@ -249,6 +259,9 @@ export function AddInventorySheet({
                 ))}
               </SelectContent>
             </Select>
+            <p className="text-xs text-muted-foreground">
+              Retail products are added under Products.
+            </p>
           </div>
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-2">

@@ -48,7 +48,7 @@ const cart = vi.hoisted(() => ({
 }))
 vi.mock('@/features/products/hooks/use-today-sales-cart', () => ({
   useTodaySalesCart: () => cart.value,
-  todaySalesCart: { clear: vi.fn() },
+  todaySalesCart: { clearForDay: vi.fn() },
 }))
 vi.mock('@/shared/components/ui/inventory-multiselect', () => ({
   InventoryMultiSelect: (props: {

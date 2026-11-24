@@ -6,8 +6,11 @@
  * condition, `contactablePatientsWhere()`: the patient has not opted out AND is not archived
  * (Task 8.12, P2-32; `tests/unit/no-inline-contact-filter.test.ts` keeps a second copy from growing
  * back). Archiving stores nothing this condition needs, so Restore is instant. Transactional texts —
- * a booking, its confirmation, a payment, the reminders of a booked visit, a lab case that is ready —
- * are never filtered for either flag; they do not come through here.
+ * a booking, its confirmation, a payment, the reminders of a booked visit — are never filtered for either
+ * flag; they do not come through here. A lab case that is ready has a rule of its own: the notify door
+ * (`POST /api/labs/cases/:id/notify-patient`) answers `doNotContact` with a 400, and for an ARCHIVED patient
+ * it is the lab CASE that is hidden from everyone but an Administrator (`labCaseVisibleTo`, `routes/labs.ts`,
+ * Task 8.21-E), not this condition.
  */
 
 import { and, eq, inArray, type SQL } from 'drizzle-orm'
@@ -20,9 +23,11 @@ import { formatPhoneNumber } from './utils/phone'
  * archived. The audience builder, the Birthdays / recare lists, the outreach send's consent read, the
  * scheduler's birthday text, the CRM auto-queue and the recare batch ask THIS in SQL, so a rule added to
  * it reaches those. It does NOT reach every place that applies the two flags: the scheduler's send-time
- * close of a system-made queued reminder (`handlePatientReminder`), the Follow-up list
- * (`routes/sms.ts`) and the lab notify test `archived` / `doNotContact` in JavaScript, so a rule added here
- * must be added to those copies by hand (register P2-91). Needs `patients` in the query's FROM or JOIN.
+ * close of a system-made queued reminder (`handlePatientReminder`) and the Follow-up list (`routes/sms.ts`)
+ * test `archived` / `doNotContact` in JavaScript, and the lab notify keeps `doNotContact` as its own 400
+ * while the archived refusal is the route's SQL read of the case (`labCaseVisibleTo`, for anyone but an
+ * Administrator), so a rule added here must be added to those copies by hand (register P2-91). Needs
+ * `patients` in the query's FROM or JOIN.
  */
 export function contactablePatientsWhere(): SQL {
   return and(eq(patients.doNotContact, false), eq(patients.archived, false)) as SQL

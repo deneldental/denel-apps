@@ -127,7 +127,8 @@ export function DoctorLens({ date }: { date: string }) {
                       >
                         {v.patientName}
                       </Link>
-                      <StatusBadge status={v.status} />
+                      {/* A standalone estimate is not a visit: its status is the word "none" (P2-166). */}
+                      {v.type !== 'estimate' && <StatusBadge status={v.status} />}
                       <EstimateBadge visit={v} />
                       {v.hasPendingNote && !isDone && (
                         <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">

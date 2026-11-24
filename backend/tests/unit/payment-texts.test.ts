@@ -436,6 +436,44 @@ describe('the payment-plan text of a flexible plan', () => {
   })
 })
 
+// Task 8.21-C (P2-170): the plan summary text was logged with type `bulk`, so a transactional text mixed
+// with real bulk campaigns in the SMS log and in any count of bulk texts. It has its own type,
+// `payment_plan`: NOT `payment_reminder`, the type whose `sent` rows start the reminder's 24-hour cooldown.
+describe('the payment-plan text is logged as its own type (P2-170)', () => {
+  async function plan(scheduleType: 'fixed' | 'flexible') {
+    await sendPlanCreatedSms({
+      db: fakeDb({ patients: [PATIENT], reminder_templates: stored(null) }) as never,
+      patientId: PATIENT.id,
+      planTotal: 200000,
+      scheduleType,
+      numberOfInstallments: scheduleType === 'fixed' ? 5 : null,
+      lines: [{ description: 'Scaling and Polishing' }],
+      userId: 'u-1',
+    })
+    expect(sendSMS).toHaveBeenCalledTimes(1)
+    return vi.mocked(sendSMS).mock.calls[0]
+  }
+
+  it.each([
+    'fixed',
+    'flexible',
+  ] as const)('a %s plan is texted as type payment_plan', async (kind) => {
+    const [recipients, from, type, sentById] = await plan(kind)
+
+    expect(type).toBe('payment_plan')
+    expect(recipients[0]).toMatchObject({ phone: '0240000001', patientId: 'p-1' })
+    expect(from).toBeUndefined()
+    expect(sentById).toBe('u-1')
+  })
+
+  it('is never the payment reminder type, which would start that reminder’s cooldown', async () => {
+    const [, , type] = await plan('fixed')
+
+    expect(type).not.toBe('payment_reminder')
+    expect(type).not.toBe('bulk')
+  })
+})
+
 // Task 8.9 (P2-25): a child's payment texts go to the guardian's number, so they are addressed to the
 // guardian and say whom the payment or the plan is for. They used to greet the child ("Dear Kojo
 // Mensah, thank you for your payment") on a parent's phone.

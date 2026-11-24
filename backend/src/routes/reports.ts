@@ -1,5 +1,5 @@
 ﻿import { Money } from '@denel/utils'
-import { and, count, desc, eq, gte, inArray, isNull, lt, lte, sql } from 'drizzle-orm'
+import { and, asc, count, desc, eq, gte, inArray, isNull, lt, lte, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { env } from '../config/env'
@@ -38,10 +38,14 @@ const inventoryUsedItemSchema = z.object({
   quantity: z.number().int().nonnegative(),
 })
 
-// Product sold inline at report submission time (references products.id)
+/** The most items of one product a single report may sell: a sane ceiling, so a typo is not a sale. */
+const MAX_SOLD_QUANTITY = 100_000
+
+// Product sold inline at report submission time (references items.id). The server prices it: the line
+// names a product and how many items were sold, never a price. The stock bound is checked against the item.
 const productSoldItemSchema = z.object({
   id: z.string().uuid(),
-  quantity: z.number().int().nonnegative(),
+  quantity: z.number().int().nonnegative().max(MAX_SOLD_QUANTITY),
 })
 
 // Restock item recorded in this report
@@ -336,6 +340,182 @@ reportsApp.get('/daily-payments', async (c) => {
   }
 })
 
+// ── The daily report's submit and its retail part (Task 8.21-D1: P2-175, P2-176, P2-177) ──────────────────
+//
+// The clinic sells retail products. Their stock is counted in single ITEMS (`items.stockQuantity` of a
+// sellable item; `costPrice` is the cost of ONE item; the pack column is read by nothing: migration 0247
+// converts what was made with a pack). The report is where the day's retail is sold: `productsSold` holds the
+// product ids and quantities, and the SERVER prices them from `items.price`, never from the browser.
+//
+// What the submit does, in one transaction (a refusal is thrown inside it, so nothing it wrote is kept):
+//   1. takes the advisory lock of the report's calendar day, then looks for a report of that day;
+//   2. looks at everything it will sell, use or restock, and locks those items in id order (FOR UPDATE), so
+//      two submits of different days that share an item take turns and cannot deadlock;
+//   3. refuses (400) a line that cannot be sold: the item is gone or is not retail, or the quantity is above
+//      the stock; and a restock that names no item. Nothing has been written by then;
+//   4. checks the till: what should be in it is the day's payments, less the refunds paid out of it, less the
+//      expenses, PLUS the day's retail (the lines at the server's price, and the legacy draft sales this
+//      submit finalises); a count that differs is a 409 and nothing is written;
+//   5. writes the stock, the report row, the sales and their journal entries (a sale the books cannot take
+//      aborts the whole submit with a 409), the frozen digest (after the sales, so its store block counts
+//      them), the expense link, the restocks and the missed-report flags.
+
+/** A refusal the submit answers as its sentence. Thrown inside the transaction, it rolls everything back. */
+export class ReportRefusal extends Error {
+  readonly status: 400 | 409
+
+  constructor(status: 400 | 409, message: string) {
+    super(message)
+    this.name = 'ReportRefusal'
+    this.status = status
+  }
+}
+
+/** One product of the report and how many of it were sold. */
+export interface SoldLine {
+  id: string
+  quantity: number
+}
+
+/** What the submit reads of an item to sell it. */
+export interface StoreItem {
+  id: string
+  name: string
+  sellable: boolean
+  stockQuantity: number
+  price: number | null
+  costPrice: number | null
+}
+
+/** A line as it is sold: the server's price of ONE item and its cost of ONE item, in pesewas. */
+export interface PricedSoldLine extends SoldLine {
+  name: string
+  unitPrice: number
+  costPrice: number
+}
+
+/** The key of the advisory lock one report day takes (`hashtext(key)`): two submits of a day take turns. */
+const dailyReportLockKey = (day: string) => `daily-report:${day}`
+
+/** Postgres hands a uuid back in small letters, and one product spelled two ways is one product. */
+const idKey = (id: string) => id.toLowerCase()
+
+/** The sentence of a line the stock cannot cover (a stock below zero reads as 0 available). */
+const notEnoughStock = (name: string, available: number, asked: number) =>
+  `Not enough stock of "${name}": ${Math.max(0, available)} available, ${asked} asked.`
+
+/**
+ * The lines of `productsSold` with a product listed twice added up into one line (first appearance first),
+ * and a line that sells nothing dropped: the stock check is made on the SUM, so splitting a sale over two
+ * lines (or two spellings of the id) cannot get past it.
+ */
+export function mergeSoldLines(lines: ReadonlyArray<SoldLine> | undefined): SoldLine[] {
+  const merged = new Map<string, number>()
+  for (const line of lines ?? []) {
+    if (line.quantity <= 0) continue
+    const id = idKey(line.id)
+    merged.set(id, (merged.get(id) ?? 0) + line.quantity)
+  }
+  return [...merged].map(([id, quantity]) => ({ id, quantity }))
+}
+
+/**
+ * Price each merged line from the item the server holds, refusing (400, a sentence naming the product) the
+ * first line that cannot be sold: no such item, an item that is not retail, or more than the stock.
+ */
+export function priceSoldLines(
+  lines: ReadonlyArray<SoldLine>,
+  itemsById: ReadonlyMap<string, StoreItem>
+): PricedSoldLine[] {
+  return lines.map((line) => {
+    const item = itemsById.get(idKey(line.id))
+    if (!item) {
+      throw new ReportRefusal(
+        400,
+        'A product in this report is no longer sold. Remove it and submit again.'
+      )
+    }
+    if (!item.sellable) {
+      throw new ReportRefusal(400, `The product "${item.name}" is no longer sold.`)
+    }
+    if (line.quantity > item.stockQuantity) {
+      throw new ReportRefusal(400, notEnoughStock(item.name, item.stockQuantity, line.quantity))
+    }
+    return {
+      id: item.id,
+      name: item.name,
+      quantity: line.quantity,
+      unitPrice: item.price ?? 0,
+      costPrice: item.costPrice ?? 0,
+    }
+  })
+}
+
+/** What the lines come to at the server's prices, in pesewas. */
+export function retailTotalOf(
+  lines: ReadonlyArray<{ unitPrice: number; quantity: number }>
+): number {
+  return lines.reduce((sum, line) => sum + line.unitPrice * line.quantity, 0)
+}
+
+type RestockEntry = NonNullable<z.infer<typeof createDailyReportSchema>['restockedItems']>[number]
+
+const noItemToRestock = (name: string) =>
+  new ReportRefusal(
+    400,
+    `The restock of "${name}" names no item in stock: remove it or pick the item.`
+  )
+
+/**
+ * The item a restock entry adds to: the one it names, or, for an entry with no item (the Low Stock card sends
+ * none for a retail product), the ONE item whose name is the same with capitals ignored. No item, or two,
+ * is a refusal: a restock that is kept in the report and never applied is exactly what this replaces.
+ */
+async function restockTarget(tx: DB, entry: RestockEntry): Promise<string> {
+  if (entry.inventoryId) return idKey(entry.inventoryId)
+  const found = await tx
+    .select({ id: items.id })
+    .from(items)
+    .where(sql`lower(${items.name}) = lower(${entry.name})`)
+    .limit(2)
+  if (found.length !== 1) throw noItemToRestock(entry.name)
+  return idKey(found[0].id)
+}
+
+/** How a refusal of the books reads to the person at the desk. */
+const BOOKS_REASONS: Record<string, string> = {
+  closed_period: 'the accounting period for this date is closed',
+  no_revenue_account: 'the retail sales account (4200) or the cash account is not set up',
+}
+
+/**
+ * Put a finalised store sale on the books (DR cash / CR 4200), inside the submit's transaction. A sale the
+ * books cannot take (a closed month, a missing account, an error) aborts the whole submit with a 409: it
+ * used to be dropped and logged, leaving cash in the drawer that the books did not hold. A sale of nothing
+ * has nothing to post, which is not the books refusing it.
+ */
+async function putOnTheBooks(
+  tx: DB,
+  sale: typeof sales.$inferSelect,
+  userId: string,
+  entryDate: Date
+): Promise<void> {
+  const refusal = (reason: string) =>
+    new ReportRefusal(
+      409,
+      `The store sales could not be put on the books (${BOOKS_REASONS[reason] ?? 'the books could not be written'}). Nothing was saved.`
+    )
+  let outcome: Awaited<ReturnType<typeof postRetailSaleToGL>>
+  try {
+    outcome = await postRetailSaleToGL(tx, sale, userId, entryDate)
+  } catch (error) {
+    logError(error, { context: '[reports/create] retail sale GL' })
+    throw refusal('error')
+  }
+  if (outcome.posted || outcome.reason === 'zero_amount') return
+  throw refusal(outcome.reason ?? 'error')
+}
+
 reportsApp.post('/', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -352,41 +532,105 @@ reportsApp.post('/', async (c) => {
   try {
     const submissionDate = data.reportDate ? new Date(data.reportDate) : new Date()
 
-    // Idempotency guard (one report per calendar day): re-submitting would deduct
-    // stock + create store sales + post retail GL a SECOND time (the productsSold
-    // branch has no per-item guard). Reject a duplicate for the same day.
-    const dayStart = new Date(submissionDate)
-    dayStart.setHours(0, 0, 0, 0)
-    const nextDay = new Date(dayStart)
-    nextDay.setDate(nextDay.getDate() + 1)
-    const [dupe] = await db
-      .select({ id: dailyReports.id })
-      .from(dailyReports)
-      .where(and(gte(dailyReports.reportDate, dayStart), lt(dailyReports.reportDate, nextDay)))
-      .limit(1)
-    if (dupe) return c.json({ error: 'A report for this date already exists.' }, 409)
+    const created = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as DB
 
-    // No lab check here any more (Task 8.7): the lab's cost is booked when the case is ordered, so no
-    // report waits for a lab bill to be paid. The bills still to pay are listed on the form.
+      // One report per calendar day: re-submitting would deduct stock, create store sales and post retail
+      // to the books a SECOND time. The day's advisory lock is taken first, so two submits of one day take
+      // turns and the second finds the first one's report (a read-then-insert guard alone lets both pass).
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${dailyReportLockKey(dayKey(submissionDate))}))`
+      )
+      const dayStart = new Date(submissionDate)
+      dayStart.setHours(0, 0, 0, 0)
+      const nextDay = new Date(dayStart)
+      nextDay.setDate(nextDay.getDate() + 1)
+      const [dupe] = await tx
+        .select({ id: dailyReports.id })
+        .from(dailyReports)
+        .where(and(gte(dailyReports.reportDate, dayStart), lt(dailyReports.reportDate, nextDay)))
+        .limit(1)
+      if (dupe) throw new ReportRefusal(409, 'A report for this date already exists.')
 
-    // The day's money is the books' figure, never the form's (P2-35): the payments total is worked out
-    // here, and what the cashier counted per method has to add up to what should be in the till:
-    // payments received, less refunds paid out of it, less what was spent. A payment recorded while the
-    // form was open makes the two differ; refuse before anything is written and say why. An overspent
-    // day (a deficit) has nothing in the till to count, so its balances are empty.
-    const received = await loadDailyPayments(db, dayKey(submissionDate), { withRows: false })
-    const spent = await expenseTotalOn(db, submissionDate)
-    const expectedBalance = received.totalPayments - received.refundsTotal - spent.totalExpenses
-    const countedBalance = data.balances.reduce((sum, entry) => sum + entry.amount, 0)
-    if (countedBalance !== Math.max(0, expectedBalance)) {
-      return c.json({ error: FIGURES_MOVED }, 409)
-    }
+      // No lab check here any more (Task 8.7): the lab's cost is booked when the case is ordered, so no
+      // report waits for a lab bill to be paid. The bills still to pay are listed on the form.
 
-    // Update inventory stock
-    for (const item of data.inventoryUsed) {
-      if (item.quantity > 0) {
+      // What the report sells, uses and restocks, looked at before anything is written. A product listed
+      // twice is one line; the legacy draft sales it finalises are read under a lock (two reports cannot
+      // finalise one draft); a restock entry with no item is resolved by its name.
+      const soldLines = mergeSoldLines(data.productsSold)
+      const draftIds = [...new Set((data.saleIds ?? []).map(idKey))]
+      const drafts =
+        draftIds.length === 0
+          ? []
+          : (
+              await tx
+                .select()
+                .from(sales)
+                .where(inArray(sales.id, draftIds))
+                .orderBy(asc(sales.id))
+                .for('update')
+            ).filter((draft) => draft.status !== 'submitted')
+      const usedItems = data.inventoryUsed.filter((item) => item.quantity > 0)
+      const restocks = data.restockedItems ?? []
+      const restockTargets: string[] = []
+      for (const entry of restocks) restockTargets.push(await restockTarget(tx, entry))
+
+      // Every item the submit touches is locked in ONE read, in id order.
+      const touched = [
+        ...new Set([
+          ...soldLines.map((line) => line.id),
+          ...drafts.map((draft) => idKey(draft.itemId)),
+          ...usedItems.map((item) => idKey(item.id)),
+          ...restockTargets,
+        ]),
+      ].sort()
+      const locked: StoreItem[] =
+        touched.length === 0
+          ? []
+          : await tx
+              .select({
+                id: items.id,
+                name: items.name,
+                sellable: items.sellable,
+                stockQuantity: items.stockQuantity,
+                price: items.price,
+                costPrice: items.costPrice,
+              })
+              .from(items)
+              .where(inArray(items.id, touched))
+              .orderBy(asc(items.id))
+              .for('update')
+      const itemsById = new Map(locked.map((row) => [idKey(row.id), row]))
+
+      restocks.forEach((entry, at) => {
+        if (!itemsById.has(restockTargets[at])) throw noItemToRestock(entry.name)
+      })
+      const pricedLines = priceSoldLines(soldLines, itemsById)
+
+      // The day's money is the books' figure, never the form's (P2-35): the payments total is worked out
+      // here, and what the cashier counted per method has to add up to what should be in the till:
+      // payments received, less refunds paid out of it, less what was spent, PLUS the day's retail (the
+      // lines at the server's price and the legacy drafts this submit finalises: the books already hold
+      // that cash, so the drawer does). A payment recorded while the form was open makes the two differ;
+      // refuse before anything is written and say why. An overspent day (a deficit) has nothing in the
+      // till to count, so its balances are empty.
+      const retail =
+        retailTotalOf(pricedLines) + drafts.reduce((sum, draft) => sum + draft.totalAmount, 0)
+      const received = await loadDailyPayments(tx, dayKey(submissionDate), { withRows: false })
+      const spent = await expenseTotalOn(tx, submissionDate)
+      const expectedBalance =
+        received.totalPayments - received.refundsTotal - spent.totalExpenses + retail
+      const countedBalance = data.balances.reduce((sum, entry) => sum + entry.amount, 0)
+      if (countedBalance !== Math.max(0, expectedBalance)) {
+        throw new ReportRefusal(409, FIGURES_MOVED)
+      }
+
+      // From here on the submit writes. Update inventory stock (a guarded update: an item that is short is
+      // skipped, as it always was).
+      for (const item of usedItems) {
         // §12.1 — deduct from the unified catalog (consumable items).
-        await db
+        await tx
           .update(items)
           .set({
             stockQuantity: sql`${items.stockQuantity} - ${item.quantity}`,
@@ -394,216 +638,197 @@ reportsApp.post('/', async (c) => {
           })
           .where(and(eq(items.id, item.id), gte(items.stockQuantity, item.quantity)))
       }
-    }
 
-    // Freeze every module's digest block onto the report (admin-v1 §10.1).
-    const moduleSummaries = await buildModuleSummaries(db, submissionDate)
+      const appliedRestocks = restocks.map((entry, at) => ({
+        ...entry,
+        inventoryId: restockTargets[at],
+      }))
+      const [report] = await tx
+        .insert(dailyReports)
+        .values({
+          reportDate: submissionDate,
+          checkedInCount: data.checkedInCount,
+          newPatientsCount: data.newPatientsCount,
+          // The server's figure: the one the counted balances were checked against (the retail is in the
+          // sales and in the store block, not in this figure).
+          totalPayments: received.totalPayments,
+          totalExpenses: data.totalExpenses,
+          balances: data.balances,
+          inventoryUsed: data.inventoryUsed,
+          productsSold: soldLines,
+          restockedItems: appliedRestocks,
+          additionalNote: data.additionalNote ?? null,
+          submittedById: user.id,
+        })
+        .returning()
 
-    const [report] = await db
-      .insert(dailyReports)
-      .values({
-        reportDate: submissionDate,
-        moduleSummaries,
-        checkedInCount: data.checkedInCount,
-        newPatientsCount: data.newPatientsCount,
-        // The server's figure: the one the counted balances were checked against.
-        totalPayments: received.totalPayments,
-        totalExpenses: data.totalExpenses,
-        balances: data.balances,
-        inventoryUsed: data.inventoryUsed,
-        productsSold: data.productsSold ?? [],
-        restockedItems: data.restockedItems ?? [],
-        additionalNote: data.additionalNote ?? null,
-        submittedById: user.id,
-      })
-      .returning()
+      // Legacy draft sales (made on the Sales page before the cart): finalised into this report. Stock goes
+      // down by the quantity sold, in items.
+      for (const draft of drafts) {
+        await tx
+          .update(items)
+          .set({
+            stockQuantity: sql`${items.stockQuantity} - ${draft.quantity}`,
+            updatedAt: new Date(),
+          })
+          .where(eq(items.id, draft.itemId))
+        const [finalised] = await tx
+          .update(sales)
+          .set({ status: 'submitted', dailyReportId: report.id })
+          .where(eq(sales.id, draft.id))
+          .returning()
+        await putOnTheBooks(tx, finalised, user.id, submissionDate)
+      }
 
-    // Handle the new drafting flow by linking pre-created draft sales
-    if (data.saleIds && Array.isArray(data.saleIds) && data.saleIds.length > 0) {
-      for (const saleId of data.saleIds) {
-        // Fetch the draft sale to get the product + quantity
-        const [draftSale] = await db.select().from(sales).where(eq(sales.id, saleId)).limit(1)
-        // Skip a sale already finalised (re-submitting a report must not deduct stock
-        // twice or re-attempt the post).
-        if (draftSale && draftSale.status !== 'submitted') {
-          // Deduct stock now that the sale is being finalized
-          const [product] = await db
-            .select()
+      // The products sold at submission: the stock down by the items sold, then one sale each at the server's
+      // price and cost, on the books. The stock a line was checked against was read BEFORE this submit took
+      // anything off it, and what `inventoryUsed` and the finalised drafts took since (an item can be both
+      // retail and a consumable) may have left too little: the decrement is guarded, and a line that finds it
+      // short refuses the whole submit (nothing is kept) with the same sentence, naming what is left now.
+      for (const line of pricedLines) {
+        const [taken] = await tx
+          .update(items)
+          .set({
+            stockQuantity: sql`${items.stockQuantity} - ${line.quantity}`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(items.id, line.id), gte(items.stockQuantity, line.quantity)))
+          .returning({ id: items.id })
+        if (!taken) {
+          const [now] = await tx
+            .select({ stockQuantity: items.stockQuantity })
             .from(items)
-            .where(eq(items.id, draftSale.itemId))
-            .limit(1)
-          if (product) {
-            const quantityPerPack = product.quantityPerPack || 1
-            // Convert individual item quantity to packs and deduct (catalog).
-            const packsToDeduct = draftSale.quantity / quantityPerPack
-            await db
-              .update(items)
-              .set({
-                stockQuantity: sql`${items.stockQuantity} - ${packsToDeduct}`,
-                updatedAt: new Date(),
-              })
-              .where(eq(items.id, draftSale.itemId))
-          }
-
-          await db
-            .update(sales)
-            .set({
-              status: 'submitted',
-              dailyReportId: report.id,
-            })
-            .where(eq(sales.id, saleId))
-
-          // Phase 4 (§12.2): put the finalised store sale on the books (best-effort).
-          try {
-            await postRetailSaleToGL(
-              db,
-              { ...draftSale, status: 'submitted' },
-              user.id,
-              submissionDate
-            )
-          } catch (glErr) {
-            logError(glErr, { context: 'retail sale GL (non-fatal)' })
-          }
-        }
-      }
-    }
-
-    if (data.productsSold && Array.isArray(data.productsSold)) {
-      // Creates sales right at submission for non-draft items
-      for (const item of data.productsSold) {
-        if (item.quantity > 0) {
-          const [product] = await db.select().from(items).where(eq(items.id, item.id)).limit(1)
-          if (!product) throw new Error(`Item ${item.id} not found`)
-
-          const unitPrice = product.price || 0
-          const costPrice = product.costPrice || 0
-
-          const [newSale] = await db
-            .insert(sales)
-            .values({
-              itemId: item.id,
-              quantity: item.quantity,
-              unitPrice: unitPrice,
-              costPrice: costPrice,
-              totalAmount: unitPrice * item.quantity,
-              profit: (unitPrice - costPrice) * item.quantity,
-              saleDate: data.reportDate ? new Date(data.reportDate) : new Date(),
-              status: 'submitted', // explicitly submit since it's going right into the report
-              dailyReportId: report.id,
-            })
-            .returning()
-
-          // Phase 4 (§12.2): put the finalised store sale on the books (best-effort).
-          try {
-            await postRetailSaleToGL(db, newSale, user.id, submissionDate)
-          } catch (glErr) {
-            logError(glErr, { context: 'retail sale GL (non-fatal)' })
-          }
-
-          // §12.1 — deduct from the unified catalog.
-          await db
-            .update(items)
-            .set({
-              stockQuantity: sql`${items.stockQuantity} - ${item.quantity}`,
-              updatedAt: new Date(),
-            })
-            .where(eq(items.id, item.id))
-        }
-      }
-    }
-
-    // M5.6 — attach expenses to this daily report so they become locked for
-    // receptionists. The frontend already filters expenses by `reportDate` day
-    // when computing `totalExpenses`, so we mirror that: link every unlocked
-    // expense whose `date` falls within the same calendar day as the report.
-    //
-    // Optional payload: `expenseIds` — if the frontend explicitly sends an
-    // array, use it verbatim instead of the date-based match.
-    const reportDate = report.reportDate
-    if (Array.isArray(data.expenseIds) && data.expenseIds.length > 0) {
-      await db
-        .update(expenses)
-        .set({ dailyReportId: report.id })
-        .where(
-          and(inArray(expenses.id, data.expenseIds as string[]), isNull(expenses.dailyReportId))
-        )
-    } else if (reportDate) {
-      const dayStart = new Date(reportDate)
-      dayStart.setHours(0, 0, 0, 0)
-      const dayEnd = new Date(dayStart)
-      dayEnd.setDate(dayEnd.getDate() + 1)
-      await db
-        .update(expenses)
-        .set({ dailyReportId: report.id })
-        .where(
-          and(
-            gte(expenses.date, dayStart),
-            lt(expenses.date, dayEnd),
-            isNull(expenses.dailyReportId)
+            .where(eq(items.id, line.id))
+          throw new ReportRefusal(
+            400,
+            notEnoughStock(line.name, now?.stockQuantity ?? 0, line.quantity)
           )
+        }
+        const [sale] = await tx
+          .insert(sales)
+          .values({
+            itemId: line.id,
+            quantity: line.quantity,
+            unitPrice: line.unitPrice,
+            costPrice: line.costPrice,
+            totalAmount: line.unitPrice * line.quantity,
+            profit: (line.unitPrice - line.costPrice) * line.quantity,
+            saleDate: submissionDate,
+            status: 'submitted', // explicitly submit since it's going right into the report
+            dailyReportId: report.id,
+          })
+          .returning()
+        await putOnTheBooks(tx, sale, user.id, submissionDate)
+      }
+
+      // Freeze every module's digest block onto the report (admin-v1 §10.1): after the sales above, so the
+      // frozen store block counts the day's retail. The digest is best effort (a failing digest never
+      // refuses the day's report), but no longer block by block: buildModuleSummaries swallows each
+      // provider's error, yet a query that fails leaves the transaction it ran in aborted, so every later
+      // provider fails too. It is built inside a savepoint; when that fails, the WHOLE frozen digest is left
+      // empty (and the failure is logged) and the submit's own transaction is unharmed.
+      const moduleSummaries = await tx
+        .transaction(async (savepoint) =>
+          buildModuleSummaries(savepoint as unknown as DB, submissionDate)
         )
-    }
-
-    // The client's `totalExpenses` is advisory only — recompute from the
-    // expenses just linked above so the stored figure is authoritative.
-    //
-    // Without this, a submitter who cannot read expenses (reception holds
-    // `reports:create` but not `expenses:read`) posts `totalExpenses: 0`,
-    // because the form's expense fetch 403s and its local total collapses to
-    // zero. That silently understates expenses and overstates the balance.
-    // Recomputing here also makes creation agree with every later edit, which
-    // already routes through this same helper.
-    await recalculateReportTotals(db, report.id)
-
-    // Apply restocked items — increment inventory stock for each entry.
-    const restockedItems: Array<{
-      inventoryId?: string | null
-      inventoryType?: string
-      name: string
-      quantityAdded: number
-      location?: string | null
-    }> = Array.isArray(data.restockedItems) ? data.restockedItems : []
-
-    for (const item of restockedItems) {
-      if (!item.inventoryId || !item.quantityAdded || item.quantityAdded <= 0) continue
-      // §12.1 — restock the unified catalog (inventoryType kept only as provenance).
-      await db
-        .update(items)
-        .set({
-          stockQuantity: sql`${items.stockQuantity} + ${item.quantityAdded}`,
-          updatedAt: new Date(),
+        .catch((error: unknown) => {
+          logError(error, { context: '[reports/create] digest' })
+          return [] as Awaited<ReturnType<typeof buildModuleSummaries>>
         })
-        .where(eq(items.id, item.inventoryId))
-    }
+      await tx.update(dailyReports).set({ moduleSummaries }).where(eq(dailyReports.id, report.id))
 
-    // Clear pending restock drafts for this date (they are now applied).
-    if (restockedItems.length > 0) {
-      const dateKey = reportDate
-        ? new Date(reportDate).toISOString().slice(0, 10)
-        : new Date().toISOString().slice(0, 10)
-      await db.delete(dailyRestockDrafts).where(eq(dailyRestockDrafts.date, dateKey))
-    }
+      // M5.6 — attach expenses to this daily report so they become locked for
+      // receptionists. The frontend already filters expenses by `reportDate` day
+      // when computing `totalExpenses`, so we mirror that: link every unlocked
+      // expense whose `date` falls within the same calendar day as the report.
+      //
+      // Optional payload: `expenseIds` — if the frontend explicitly sends an
+      // array, use it verbatim instead of the date-based match.
+      const reportDate = report.reportDate
+      if (Array.isArray(data.expenseIds) && data.expenseIds.length > 0) {
+        await tx
+          .update(expenses)
+          .set({ dailyReportId: report.id })
+          .where(
+            and(inArray(expenses.id, data.expenseIds as string[]), isNull(expenses.dailyReportId))
+          )
+      } else if (reportDate) {
+        const expenseDayStart = new Date(reportDate)
+        expenseDayStart.setHours(0, 0, 0, 0)
+        const expenseDayEnd = new Date(expenseDayStart)
+        expenseDayEnd.setDate(expenseDayEnd.getDate() + 1)
+        await tx
+          .update(expenses)
+          .set({ dailyReportId: report.id })
+          .where(
+            and(
+              gte(expenses.date, expenseDayStart),
+              lt(expenses.date, expenseDayEnd),
+              isNull(expenses.dailyReportId)
+            )
+          )
+      }
 
-    // Mark as missed report if the report date is before today.
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
-    const rDate = reportDate ? new Date(reportDate) : new Date()
-    rDate.setHours(0, 0, 0, 0)
-    const isMissed = rDate < today
+      // The client's `totalExpenses` is advisory only — recompute from the
+      // expenses just linked above so the stored figure is authoritative.
+      //
+      // Without this, a submitter who cannot read expenses (reception holds
+      // `reports:create` but not `expenses:read`) posts `totalExpenses: 0`,
+      // because the form's expense fetch 403s and its local total collapses to
+      // zero. That silently understates expenses and overstates the balance.
+      // Recomputing here also makes creation agree with every later edit, which
+      // already routes through this same helper.
+      await recalculateReportTotals(tx, report.id)
 
-    if (isMissed) {
-      await db
-        .update(dailyReports)
-        .set({
-          isMissedReport: true,
-          adminNote: data.adminNote ?? null,
-          adminSubmittedById: user.id,
-        })
-        .where(eq(dailyReports.id, report.id))
-    }
+      // Apply restocked items — increment the stock of the item each entry names (any item, retail or
+      // consumable; an entry with no item was resolved by its name above).
+      for (const [at, entry] of restocks.entries()) {
+        // §12.1 — restock the unified catalog (inventoryType kept only as provenance).
+        await tx
+          .update(items)
+          .set({
+            stockQuantity: sql`${items.stockQuantity} + ${entry.quantityAdded}`,
+            updatedAt: new Date(),
+          })
+          .where(eq(items.id, restockTargets[at]))
+      }
 
-    return c.json({ success: true, data: { ...report, restockedItems } })
+      // Clear pending restock drafts for this date (they are now applied).
+      if (restocks.length > 0) {
+        const dateKey = reportDate
+          ? new Date(reportDate).toISOString().slice(0, 10)
+          : new Date().toISOString().slice(0, 10)
+        await tx.delete(dailyRestockDrafts).where(eq(dailyRestockDrafts.date, dateKey))
+      }
+
+      // Mark as missed report if the report date is before today.
+      const today = new Date()
+      today.setHours(0, 0, 0, 0)
+      const rDate = reportDate ? new Date(reportDate) : new Date()
+      rDate.setHours(0, 0, 0, 0)
+      const isMissed = rDate < today
+
+      if (isMissed) {
+        await tx
+          .update(dailyReports)
+          .set({
+            isMissedReport: true,
+            adminNote: data.adminNote ?? null,
+            adminSubmittedById: user.id,
+          })
+          .where(eq(dailyReports.id, report.id))
+      }
+
+      return { report: { ...report, moduleSummaries }, restockedItems: appliedRestocks }
+    })
+
+    return c.json({
+      success: true,
+      data: { ...created.report, restockedItems: created.restockedItems },
+    })
   } catch (error: unknown) {
+    // A refusal is an answer, not an error: its sentence goes back and the transaction has rolled back.
+    if (error instanceof ReportRefusal) return c.json({ error: error.message }, error.status)
     // The answer stays a bare sentence (never the database's text or a stack), but a failed till
     // check, stock update or insert is not swallowed: it is in the log.
     logError(error, { context: '[reports/create]' })

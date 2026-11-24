@@ -343,6 +343,237 @@ describe('a drug from the inventory', () => {
   })
 })
 
+// Task 8.21-C (P2-168) — the form warned only when an item's stock was zero or less. A quantity above the
+// stock (Amoxicillin has 15, the doctor types 100) was saved without a word and stock went to -85: the
+// server never refuses ("out-of-stock is a clinical decision flagged in the UI, not blocked server-side",
+// patient-cases-prescription-stock.test.ts). The form now says, as soon as the quantity is above the stock,
+// what saving does. Saving stays allowed.
+describe('a quantity above the stock', () => {
+  const AMOX = {
+    id: 'item-2',
+    name: 'Amoxicillin 500mg',
+    sku: 'AMOX-500',
+    stockQuantity: 15,
+    unit: 'cap',
+  }
+  const EMPTY = {
+    id: 'item-3',
+    name: 'Chlorhexidine 0.2%',
+    sku: 'CHX-02',
+    stockQuantity: 0,
+    unit: 'ml',
+  }
+  // Stock that has already gone below zero (a shortfall the server let through earlier).
+  const OWED = { id: 'item-4', name: 'Gauze rolls', sku: 'GZ-1', stockQuantity: -5, unit: 'roll' }
+
+  beforeEach(() => {
+    vi.mocked(getItems).mockResolvedValue({
+      success: true,
+      data: [...INVENTORY, AMOX, EMPTY, OWED],
+    } as never)
+  })
+
+  async function pick(name: RegExp) {
+    fireEvent.focus(drugBox())
+    fireEvent.click(await screen.findByRole('button', { name }))
+  }
+  const warning = () => screen.queryByText(/saving takes it to/i)
+
+  it('says "Only 15 in stock — saving takes it to −85." for a quantity of 100 against a stock of 15', async () => {
+    await openPrescriptionForm()
+    await pick(/Amoxicillin 500mg/)
+
+    typeQuantity('100')
+
+    expect(screen.getByText('Only 15 in stock — saving takes it to −85.')).toBeInTheDocument()
+    // The out-of-stock line is for an item with no stock, and this one has some.
+    expect(screen.queryByText('This item is currently out of stock.')).not.toBeInTheDocument()
+  })
+
+  it('follows the quantity: a quantity of 16 takes it to −1, and one of 15 or less says nothing', async () => {
+    await openPrescriptionForm()
+    await pick(/Amoxicillin 500mg/)
+
+    typeQuantity('16')
+    expect(screen.getByText('Only 15 in stock — saving takes it to −1.')).toBeInTheDocument()
+
+    typeQuantity('15')
+    expect(warning()).not.toBeInTheDocument()
+
+    typeQuantity('10')
+    expect(warning()).not.toBeInTheDocument()
+  })
+
+  it('says nothing for the quantity a pick starts at, or before a quantity is typed', async () => {
+    await openPrescriptionForm()
+    await pick(/Amoxicillin 500mg/)
+    // A pick sets 1: inside the stock of 15.
+    expect(quantityBox().value).toBe('1')
+    expect(warning()).not.toBeInTheDocument()
+
+    typeQuantity('')
+    expect(warning()).not.toBeInTheDocument()
+  })
+
+  it('says nothing for a free-text drug: no stock is taken for it', async () => {
+    await openPrescriptionForm()
+    typeDrug('Amoxicillin 500mg')
+
+    typeQuantity('100')
+
+    expect(warning()).not.toBeInTheDocument()
+    expect(screen.queryByText(/^Only \d+ in stock/)).not.toBeInTheDocument()
+  })
+
+  it('does not take the stock of another drug on the same prescription', async () => {
+    await openPrescriptionForm()
+    await pick(/Paracetamol 500mg/)
+    fireEvent.click(screen.getByRole('button', { name: '+ Add Prescription' }))
+    await waitFor(() => expect(screen.getAllByLabelText('Quantity to dispense')).toHaveLength(2))
+
+    // Paracetamol has 50: 100 of it is over, 100 of the free-text drug beside it is not.
+    typeQuantity('100', 0)
+    typeDrug('Ibuprofen 400mg', 1)
+    typeQuantity('100', 1)
+
+    expect(screen.getAllByText(/saving takes it to/i)).toHaveLength(1)
+    expect(screen.getByText('Only 50 in stock — saving takes it to −50.')).toBeInTheDocument()
+  })
+
+  it('at zero stock the out-of-stock line stays, and the quantity says what saving does', async () => {
+    await openPrescriptionForm()
+    await pick(/Chlorhexidine 0\.2%/)
+
+    expect(screen.getByText('This item is currently out of stock.')).toBeInTheDocument()
+    typeQuantity('3')
+
+    expect(screen.getByText('This item is currently out of stock.')).toBeInTheDocument()
+    expect(screen.getByText('Saving takes it to −3.')).toBeInTheDocument()
+  })
+
+  it('stock that is already below zero is told as it is, and a quantity that is no quantity says nothing', async () => {
+    await openPrescriptionForm()
+    await pick(/Gauze rolls/)
+
+    typeQuantity('3')
+    expect(screen.getByText('Saving takes it to −8.')).toBeInTheDocument()
+
+    // 0 and a negative number are not a quantity to dispense: the form's own save check names them.
+    typeQuantity('0')
+    expect(warning()).not.toBeInTheDocument()
+    typeQuantity('-2')
+    expect(warning()).not.toBeInTheDocument()
+  })
+
+  it('does not stop the save: the prescription is saved with its quantity of 100', async () => {
+    await openPrescriptionForm()
+    await pick(/Amoxicillin 500mg/)
+    typeQuantity('100')
+    await chooseFrequency()
+    expect(warning()).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save stage' })).toBeEnabled()
+
+    save()
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(posted()[0]).toMatchObject({ inventoryItemId: 'item-2', quantity: 100 })
+  })
+
+  // Fix round 1 (review I-1): only a NEW prescription takes stock (`POST /:id/stages`); saving an edit
+  // (`PATCH /:id/stages/:stageId`) changes none, and the stock shown is already after the original
+  // deduction. "Saving takes it to −85" would be false there, and so would the box's own tooltip.
+  describe('in the Edit sheet (saving an edit takes no stock)', () => {
+    const SAVED: CaseStage = {
+      id: 'stage-1',
+      caseId: 'case-1',
+      stageType: 'prescription',
+      visitDate: '2026-11-10',
+      planItemId: null,
+      createdAt: '2026-11-10T09:05:00.000Z',
+      createdBy: { id: 'u-1', name: 'Dr Mensah' },
+      // 100 Amoxicillin saved when there was enough; the stock has since fallen to 15.
+      data: {
+        medications: [
+          {
+            medication: 'Amoxicillin 500mg',
+            inventoryItemId: 'item-2',
+            dosage: '500mg',
+            frequency: 'Twice daily',
+            duration: '5',
+            quantity: 100,
+          },
+        ],
+      },
+    }
+
+    async function openEdit(stage: CaseStage = SAVED) {
+      renderWithRouter(
+        <AddStageSheet
+          caseId="case-1"
+          patientId="pat-1"
+          open
+          onOpenChange={vi.fn()}
+          isOrtho={false}
+          editStage={stage}
+          onSuccess={vi.fn()}
+        />
+      )
+      await screen.findByText('Edit stage')
+      // The inventory has loaded when the drug's quantity box is there with the stored value.
+      await waitFor(() => expect(quantityBox().value).toBe('100'))
+    }
+
+    it('an inventory-linked drug with a quantity above the stock shows no warning', async () => {
+      await openEdit()
+      // Give the inventory read time to land, then look: nothing may say what saving does to the stock.
+      await screen.findByDisplayValue('Amoxicillin 500mg')
+      await waitFor(() => expect(getItems).toHaveBeenCalled())
+
+      expect(warning()).not.toBeInTheDocument()
+      expect(screen.queryByText(/^Only \d+ in stock/)).not.toBeInTheDocument()
+    })
+
+    it('typing a bigger quantity in the Edit sheet still shows none', async () => {
+      await openEdit()
+
+      typeQuantity('500')
+
+      expect(warning()).not.toBeInTheDocument()
+    })
+
+    it('the quantity box does not say it is taken from inventory when saved', async () => {
+      await openEdit()
+
+      expect(quantityBox().title).not.toMatch(
+        /taken from inventory when this prescription is saved/i
+      )
+      expect(quantityBox().title).toMatch(/does not change inventory/i)
+    })
+
+    it('saving the edit is still allowed', async () => {
+      await openEdit()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Update stage' }))
+
+      await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+
+    it('the New sheet still warns for the same drug and quantity, and its box says it takes stock', async () => {
+      await openPrescriptionForm()
+      await pick(/Amoxicillin 500mg/)
+
+      typeQuantity('100')
+
+      expect(screen.getByText('Only 15 in stock — saving takes it to −85.')).toBeInTheDocument()
+      expect(quantityBox().title).toMatch(
+        /also taken from inventory when this prescription is saved/i
+      )
+    })
+  })
+})
+
 describe('editing a prescription saved before', () => {
   const OLD: CaseStage = {
     id: 'stage-1',

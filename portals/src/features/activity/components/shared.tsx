@@ -39,6 +39,29 @@ export function StatusBadge({ status }: { status: string }) {
   )
 }
 
+// A Map, not an object: `constructor` and `toString` are properties of every object, and not frequencies.
+const VISIT_FREQUENCY_LABEL = new Map([
+  ['single', 'Single visit'],
+  ['multiple', 'Multiple visits'],
+])
+
+/**
+ * What the doctor answered to "Visit frequency" on the estimate (`invoices.visit_frequency`), read-only
+ * ("Visits: Multiple visits"), so reception sees it when choosing between paying now and a plan. Nothing is
+ * drawn for a payload that carries none or a word the form never sends.
+ */
+export function VisitFrequencyLine({
+  frequency,
+  className,
+}: {
+  frequency: string | null | undefined
+  className?: string
+}) {
+  const label = frequency ? VISIT_FREQUENCY_LABEL.get(frequency) : undefined
+  if (!label) return null
+  return <p className={className ?? 'text-xs text-muted-foreground'}>{`Visits: ${label}`}</p>
+}
+
 /**
  * An invoice that is no longer anyone's to collect on: the server never chooses one as a visit's
  * invoice (the day's list ranks them out), and a screen must not offer to collect on one if it ever

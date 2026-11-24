@@ -4,7 +4,12 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { type DB, getDb } from '../db'
 import { appointments, patients } from '../db/schema'
-import { DOCTOR_NAME_RELATIONS, doctorForAnswer } from '../lib/appointment-doctor'
+import {
+  APPOINTMENT_ANSWER_COLUMNS,
+  appointmentForAnswer,
+  DOCTOR_NAME_RELATIONS,
+  doctorForAnswer,
+} from '../lib/appointment-doctor'
 import {
   BOOKING_TEXT_ERRORS,
   type BookingTextResult,
@@ -148,6 +153,8 @@ appointmentsApp.get('/', async (c) => {
 
     const data = await db.query.appointments.findMany({
       where,
+      // Every column of the visit but the confirm link's token (APPOINTMENT_ANSWER_COLUMNS).
+      columns: APPOINTMENT_ANSWER_COLUMNS,
       with: {
         patient: true,
         // Named columns of the doctor's login and of the specialist (see DOCTOR_NAME_RELATIONS):
@@ -196,6 +203,7 @@ appointmentsApp.get('/:id', async (c) => {
     // out of this one read, and the route's own 404 is the answer (Task 8.20-B2a).
     const appt = await db.query.appointments.findFirst({
       where: and(eq(appointments.id, id), patientVisibleSql(appointments.patientId, user)),
+      columns: APPOINTMENT_ANSWER_COLUMNS,
       with: { patient: true, doctor: { with: DOCTOR_NAME_RELATIONS } },
     })
 
@@ -672,7 +680,8 @@ appointmentsApp.patch('/:id', async (c) => {
       }
     }
 
-    return c.json({ success: true, data: updatedItem, ...smsResult })
+    // The row as it is after the write, without the confirm link's token (no screen reads it).
+    return c.json({ success: true, data: appointmentForAnswer(updatedItem), ...smsResult })
   } catch (error) {
     logError(error, { route: 'appointments.update', userId: user.id })
     return c.json({ error: 'Failed to update appointment', code: 'APPT_UPDATE_FAILED' }, 500)

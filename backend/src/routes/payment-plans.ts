@@ -31,7 +31,7 @@ import {
   recomputeScheduleStatuses,
   refreshPlanStatus,
 } from '../lib/payment-plan-service'
-import { computeOverdueAmount } from '../lib/plan-overdue'
+import { computeOverdueAmount, scheduleItemsByPlan } from '../lib/plan-overdue'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import { sendSMS } from '../lib/sms'
 import { clinicNameForSms, renderSms, resolveSmsTemplate } from '../lib/sms-templates'
@@ -777,16 +777,28 @@ async function listPlansByStatus(
     // What counts as paid is the POSTED allocations to the plan's invoices; a draft, a reversed
     // payment, or a payment nobody tagged to the plan must not move the figure.
     const paid = await postedPaidByPlan(db, plans)
+    // The overdue figure is what each plan's SCHEDULE says: the installments dated before today (Task 8.21-A,
+    // P2-172). ONE read of the schedule items of every plan listed, by the loader the payment reminder uses too, so
+    // the card and the text give the same figure for one plan.
+    const scheduleByPlan = await scheduleItemsByPlan(
+      db,
+      plans.map((plan) => plan.id)
+    )
     // Money rows keep the patient's name: an ARCHIVED patient shows a non-administrator its name and code only
     // (Task 8.20-B2b, review M-2).
     const data = plans.map((plan) => ({
       ...plan,
       patient: redactArchivedPatient(plan.patient, user),
-      overdueAmount: computeOverdueAmount(plan, paid.get(plan.id) ?? 0),
+      overdueAmount: computeOverdueAmount(
+        plan,
+        paid.get(plan.id) ?? 0,
+        scheduleByPlan.get(plan.id) ?? []
+      ),
     }))
 
     return c.json({ success: true, data })
-  } catch (_error: unknown) {
+  } catch (error: unknown) {
+    logError(error, { context: 'payment-plans list by status' })
     return c.json({ error: 'Failed' }, 500)
   }
 }
@@ -1180,7 +1192,9 @@ export async function sendPlanCreatedSms(opts: {
           { patientName: patient.name, ...audience, clinicName, total, treatmentTypes }
         )
 
-    await sendSMS([{ phone, message, patientId: patient.id }], undefined, 'bulk', userId)
+    // Its own log type, not `bulk` (P2-170): the plan text is transactional, and a count of bulk texts must not
+    // include it. Never `payment_reminder`: a `sent` row of that type starts the reminder's 24-hour cooldown.
+    await sendSMS([{ phone, message, patientId: patient.id }], undefined, 'payment_plan', userId)
   } catch (err) {
     logError(err, { context: 'plan_created_sms' })
   }

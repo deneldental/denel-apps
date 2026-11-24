@@ -14,6 +14,7 @@ import {
 import { useFormDirtyGuard } from '@/shared/hooks/use-form-dirty-guard'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { surfaceApiError } from '@/shared/lib/api-error'
+import { localDateISO } from '@/shared/lib/dates'
 
 interface AddReportSheetProps {
   open: boolean
@@ -77,8 +78,10 @@ export function AddReportSheet({
       const result = await createDailyReport(payload)
       if (result.success) {
         toast.success('Report submitted successfully.')
-        // Today's-sales cart is now persisted in DB as part of the report — flush it.
-        todaySalesCart.clear()
+        // Today's-sales cart is now persisted in DB as part of the report — flush it, but only if this report
+        // was for the draft's own day: the form hands the draft over only then, so a late report for another
+        // day never held its lines.
+        todaySalesCart.clearForDay(localDateISO(payload.reportDate))
         setHasWork(false)
         onOpenChange(false)
         onSuccess?.()

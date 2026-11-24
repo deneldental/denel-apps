@@ -32,6 +32,7 @@ import {
   websiteBookings,
   xrayRecords,
 } from '../db/schema'
+import { APPOINTMENT_ANSWER_COLUMNS } from '../lib/appointment-doctor'
 import { getBranding } from '../lib/branding'
 import { logError } from '../lib/logger'
 import { patientIsOrtho } from '../lib/patient-tags-query'
@@ -104,6 +105,9 @@ patientPortalApp.get('/appointments', async (c) => {
   const rows = await db.query.appointments.findMany({
     where: eq(appointments.patientId, patient.id),
     orderBy: [desc(appointments.date)],
+    // Every column but the confirm link's token: the patient holds their own link by text, and a token that
+    // is not on the list cannot be read by anything that reads the list (APPOINTMENT_ANSWER_COLUMNS).
+    columns: APPOINTMENT_ANSWER_COLUMNS,
     with: {
       doctor: {
         with: { user: { columns: { name: true } } },

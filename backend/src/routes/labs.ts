@@ -7,6 +7,12 @@
  * DR the lab_work expense account / CR 2150 Lab Fees Payable. An edit of the cost adjusts it, a
  * cancellation takes it back, deleting the case takes it back, and paying the lab (`clear-expense`)
  * settles it. No report waits for it: `GET /cases/expense-ready` is only the list of bills still to pay.
+ *
+ * A case of an ARCHIVED patient is the Administrator's (the owner's rule of 2026-11-23; lib/patient-visibility.ts).
+ * The case list and `GET /cases/:id` leave it out, and so does every other door that names a case or a photo of
+ * one by its id (Task 8.21-E: `labCaseVisibleTo`, `visibleLabCase`): for anyone else they answer the 404 of a case
+ * that does not exist. Two doors keep every case on purpose: the bills list (`GET /cases/expense-ready`) and
+ * paying the lab (`POST /cases/:id/clear-expense`), because the lab must be paid whoever the patient is.
  */
 
 import { defaultPatientCharge } from '@denel/utils'
@@ -739,6 +745,37 @@ const EXPENSE_READY_RELATIONS = {
   vendor: { columns: LAB_CASE_VENDOR_COLUMNS },
 } as const
 
+/** Whoever is asked what they may see: `patientVisibleSql` reads only the `roleId` (lib/patient-visibility.ts). */
+type Viewer = Parameters<typeof patientVisibleSql>[1]
+
+/**
+ * The lab case with this id, if the caller may see it: an Administrator sees every case, anyone else a case whose
+ * patient is not archived (a case with no patient, an external one, stays visible).
+ */
+const visibleLabCase = (id: string, user: Viewer) =>
+  and(eq(labCases.id, id), patientVisibleSql(labCases.patientId, user))
+
+/**
+ * Whether the caller may see this lab case, as one small read (Task 8.21-E). The doors that take a case by its
+ * id and call code that loads the case itself (the text composer, the row lock of a delete, the progress log,
+ * the photos) ask it FIRST, and answer `404 { error: 'Not found' }` for `false`: a case that does not exist and
+ * the case of an archived patient are one answer, so nothing says "archived". The bills list
+ * (`GET /cases/expense-ready`) keeps EVERY bill, an archived patient's too (the lab must be paid, or account
+ * 2150 stays standing), so it hands that case's id to everyone who may read labs; until these doors asked, the
+ * id opened them: the text it would send and the patient's phone number, a real text to that phone, an edit, a
+ * delete, the progress log, the photos. Paying the lab (`POST /cases/:id/clear-expense`) is left without the
+ * question on purpose: it must work for every bill, and its answer carries the expense and the case id, no
+ * patient.
+ */
+async function labCaseVisibleTo(db: DB, id: string, user: Viewer): Promise<boolean> {
+  const [row] = await db
+    .select({ id: labCases.id })
+    .from(labCases)
+    .where(visibleLabCase(id, user))
+    .limit(1)
+  return row !== undefined
+}
+
 // §8.2 — lab-case list search/filter + pagination, extracted so it's testable
 // against a real DB (the route parses params, gates auth, runs the lazy fallback).
 export interface LabCaseSearchOpts {
@@ -903,7 +940,7 @@ labsApp.get('/cases/:id', async (c) => {
   // exist (Task 8.20-B2b). Its bill stays payable from "Lab bills to pay" (expense-ready), which has no such
   // condition.
   const caseRow = await db.query.labCases.findFirst({
-    where: and(eq(labCases.id, id), patientVisibleSql(labCases.patientId, user)),
+    where: visibleLabCase(id, user),
     with: LAB_CASE_RELATIONS,
   })
   if (!caseRow) return c.json({ error: 'Not found' }, 404)
@@ -1201,14 +1238,15 @@ labsApp.patch('/cases/:id', async (c) => {
   if (body.status === 'received' && !body.receivedAt) updates.receivedAt = new Date()
   if (body.status === 'inserted' && !body.insertedAt) updates.insertedAt = new Date()
 
-  // Capture previous status so we only enqueue a reminder on a real transition.
-  const [prev] = await db
-    .select({ status: labCases.status })
-    .from(labCases)
-    .where(eq(labCases.id, id))
-    .limit(1)
+  // A case of an archived patient is the Administrator's: the read and the write carry the condition of
+  // `GET /cases/:id`, so for anyone else the update matches no row and the answer is the 404 of a case that does
+  // not exist, with nothing written (Task 8.21-E).
+  const visible = visibleLabCase(id, user)
 
-  const [row] = await db.update(labCases).set(updates).where(eq(labCases.id, id)).returning()
+  // Capture previous status so we only enqueue a reminder on a real transition.
+  const [prev] = await db.select({ status: labCases.status }).from(labCases).where(visible).limit(1)
+
+  const [row] = await db.update(labCases).set(updates).where(visible).returning()
   if (!row) return c.json({ error: 'Not found' }, 404)
 
   // Phase 4: when the status changes to a milestone the receptionist usually
@@ -1330,6 +1368,9 @@ labsApp.get('/cases/:id/status-history', async (c) => {
   const limit = Math.min(50, Math.max(1, Number.parseInt(c.req.query('limit') || '8', 10)))
   const offset = Math.max(0, Number.parseInt(c.req.query('offset') || '0', 10))
   const db = getDb(process.env.DATABASE_URL!)
+  // A case of an archived patient is the Administrator's: its progress log is not read for anyone else, and the
+  // answer is the 404 of a case that does not exist (Task 8.21-E).
+  if (!(await labCaseVisibleTo(db, id, user))) return c.json({ error: 'Not found' }, 404)
   const [rows, totalRows] = await Promise.all([
     db
       .select({
@@ -1413,6 +1454,10 @@ labsApp.delete('/cases/:id', async (c) => {
   const id = c.req.param('id')
   const db = getDb(process.env.DATABASE_URL!)
 
+  // A case of an archived patient is the Administrator's: for anyone else the 404 of a case that does not exist,
+  // before the transaction opens, so nothing is locked, reversed or deleted (Task 8.21-E).
+  if (!(await labCaseVisibleTo(db, id, user))) return c.json({ error: 'Not found' }, 404)
+
   // One transaction: the payment is reversed, the cost taken back and the case deleted together, or
   // none of it. A refusal found part-way (the cost cannot be taken back in a closed month) rolls back
   // the payment's reversal too, so a refused delete leaves the books as they were.
@@ -1479,11 +1524,15 @@ labsApp.post('/cases/:id/photos', async (c) => {
   }
 
   const labCaseId = c.req.param('id')
+  const db = getDb(process.env.DATABASE_URL!)
+  // A case of an archived patient is the Administrator's: no photo is added to it for anyone else, and the
+  // answer is the 404 of a case that does not exist, before the body is read (Task 8.21-E).
+  if (!(await labCaseVisibleTo(db, labCaseId, user))) return c.json({ error: 'Not found' }, 404)
+
   const body = await c.req.json()
   if (!body.photoUrl || !body.photoType)
     return c.json({ error: 'photoUrl, photoType required' }, 400)
 
-  const db = getDb(process.env.DATABASE_URL!)
   const [row] = await db
     .insert(labCasePhotos)
     .values({
@@ -1507,6 +1556,27 @@ labsApp.delete('/photos/:id', async (c) => {
 
   const id = c.req.param('id')
   const db = getDb(process.env.DATABASE_URL!)
+  // A photo belongs to its case and is found through it: the photo of an archived patient's case is the
+  // Administrator's, and for anyone else the 404 of a case that does not exist (Task 8.21-E).
+  const [photo] = await db
+    .select({ id: labCasePhotos.id })
+    .from(labCasePhotos)
+    .innerJoin(labCases, eq(labCases.id, labCasePhotos.labCaseId))
+    .where(and(eq(labCasePhotos.id, id), patientVisibleSql(labCases.patientId, user)))
+    .limit(1)
+  if (!photo) {
+    // Nothing the caller may see has that id. A photo that is not there AT ALL keeps the answer this door always
+    // gave, an idempotent 200 (the portal's confirm dialog stays open with no message on a 404 for a list that is
+    // out of date); only a photo that exists and belongs to a hidden case is the 404. A photo id is a random uuid
+    // that no list shows for a hidden case, so telling the two apart is no practical oracle.
+    const [exists] = await db
+      .select({ id: labCasePhotos.id })
+      .from(labCasePhotos)
+      .where(eq(labCasePhotos.id, id))
+      .limit(1)
+    if (exists) return c.json({ error: 'Not found' }, 404)
+    return c.json({ success: true })
+  }
   await db.delete(labCasePhotos).where(eq(labCasePhotos.id, id))
   return c.json({ success: true })
 })
@@ -1557,6 +1627,9 @@ labsApp.get('/cases/:id/sms-preview', async (c) => {
   const status = c.req.query('status') ?? ''
   if (!status) return c.json({ error: 'status query param required' }, 400)
   const db = getDb(process.env.DATABASE_URL!)
+  // A case of an archived patient is the Administrator's: for anyone else the 404 of a case that does not exist,
+  // before the text (which names the patient) is composed, and no phone number is answered (Task 8.21-E).
+  if (!(await labCaseVisibleTo(db, id, user))) return c.json({ error: 'Not found' }, 404)
   const composed = await composeLabUpdateMessage(db, id, status)
   if ('error' in composed) return c.json({ error: composed.error }, 404)
   return c.json({
@@ -1584,6 +1657,9 @@ labsApp.post('/cases/:id/notify-patient', async (c) => {
   if (!status) return c.json({ error: 'status required' }, 400)
 
   const db = getDb(process.env.DATABASE_URL!)
+  // As the preview: a case of an archived patient is the Administrator's, so no text is composed and none goes to
+  // its phone for anyone else (Task 8.21-E).
+  if (!(await labCaseVisibleTo(db, id, user))) return c.json({ error: 'Not found' }, 404)
   const composed = await composeLabUpdateMessage(db, id, status)
   if ('error' in composed) return c.json({ error: composed.error }, 404)
   if ('noTemplate' in composed) return c.json({ error: 'No SMS template for this status' }, 400)

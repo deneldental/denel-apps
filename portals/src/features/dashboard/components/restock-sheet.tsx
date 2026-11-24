@@ -64,8 +64,9 @@ export function RestockSheet({ item, open, onOpenChange, onSuccess }: RestockShe
       const inventoryType: 'inventory' | 'product' =
         item.type === 'product' ? 'product' : 'inventory'
       const result = await addRestockDraft({
-        // 🔴 fix: product IDs must not be sent as inventoryId (FK references inventory only)
-        inventoryId: inventoryType === 'inventory' ? item.id : null,
+        // The card's row `id` is the item's own id, a retail product's too (`inventoryId` is a soft
+        // reference to `items.id`), so the restock reaches the stock of either kind.
+        inventoryId: item.id,
         inventoryType,
         name: item.name,
         quantityAdded: qty,

@@ -5,6 +5,7 @@ import { smsMessages } from '../db/schema'
 import { getBranding } from './branding'
 import { getHubtelConfig, type HubtelConfig } from './integrations'
 import { logError, logger } from './logger'
+import { hubtelMessageId } from './sms-message-id'
 import { storedSmsBody } from './sms-redaction'
 import { clinicNameForSms, unfilledTextError } from './sms-templates'
 import { formatPhoneNumber } from './utils/phone'
@@ -70,6 +71,14 @@ export interface SendSmsOptions {
    * people write in a Bulk-style screen, which offer these three details and no others.
    */
   fillBulk?: boolean
+  /**
+   * Write NO `sms_messages` row of its own, in any path (sent, simulated, refused, thrown, held back). For
+   * a caller that keeps the record itself: the payment reminder writes its cooldown row (type
+   * `payment_reminder`, with the patient) BEFORE it sends and marks it afterwards, so a second row from
+   * here made one text read as two in the log (Task 8.21-C, P2-173). The result is unchanged. Off for every
+   * other caller.
+   */
+  skipLog?: boolean
 }
 
 export type HubtelCredentials = { clientId: string; clientSecret: string }
@@ -123,6 +132,10 @@ export async function sendSMS(
     | 'task'
     | 'attendance'
     | 'memo'
+    | 'payment_plan'
+    // The type of the payment reminder's own log row. That route asks for no row from here (`skipLog`), so
+    // nothing this function writes can start the reminder's cooldown.
+    | 'payment_reminder'
     | 'test' = 'bulk',
   sentById?: string,
   options: SendSmsOptions = {}
@@ -158,6 +171,16 @@ export async function sendSMS(
   const realRecipientsInDev = devTextsRealRecipients()
   const redirectPhone =
     isDev && !realRecipientsInDev ? env.SMS_REDIRECT_PHONE?.trim() || undefined : undefined
+
+  /** This call's own `sms_messages` rows: none when the caller keeps the record itself (`skipLog`, P2-173). */
+  const logRows = async (
+    db: ReturnType<typeof getDb>,
+    rows: typeof smsMessages.$inferInsert | Array<typeof smsMessages.$inferInsert>
+  ): Promise<void> => {
+    if (options.skipLog === true) return
+    if (Array.isArray(rows)) await db.insert(smsMessages).values(rows)
+    else await db.insert(smsMessages).values(rows)
+  }
 
   // 1. Process recipients: variable substitution and redirectPhone.
   // The same substitutions and dev-redirect prefix apply to the text we KEEP
@@ -226,21 +249,20 @@ export async function sendSMS(
       '[sms] a text with a placeholder left in it was not sent'
     )
     try {
-      await getDb(DATABASE_URL)
-        .insert(smsMessages)
-        .values(
-          heldRows.map(({ r, phone, error }) => ({
-            batchId: 'FAILED',
-            messageId: 'FAILED',
-            recipient: phone,
-            content: kept(r),
-            type,
-            status: `failed: ${error}`,
-            patientId: r.patientId ?? null,
-            from,
-            sentById: sentById ?? null,
-          }))
-        )
+      await logRows(
+        getDb(DATABASE_URL),
+        heldRows.map(({ r, phone, error }) => ({
+          batchId: 'FAILED',
+          messageId: 'FAILED',
+          recipient: phone,
+          content: kept(r),
+          type,
+          status: `failed: ${error}`,
+          patientId: r.patientId ?? null,
+          from,
+          sentById: sentById ?? null,
+        }))
+      )
     } catch (dbError) {
       // The refusal stands even when the row cannot be written.
       logError(dbError as Error, { action: 'sendSMS_held_row' })
@@ -312,7 +334,8 @@ export async function sendSMS(
 
     // Record as dev-simulated so it's visible in the sms_messages log
     const db = getDb(DATABASE_URL)
-    await db.insert(smsMessages).values(
+    await logRows(
+      db,
       resolvedRecipients.map((r) => ({
         batchId: 'DEV_SIMULATED',
         messageId: `dev_${Date.now()}`,
@@ -377,7 +400,8 @@ export async function sendSMS(
       logError(new Error('Hubtel API error'), { errorText, status: response.status })
 
       // Track failure
-      await db.insert(smsMessages).values(
+      await logRows(
+        db,
         resolvedRecipients.map((r) => ({
           batchId: 'FAILED',
           messageId: 'FAILED',
@@ -399,14 +423,13 @@ export async function sendSMS(
 
     if (isSingle) {
       // Single message response handling
-      const messageId =
-        result.messageId || result.data?.messageId || result.id || result.message_id || 'UNKNOWN'
+      const messageId = hubtelMessageId(result) ?? 'UNKNOWN'
       const status =
         result.status === 'success' || result.status === 'sent' || result.status === 'Scheduled'
           ? 'sent'
           : result.status || 'sent'
 
-      await db.insert(smsMessages).values({
+      await logRows(db, {
         batchId: null,
         messageId: messageId,
         recipient: resolvedRecipients[0].phone,
@@ -423,7 +446,8 @@ export async function sendSMS(
       const messages = result.messages || result.data?.messages || []
 
       if (messages.length > 0 && messages.length === resolvedRecipients.length) {
-        await db.insert(smsMessages).values(
+        await logRows(
+          db,
           messages.map((msg: any, index: number) => ({
             batchId: batchId,
             messageId: msg.messageId || msg.id || msg.message_id,
@@ -437,7 +461,8 @@ export async function sendSMS(
           }))
         )
       } else {
-        await db.insert(smsMessages).values(
+        await logRows(
+          db,
           resolvedRecipients.map((recipient, index) => {
             const msg = messages?.[index]
             return {
@@ -465,7 +490,8 @@ export async function sendSMS(
     // CRITICAL: Try to log the failure to the DB so it's visible in the UI
     try {
       const db = getDb(DATABASE_URL)
-      await db.insert(smsMessages).values(
+      await logRows(
+        db,
         resolvedRecipients.map((r) => ({
           batchId: 'ERROR',
           messageId: 'ERROR',

@@ -3,17 +3,9 @@ import { and, asc, count, desc, eq, gt, isNotNull, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { type DB, getDb } from '../db'
-import {
-  invoiceLines,
-  invoices,
-  patients,
-  paymentAllocations,
-  payments,
-  treatmentPlanItems,
-  treatmentPlans,
-} from '../db/schema'
+import { invoiceLines, invoices, patients, paymentAllocations, payments } from '../db/schema'
 import { verifyAdminPassword } from '../lib/archive'
-import { recordDiffAudit } from '../lib/audit'
+import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { COMMISSION_RATE_MESSAGE, commissionRateSchema } from '../lib/commission-rate'
 import { lockInvoice } from '../lib/db-locks'
 import { errMessage } from '../lib/error-message'
@@ -29,6 +21,7 @@ import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { redactArchivedPatient } from '../lib/patient-visibility'
 import { applyCreditToInvoice } from '../lib/payment-service'
+import { appendInvoiceToPlan, supplementChanges } from '../lib/plan-supplement'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -507,9 +500,46 @@ invoicesApp.post('/:id/issue', async (c) => {
   const entryDate = parsed.data.entryDate
 
   try {
-    const result = await issueInvoice(db, id, user.id, {
-      entryDate: entryDate ? new Date(entryDate) : undefined,
+    // ONE transaction (Task 8.21-B, P2-167): the issue and the addition of the invoice's lines to the plan it
+    // names (a supplemental estimate) stand or fall together.
+    const done = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as DB
+      // The invoice's row is locked BEFORE it is issued. `issueInvoice` does not refuse an invoice that is
+      // already issued: it hands back the entry it posted, so a second request would reach the addition
+      // below again. What the status is under the lock says whether THIS request issues the invoice (it is
+      // still a draft) or an earlier one did, and only the one that issues it adds its lines to a plan.
+      const beforeIssue = await lockInvoice(tx, id)
+      const issued = await issueInvoice(tx, id, user.id, {
+        entryDate: entryDate ? new Date(entryDate) : undefined,
+      })
+      // The plan the lines went onto, with the lines, for the audit row after the commit.
+      let supplement: {
+        plan: NonNullable<Awaited<ReturnType<typeof appendInvoiceToPlan>>>
+        lines: Array<{ description: string; serviceId: string | null; lineTotal: number }>
+      } | null = null
+      if (beforeIssue?.status === 'draft' && issued.invoice.treatmentPlanId) {
+        const lines = await tx
+          .select({
+            description: invoiceLines.description,
+            serviceId: invoiceLines.serviceId,
+            lineTotal: invoiceLines.lineTotal,
+          })
+          .from(invoiceLines)
+          .where(eq(invoiceLines.invoiceId, issued.invoice.id))
+          .orderBy(asc(invoiceLines.lineNumber))
+        const plan = await appendInvoiceToPlan(tx, {
+          invoice: {
+            id: issued.invoice.id,
+            patientId: issued.invoice.patientId,
+            treatmentPlanId: issued.invoice.treatmentPlanId,
+          },
+          lines,
+        })
+        if (plan) supplement = { plan, lines }
+      }
+      return { issued, supplement }
     })
+    const result = done.issued
     await recordDiffAudit(db, {
       userId: user.id,
       action: 'update',
@@ -520,37 +550,17 @@ invoicesApp.post('/:id/issue', async (c) => {
       after: { status: result.invoice.status, journalEntryId: result.journalEntry.id },
       reason: null,
     })
-
-    if (result.invoice.treatmentPlanId) {
-      // Auto-append items to the linked treatment plan
-      const lines = await db.query.invoiceLines.findMany({
-        where: eq(invoiceLines.invoiceId, result.invoice.id),
+    // The lines went onto a plan: ONE audit row names the plan whose items and total changed (ids and numbers
+    // only, as the plan's own routes write theirs). `createAuditLog` swallows its own errors.
+    if (done.supplement) {
+      await createAuditLog(db, {
+        userId: user.id,
+        action: 'update',
+        module: 'medical_records',
+        entityId: done.supplement.plan.id,
+        entityName: `Treatment Plan: ${done.supplement.plan.title}`,
+        changes: supplementChanges(result.invoice.id, done.supplement.lines, done.supplement.plan),
       })
-
-      if (lines.length > 0) {
-        // Fetch current plan to determine max sortOrder
-        const planItems = await db.query.treatmentPlanItems.findMany({
-          where: eq(treatmentPlanItems.planId, result.invoice.treatmentPlanId),
-        })
-        const maxSort = planItems.reduce((max, item) => Math.max(max, item.sortOrder ?? 0), 0)
-
-        const planItemsToInsert = lines.map((line, i) => ({
-          planId: result.invoice.treatmentPlanId!,
-          procedureName: line.description || 'Unknown Procedure',
-          serviceId: line.serviceId,
-          estimatedCost: line.lineTotal,
-          status: 'pending',
-          sortOrder: maxSort + 1 + i,
-        }))
-        await db.insert(treatmentPlanItems).values(planItemsToInsert)
-
-        // Update the plan's total Estimated
-        const newTotal = lines.reduce((sum, line) => sum + Number(line.lineTotal), 0)
-        await db
-          .update(treatmentPlans)
-          .set({ totalEstimated: sql`${treatmentPlans.totalEstimated} + ${newTotal}` })
-          .where(eq(treatmentPlans.id, result.invoice.treatmentPlanId))
-      }
     }
 
     return c.json({ success: true, data: result })

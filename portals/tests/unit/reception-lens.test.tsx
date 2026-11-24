@@ -112,9 +112,10 @@ vi.mock('@/features/payments/components/one-time-payment-sheet', () => ({
     ) : null,
 }))
 
+import { toast } from 'sonner'
 import { ReceptionLens } from '@/features/activity/components/reception-lens'
 import { EstimateBadge } from '@/features/activity/components/shared'
-import { getReceptionWorklist, type WorklistVisit } from '@/lib/actions/worklist'
+import { getReceptionWorklist, routeVisit, type WorklistVisit } from '@/lib/actions/worklist'
 import { formatCurrency } from '@/shared/utils/currency'
 import { renderWithRouter } from './_test-utils'
 
@@ -158,6 +159,14 @@ const invoiced = (name: string, status: string, over: Partial<WorklistVisit> = {
     estimateInvoiceStatus: status,
     ...over,
   })
+
+/** The fields of a visit whose chosen invoice has this status (what `invoiced` adds to a visit). */
+const invoicedFields = (status: string): Partial<WorklistVisit> => ({
+  estimateStatus: 'invoiced',
+  estimateInvoiceId: 'inv-of-visit',
+  estimateTotal: 15000,
+  estimateInvoiceStatus: status,
+})
 
 async function renderLens(visits: WorklistVisit[]) {
   vi.mocked(getReceptionWorklist).mockResolvedValue({
@@ -782,5 +791,134 @@ describe('the Done section (P2-24)', () => {
       expect(rowOf(name)).toHaveTextContent('Check-up')
       expect(rowOf(name)).not.toHaveTextContent('check_up')
     }
+  })
+})
+
+/**
+ * Task 8.21-B, B-3 (register P2-163): "Send to doctor for an estimate" is for a visit that has no invoice.
+ *
+ * After Create invoice (INV-2026-00010 part paid) the row still drew the icon, and pressing it put the visit
+ * back to `awaiting_estimate`, took View invoice and Collect Payment off the row and gave the doctor Create
+ * estimate again, which bills the visit a second time. The icon is drawn only while the visit has no invoice
+ * that is live (`hasInvoice`: not void, not written off), and a server that refuses the call anyway (the list
+ * on screen was out of date) is shown its sentence and the list is read again.
+ */
+describe('Send to doctor for an estimate (P2-163)', () => {
+  const SEND = 'Send to doctor for an estimate'
+
+  it('is offered for an arrived visit that has no invoice and no estimate routed yet', async () => {
+    await renderLens([visit('Arrived Ama'), visit('Seated Kofi', { status: 'in_chair' })])
+
+    expect(within(rowOf('Arrived Ama')).getByTitle(SEND)).toBeInTheDocument()
+    expect(within(rowOf('Seated Kofi')).getByTitle(SEND)).toBeInTheDocument()
+  })
+
+  it.each([
+    ['issued', 'an issued invoice'],
+    ['partially_paid', 'a part-paid invoice (Create invoice left GHS 150 owing)'],
+    ['draft', 'a draft estimate'],
+  ])('is not drawn for a visit with %s', async (status, _why) => {
+    await renderLens([invoiced('Invoiced Yaw', status)])
+
+    const row = rowOf('Invoiced Yaw')
+    expect(within(row).queryByTitle(SEND)).not.toBeInTheDocument()
+    // The row still has what the visit needs next: it can still be looked at and paid.
+    expect(within(row).getByRole('link', { name: /view ledger/i })).toBeInTheDocument()
+  })
+
+  it('is not drawn for a paid invoice either (a Done row, where a paid invoice is listed)', async () => {
+    await renderLens([visit('Done Kofi', { status: 'completed', ...invoicedFields('paid') })])
+
+    expect(within(rowOf('Done Kofi')).queryByTitle(SEND)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    'void',
+    'written_off',
+  ])('is still drawn when the only invoice is %s: that is no invoice', async (status) => {
+    await renderLens([invoiced('Reopened Nana', status)])
+
+    expect(within(rowOf('Reopened Nana')).getByTitle(SEND)).toBeInTheDocument()
+  })
+
+  it('is not drawn once the visit has been sent to the doctor (as before)', async () => {
+    await renderLens([
+      visit('Waiting Esi', { requiresEstimate: true, estimateStatus: 'awaiting_estimate' }),
+      visit('Seen Yaw', { requiresEstimate: true, estimateStatus: null }),
+    ])
+
+    expect(within(rowOf('Waiting Esi')).queryByTitle(SEND)).not.toBeInTheDocument()
+    expect(within(rowOf('Seen Yaw')).queryByTitle(SEND)).not.toBeInTheDocument()
+  })
+
+  it('is not drawn for a visit the patient has not reached, or for a completed one (as before)', async () => {
+    await renderLens([
+      visit('Booked Efua', { status: 'scheduled' }),
+      visit('Done Kofi', { status: 'completed' }),
+    ])
+
+    expect(within(rowOf('Booked Efua')).queryByTitle(SEND)).not.toBeInTheDocument()
+    expect(within(rowOf('Done Kofi')).queryByTitle(SEND)).not.toBeInTheDocument()
+  })
+
+  it('sends the visit to the doctor, says so, and reads the list again', async () => {
+    const user = userEvent.setup()
+    const v = visit('Arrived Ama')
+    vi.mocked(routeVisit).mockResolvedValue({
+      success: true,
+      data: { requiresEstimate: true },
+    } as never)
+    await renderLens([v])
+    const before = vi.mocked(getReceptionWorklist).mock.calls.length
+
+    await user.click(within(rowOf('Arrived Ama')).getByTitle(SEND))
+
+    await waitFor(() => expect(routeVisit).toHaveBeenCalledWith(v.appointmentId, true))
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith('Sent to the doctor for an estimate.')
+    )
+    await waitFor(() =>
+      expect(vi.mocked(getReceptionWorklist).mock.calls.length).toBeGreaterThan(before)
+    )
+  })
+
+  it('shows the server’s sentence and reads the list again when the visit turns out to have an invoice', async () => {
+    const user = userEvent.setup()
+    const v = visit('Arrived Ama')
+    const sentence =
+      'This visit already has invoice INV-2026-00010, so it cannot go back to the doctor for an estimate.'
+    vi.mocked(routeVisit).mockResolvedValue({
+      success: false,
+      error: sentence,
+      code: 'VISIT_ALREADY_INVOICED',
+      invoiceNumber: 'INV-2026-00010',
+      httpStatus: 409,
+    } as never)
+    await renderLens([v])
+    const before = vi.mocked(getReceptionWorklist).mock.calls.length
+
+    await user.click(within(rowOf('Arrived Ama')).getByTitle(SEND))
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(sentence))
+    expect(toast.success).not.toHaveBeenCalled()
+    // The list on screen was out of date: it is read again, so the row shows what is true now.
+    await waitFor(() =>
+      expect(vi.mocked(getReceptionWorklist).mock.calls.length).toBeGreaterThan(before)
+    )
+  })
+
+  it('any other failure is shown too, and does not reload the list', async () => {
+    const user = userEvent.setup()
+    vi.mocked(routeVisit).mockResolvedValue({
+      success: false,
+      error: 'Failed to change routing',
+    } as never)
+    await renderLens([visit('Arrived Ama')])
+    const before = vi.mocked(getReceptionWorklist).mock.calls.length
+
+    await user.click(within(rowOf('Arrived Ama')).getByTitle(SEND))
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Failed to change routing'))
+    expect(vi.mocked(getReceptionWorklist).mock.calls.length).toBe(before)
   })
 })

@@ -48,6 +48,8 @@ import { noDb, withRollback } from './_setup'
 const DAY = '2098-08-04'
 const RELOAD_SENTENCE =
   'A payment was recorded while you were filling the report. Reload the figures.'
+/** The item the form's restock line (no inventory id: a draft from the Low Stock card) names. */
+const RESTOCK_ITEM = 'IT Report Gloves'
 
 async function inSandbox<T>(fn: (tx: DB, userId: string) => Promise<T>): Promise<T> {
   return withRollback(async (tx) => {
@@ -62,6 +64,9 @@ async function inSandbox<T>(fn: (tx: DB, userId: string) => Promise<T>): Promise
         roleId: 'admin',
       } as never)
       vi.mocked(checkPermission).mockResolvedValue(true)
+      // The item the form's restock line names (Task 8.21-D1): a restock entry with no inventory id is
+      // resolved by its name, and one that names no item in stock is refused.
+      await tx.insert(items).values({ name: RESTOCK_ITEM, consumable: true, stockQuantity: 10 })
       return await fn(tx, userId)
     } finally {
       sandbox.db = null
@@ -119,7 +124,7 @@ function formPayload(overrides: Record<string, unknown> = {}) {
       {
         inventoryId: null,
         inventoryType: 'inventory',
-        name: 'Gloves',
+        name: RESTOCK_ITEM,
         quantityAdded: 10,
         location: null,
       },

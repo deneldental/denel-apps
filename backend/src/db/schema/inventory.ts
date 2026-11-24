@@ -47,7 +47,10 @@ export const items = pgTable('items', {
   // products.costPrice + inventory.unitCost (same concept).
   price: integer('price').$type<number | null>(),
   costPrice: integer('costPrice').$type<number | null>(),
-  // Retail / pack fields (ex-products; NULL for ex-inventory).
+  // Retail fields (ex-products; NULL for ex-inventory). A retail product is counted in single ITEMS:
+  // stockQuantity is a number of items and costPrice the cost of ONE item. `quantityPerPack` is NOT used for
+  // retail any more (Task 8.21-D1): it is always 1 (the products route stores 1, ignores what a form sends and
+  // answers 1; migration 0247 converted every product that was made with a pack). The column stays.
   sizeValue: integer('sizeValue'),
   sizeUnit: text('sizeUnit'),
   quantityPerPack: integer('quantityPerPack').default(1).notNull(),

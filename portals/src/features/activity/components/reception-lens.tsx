@@ -81,6 +81,9 @@ export function ReceptionLens({ date }: { date: string }) {
     const res = await routeVisit(v.appointmentId, true)
     if (!res.success) {
       toast.error(res.error || 'Failed to route')
+      // The visit turned out to have an invoice (Task 8.21-B, P2-163), so the list on screen was out of date:
+      // read it again, and the row shows what is true now.
+      if (res.code === 'VISIT_ALREADY_INVOICED') void worklistQuery.refetch()
       return
     }
     toast.success('Sent to the doctor for an estimate.')
@@ -173,7 +176,8 @@ export function ReceptionLens({ date }: { date: string }) {
                       >
                         {v.patientName}
                       </Link>
-                      <StatusBadge status={v.status} />
+                      {/* A standalone estimate is not a visit: its status is the word "none" (P2-166). */}
+                      {v.type !== 'estimate' && <StatusBadge status={v.status} />}
                       <EstimateBadge visit={v} />
                       {treatmentBlocked && !isDone && (
                         // "Unpaid estimate", not "Treatment blocked": the treatment gate only logs by
@@ -294,7 +298,10 @@ export function ReceptionLens({ date }: { date: string }) {
                                 View Ledger
                               </Link>
                             </Button>
-                            {!v.requiresEstimate && !isDone && (
+                            {/* Only for a visit with no invoice: one that has an invoice must not go back to
+                                "awaiting estimate" (it would lose View invoice and Collect Payment, and the doctor
+                                could bill it again). A void or written-off invoice is no invoice. */}
+                            {!v.requiresEstimate && !isDone && !hasInvoice && (
                               <Button
                                 variant="ghost"
                                 size="sm"
