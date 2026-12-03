@@ -12,7 +12,7 @@
  * The page is real. The network is a small server of its own (the item's status is kept, changed by the PATCH
  * and read back by the page's refresh); the permissions and the sheets are stubbed.
  */
-import { fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { Route, Routes } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installRadixPolyfills } from './_service-lines-kit'
@@ -34,8 +34,16 @@ vi.mock('@/features/patient-cases/components/add-stage-sheet', () => ({
 vi.mock('@/features/patient-cases/components/case-print-sheet', () => ({
   CasePrintSheet: () => null,
 }))
+// The plan sheet is a stand-in that keeps the props the page hands it, so a test can play what the real sheet does
+// (change one item's status, then tell the page).
+const sheet = vi.hoisted(() => ({
+  props: null as null | { onItemUpdated?: (planId: string) => void },
+}))
 vi.mock('@/features/clinical/components/clinical-treatment-plan-sheet', () => ({
-  ClinicalTreatmentPlanSheet: () => null,
+  ClinicalTreatmentPlanSheet: (props: { onItemUpdated?: (planId: string) => void }) => {
+    sheet.props = props
+    return null
+  },
 }))
 
 import { toast } from 'sonner'
@@ -47,6 +55,8 @@ const QUESTION = 'Is "Root canal" completed?'
 
 /** The "server": the status of the one plan item. */
 let itemStatus = 'pending'
+/** The case carries a plan, so the page draws the plan sheet (a stand-in here). */
+let withPlan = false
 
 function theCase() {
   return {
@@ -68,7 +78,7 @@ function theCase() {
         createdBy: { id: 'u-1', name: 'Nurse One' },
       },
     ],
-    plan: null,
+    plan: withPlan ? { id: 'plan-1', title: 'Plan', status: 'created' } : null,
     planItems: [
       {
         id: 'pi-1',
@@ -117,6 +127,8 @@ const sent = () => vi.mocked(api.patch).mock.calls.filter(([path]) => path === I
 beforeAll(installRadixPolyfills)
 beforeEach(() => {
   itemStatus = 'pending'
+  withPlan = false
+  sheet.props = null
 })
 afterEach(() => vi.resetAllMocks())
 
@@ -297,5 +309,35 @@ describe('Undo to Scheduled goes through the payment gate like any other move to
       overrideReason: 'Patient is in pain; deposit tomorrow',
     })
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Reopened'))
+  })
+})
+
+describe('An item changed in the plan sheet is known to the page (found live, Task 8.22)', () => {
+  it('Undo after Yes puts back the status the SHEET gave the item, not the one the page loaded', async () => {
+    withPlan = true
+    serve()
+    await openPage()
+    // The doctor opens View Plan and sets the procedure to Scheduled: the sheet saves it and tells the page.
+    itemStatus = 'scheduled'
+    await act(async () => {
+      await sheet.props?.onItemUpdated?.('plan-1')
+    })
+
+    fireEvent.click(button('Yes'))
+    await waitFor(() => expect(itemStatus).toBe('completed'))
+    await waitFor(() => expect(button('Undo')).toBeEnabled())
+    fireEvent.click(button('Undo'))
+
+    await waitFor(() => expect(sent()).toHaveLength(2))
+    expect(sent()[1][1]).toEqual({ status: 'scheduled' })
+    expect(itemStatus).toBe('scheduled')
+  })
+
+  it('the page hands the sheet the callback that makes it read the item again', async () => {
+    withPlan = true
+    serve()
+    await openPage()
+
+    expect(typeof sheet.props?.onItemUpdated).toBe('function')
   })
 })

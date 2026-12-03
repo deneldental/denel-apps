@@ -147,6 +147,12 @@ interface Props {
   open: boolean
   onOpenChange: (open: boolean) => void
   onPlanUpdated?: (planId: string, newStatus: string) => void
+  /**
+   * One procedure's status was saved here. The page that opened the sheet holds its own copy of the plan's
+   * items (the case page's "Is X completed?" question remembers the status an item had before a Yes, to put it
+   * back on Undo), so it reads them again; without this it kept the status it loaded (found live, Task 8.22).
+   */
+  onItemUpdated?: (planId: string) => void
 }
 
 export function ClinicalTreatmentPlanSheet({
@@ -155,6 +161,7 @@ export function ClinicalTreatmentPlanSheet({
   open,
   onOpenChange,
   onPlanUpdated,
+  onItemUpdated,
 }: Props) {
   const { toothLabel } = useToothNotation()
   const [plan, setPlan] = useState<FullPlan | null>(null)
@@ -264,6 +271,7 @@ export function ClinicalTreatmentPlanSheet({
             'The status was saved, but the plan could not be refreshed. Reopen it to see the latest figures.'
           )
         }
+        onItemUpdated?.(planId)
       } else {
         // Scheduled and completed can come back 402 from the payment gate: an administrator is offered the
         // audited override (once); anyone else gets the server's reason, which names the outstanding balance.

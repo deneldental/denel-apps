@@ -86,13 +86,14 @@ beforeEach(() => {
 })
 afterEach(() => vi.resetAllMocks())
 
-function mount() {
+function mount(extra: { onItemUpdated?: (planId: string) => void } = {}) {
   renderWithRouter(
     <ClinicalTreatmentPlanSheet
       planId="plan-1"
       patient={{ id: 'pat-1', name: 'Yaw Amponsah', patientId: '#P0001' }}
       open
       onOpenChange={vi.fn()}
+      {...extra}
     />
   )
 }
@@ -302,5 +303,32 @@ describe('the treatment payment gate', () => {
     await idle()
     // Two refusals, and the second one was not offered an override again.
     expect(api.patch).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('a changed procedure is announced to the page that opened the sheet (found live, Task 8.22)', () => {
+  it('tells the page once, after the status is saved', async () => {
+    const onItemUpdated = vi.fn()
+    mount({ onItemUpdated })
+
+    await chooseStatus('Filling', 'Scheduled')
+    await idle()
+
+    expect(vi.mocked(api.patch)).toHaveBeenCalledWith('/api/treatment-plans/items/item-1', {
+      status: 'scheduled',
+    })
+    expect(onItemUpdated).toHaveBeenCalledTimes(1)
+    expect(onItemUpdated).toHaveBeenCalledWith('plan-1')
+  })
+
+  it('says nothing when the change was refused', async () => {
+    vi.mocked(api.patch).mockResolvedValue(GATE_BLOCK as never)
+    const onItemUpdated = vi.fn()
+    mount({ onItemUpdated })
+
+    await chooseStatus('Filling', 'Scheduled')
+    await idle()
+
+    expect(onItemUpdated).not.toHaveBeenCalled()
   })
 })

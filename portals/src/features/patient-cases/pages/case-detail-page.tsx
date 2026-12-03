@@ -1010,6 +1010,7 @@ export default function CaseDetailPage() {
           open={planSheetOpen}
           onOpenChange={setPlanSheetOpen}
           onPlanUpdated={refreshVisitDetails}
+          onItemUpdated={refreshVisitDetails}
         />
       )}
 
