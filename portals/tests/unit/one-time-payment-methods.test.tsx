@@ -322,7 +322,11 @@ describe('recording a split', () => {
     fireEvent.click(addMethodButton())
     typeAmount(1, '100')
     typeAmount(2, '30')
-    fireEvent.click(recordButton())
+    // Task 8.22-G (G-2): the button waits for the methods to add up, so it is greyed here. The refusal
+    // stays as the second line of defence: a browser does not submit a form whose button is greyed, so only
+    // a programmatic submit (as here) reaches it.
+    expect(recordButton()).toBeDisabled()
+    fireEvent.submit(recordButton().closest('form') as HTMLFormElement)
 
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(
@@ -338,7 +342,9 @@ describe('recording a split', () => {
     fireEvent.click(addMethodButton())
     typeAmount(1, '100')
     typeAmount(2, '60')
-    fireEvent.click(recordButton())
+    // Greyed while the methods run over (Task 8.22-G, G-2); the refusal is reached by submitting the form.
+    expect(recordButton()).toBeDisabled()
+    fireEvent.submit(recordButton().closest('form') as HTMLFormElement)
 
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(

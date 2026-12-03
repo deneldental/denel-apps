@@ -4,6 +4,7 @@ import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { getModuleForPath, isPortalPathAllowed, PORTAL_HOME } from '@/app/route-access'
+import { clearAlertedAppointments } from '@/features/appointments/alerted-appointments'
 import { AppointmentAlertMonitor } from '@/features/appointments/components/appointment-alert-monitor'
 import { NO_PORTAL_ACCESS_MESSAGE } from '@/features/auth/portal-access'
 import { DashboardShell } from '@/features/dashboard/components/dashboard-shell'
@@ -108,6 +109,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     await authClient.signOut().catch(() => {})
     // This navigates instead of reloading, so today's sales draft would be the next person's too.
     clearTodaySalesCart()
+    // So would the bell alerts that rang in this tab: the next person hears the visits inside their window.
+    clearAlertedAppointments()
     // The cache would carry what this person read (an archived record an administrator had open) to
     // whoever signs in on the tab next.
     queryClient.clear()

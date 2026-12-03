@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { format } from 'date-fns'
 import {
   Archive,
@@ -15,6 +16,7 @@ import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { ArchiveConfirmationDialog } from '@/features/patients/components/archive-confirmation-dialog'
 import { ArchivedTab } from '@/features/patients/components/archived-tab'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import type {
   CompletedPayment,
   CompletedPaymentAllocation,
@@ -60,6 +62,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/shared/components/ui/tabs'
 import { TooltipProvider } from '@/shared/components/ui/tooltip'
 import { formatCurrency, formatCurrencyCompact } from '@/shared/utils/currency'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
@@ -73,6 +76,7 @@ interface Props {
 }
 
 export function PatientLedgerTab({ patientId, isAdmin = false, onLedgerChange }: Props) {
+  const queryClient = useQueryClient()
   const [walletModalOpen, setWalletModalOpen] = useState(false)
   const [walletTopUpOpen, setWalletTopUpOpen] = useState(false)
   const [outstandingModalOpen, setOutstandingModalOpen] = useState(false)
@@ -93,10 +97,10 @@ export function PatientLedgerTab({ patientId, isAdmin = false, onLedgerChange }:
   const loading = ledgerQuery.isLoading
   const error = ledgerQuery.isError ? ledgerQuery.error.message : null
 
-  // Refresh ledger after any payment / credit action.
-  const refreshLedger = async () => {
-    await ledgerQuery.refetch()
-  }
+  // Refresh after any payment / credit / invoice action: the ledger this tab reads and everything else that
+  // draws the patient's money (the side pin's summary, the plan lists: `patientMoneyKeys`). The ledger is
+  // refetched here, and the promise settles once it has, as the dialogs that await it expect.
+  const refreshLedger = () => invalidatePatientMoney(queryClient, patientId)
 
   useEffect(() => {
     if (ledger) onLedgerChange?.(ledger)
@@ -116,7 +120,10 @@ export function PatientLedgerTab({ patientId, isAdmin = false, onLedgerChange }:
 
   function loadPlans(force = false) {
     if (force) {
-      void plansQuery.refetch()
+      // A plan that was paused, cancelled, archived, deleted or paid moves more than the plan list: the
+      // Outstanding card and the side pin's Payment Plans card follow it (P2-206). The plan lists are
+      // among the keys, so this list refetches too.
+      void refreshLedger()
     } else {
       setPlansTabOpened(true)
     }
@@ -519,9 +526,9 @@ function OutstandingModal({
                   <TableCell>
                     <Badge
                       variant="outline"
-                      className={`text-[10px] h-4 px-1.5 capitalize ${STATUS_CLASS[inv.status] ?? ''}`}
+                      className={`text-[10px] h-4 px-1.5 ${STATUS_CLASS[inv.status] ?? ''}`}
                     >
-                      {inv.status.replace('_', ' ')}
+                      {invoiceStatusLabel(inv.status)}
                     </Badge>
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground">
@@ -621,9 +628,9 @@ function InvoicesTab({
                 <TableCell>
                   <Badge
                     variant="outline"
-                    className={`text-[10px] h-4 px-1.5 capitalize ${STATUS_CLASS[inv.status] ?? ''}`}
+                    className={`text-[10px] h-4 px-1.5 ${STATUS_CLASS[inv.status] ?? ''}`}
                   >
-                    {inv.status.replace('_', ' ')}
+                    {invoiceStatusLabel(inv.status)}
                   </Badge>
                 </TableCell>
                 <TableCell className="text-xs text-muted-foreground">
@@ -688,6 +695,8 @@ function InvoicesTab({
           invoiceId={viewing.id}
           autoPrint={viewing.autoPrint}
           patientName={patientName}
+          // A void or a credit note moves what the patient owes: refresh the ledger, the side pin and the plans.
+          onActioned={() => void onRefresh()}
         />
       )}
 

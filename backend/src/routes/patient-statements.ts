@@ -29,6 +29,7 @@ import { loadPaymentMethodLabels } from '../lib/channel-accounts'
 import { getWalletBalance } from '../lib/ledger-service'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { OUTSTANDING_INVOICE_STATUSES } from '../lib/outstanding-invoice-statuses'
 import { renderHtmlToPdf } from '../lib/pdf-render'
 import { checkPermission, getCurrentUser, isAdmin } from '../lib/rbac'
 import { renderStatementHtml } from '../lib/statement-html'
@@ -297,10 +298,9 @@ export async function buildLedgerEntries(
   // Authoritative amount due — Σ remaining balance of outstanding invoices,
   // clamped ≥ 0 per invoice (mirrors GET /:patientId/ledger). Independent of the
   // statement window: it's the balance owed *now*.
-  const OUTSTANDING_STATUSES = ['issued', 'partially_paid', 'pending', 'partial', 'overdue']
   const amountDue = Money.sum(
     patientInvoices
-      .filter((inv) => !inv.archived && OUTSTANDING_STATUSES.includes(inv.status))
+      .filter((inv) => !inv.archived && OUTSTANDING_INVOICE_STATUSES.includes(inv.status))
       .map((inv) => Math.max(0, num(inv.balance)))
   ).toDbValue()
 

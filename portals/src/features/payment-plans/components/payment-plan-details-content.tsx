@@ -27,6 +27,7 @@ import {
   TableRow,
 } from '@/shared/components/ui/table'
 import { formatCurrency } from '@/shared/utils/currency'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
 
 interface PaymentPlanDetailsContentProps {
   plan: PaymentPlanDetail
@@ -177,8 +178,8 @@ export function PaymentPlanDetailsContent({ plan }: PaymentPlanDetailsContentPro
                 <p className="text-sm font-medium text-muted-foreground">Master Invoice</p>
                 <p>
                   {plan.invoice.invoiceNumber}{' '}
-                  <span className="text-sm capitalize text-muted-foreground">
-                    ({plan.invoice.status.replace(/_/g, ' ')})
+                  <span className="text-sm text-muted-foreground">
+                    ({invoiceStatusLabel(plan.invoice.status)})
                   </span>
                 </p>
               </div>

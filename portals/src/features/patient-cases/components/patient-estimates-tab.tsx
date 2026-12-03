@@ -1,17 +1,16 @@
 import { format } from 'date-fns'
 import { AlertTriangle, Loader2, Plus } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { toast } from 'sonner'
 import { CreateEstimateSheet } from '@/features/activity/components/create-estimate-sheet'
 import { api } from '@/lib/api-client'
 import { cn } from '@/lib/utils'
 import { Button } from '@/shared/components/ui/button'
 import { usePermissions } from '@/shared/hooks/use-permissions'
 import { formatCurrency } from '@/shared/utils/currency'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
 
 interface Props {
   patientId: string
-  canEdit?: boolean
 }
 
 /** One row of `GET /api/estimates/patient/:id` — the clinical list, no payment figures. */
@@ -27,21 +26,36 @@ type EstimateRow = {
   createdAt: string | null
 }
 
-export function PatientEstimatesTab({ patientId, canEdit = false }: Props) {
+/** How the server writes an X-ray charge's description: "X-ray: <the service's name>" (`xray-charge-service.ts`). */
+const XRAY_CHARGE_DESCRIPTION = /^x-ray:\s*(.*)$/i
+
+/**
+ * What a row is called (Task 8.22-F, P2-228). The list holds every one-time invoice of the patient, so "Estimate" is
+ * not the name of all of them: a draft is an estimate (it has not been issued, which is what makes it one); the X-ray
+ * charge is the invoice with the description "X-ray: <name>"; any other invoice that was issued is an invoice (the
+ * consultation fee paid at check-in, a visit billed directly). An invoice with words of its own keeps them. A
+ * doctor's estimate that reception has since confirmed is an invoice by then and reads so: the list carries no field
+ * that says it began as an estimate.
+ */
+function rowTitle(est: EstimateRow): string {
+  const description = est.description?.trim() ?? ''
+  const xray = XRAY_CHARGE_DESCRIPTION.exec(description)
+  if (xray) return xray[1].trim() ? `X-ray charge: ${xray[1].trim()}` : 'X-ray charge'
+  if (description) return description
+  return `${est.status === 'draft' ? 'Estimate' : 'Invoice'} ${est.invoiceNumber}`
+}
+
+export function PatientEstimatesTab({ patientId }: Props) {
   const { hasPermission } = usePermissions()
-  // The estimate permissions, not clinical:manage / patients:manage, which have
-  // nothing to do with estimates and left a doctor with neither button.
+  // The estimate permission, not clinical:manage / patients:manage, which have
+  // nothing to do with estimates and left a doctor without the button.
   const canCreate = hasPermission('estimates', 'create')
-  const canSend = canEdit && hasPermission('estimates', 'update')
 
   const [estimates, setEstimates] = useState<EstimateRow[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [showCreate, setShowCreate] = useState(false)
   const [patientName, setPatientName] = useState<string>('Patient')
-
-  // Sending-to-reception state
-  const [sendingId, setSendingId] = useState<string | null>(null)
 
   const loadEstimates = useCallback(async () => {
     setLoading(true)
@@ -70,19 +84,6 @@ export function PatientEstimatesTab({ patientId, canEdit = false }: Props) {
   useEffect(() => {
     loadEstimates()
   }, [loadEstimates])
-
-  const handleSendToReception = async (invoiceId: string) => {
-    setSendingId(invoiceId)
-    const res = await api.post(`/api/invoices/${invoiceId}/send-to-reception`, {})
-    setSendingId(null)
-
-    if (res.success) {
-      toast.success('Sent to reception. They can confirm it from the Activity page.')
-      loadEstimates()
-    } else {
-      toast.error(res.error || 'Failed to send to reception.')
-    }
-  }
 
   return (
     <div className="space-y-4 pt-4">
@@ -128,7 +129,6 @@ export function PatientEstimatesTab({ patientId, canEdit = false }: Props) {
                 </th>
                 <th className="px-4 py-3 text-left font-medium text-muted-foreground">Status</th>
                 <th className="px-4 py-3 text-right font-medium text-muted-foreground">Amount</th>
-                <th className="px-4 py-3 text-right font-medium text-muted-foreground">Action</th>
               </tr>
             </thead>
             <tbody>
@@ -140,7 +140,7 @@ export function PatientEstimatesTab({ patientId, canEdit = false }: Props) {
                   <td className="px-4 py-3 font-mono text-xs">{est.invoiceNumber}</td>
                   <td className="px-4 py-3">
                     {/* An estimate has no title of its own: its number names it, as in the doctor's list. */}
-                    <p>{est.description?.trim() || `Estimate ${est.invoiceNumber}`}</p>
+                    <p>{rowTitle(est)}</p>
                     {est.note?.trim() ? (
                       <p className="mt-0.5 text-xs text-muted-foreground">{est.note.trim()}</p>
                     ) : null}
@@ -148,7 +148,7 @@ export function PatientEstimatesTab({ patientId, canEdit = false }: Props) {
                   <td className="px-4 py-3">
                     <span
                       className={cn(
-                        'capitalize text-xs font-medium px-2 py-0.5 rounded-full border',
+                        'text-xs font-medium px-2 py-0.5 rounded-full border',
                         est.status === 'draft' &&
                           'bg-slate-100 text-foreground border-border dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
                         est.status === 'pending' &&
@@ -163,27 +163,15 @@ export function PatientEstimatesTab({ patientId, canEdit = false }: Props) {
                           'bg-blue-100 text-blue-700 border-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-800'
                       )}
                     >
-                      {est.status.replace('_', ' ')}
+                      {/* Only what is true of EVERY draft: it has not been confirmed. Whether it ever reached
+                          reception is not in this list (a draft of a cancelled visit is on no list). */}
+                      {est.status === 'draft'
+                        ? 'Not yet confirmed'
+                        : invoiceStatusLabel(est.status)}
                     </span>
                   </td>
                   <td className="px-4 py-3 text-right font-semibold">
                     {formatCurrency(est.total ?? 0)}
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    {est.status === 'draft' && canSend && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleSendToReception(est.id)}
-                        disabled={sendingId === est.id}
-                      >
-                        {sendingId === est.id ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          'Send to reception'
-                        )}
-                      </Button>
-                    )}
                   </td>
                 </tr>
               ))}

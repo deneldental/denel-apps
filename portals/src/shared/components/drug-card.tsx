@@ -7,6 +7,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/shared/components/ui/tooltip'
+import { durationText } from '@/shared/utils/prescription-print'
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -65,6 +66,8 @@ export function DrugCard({ drug, className }: { drug: Drug; className?: string }
   const frequencies = frequenciesQuery.data ?? []
 
   const meaning = drug.frequency ? findMeaning(drug.frequency, frequencies) : null
+  // "5" is "5 days" and "1" is "1 day"; words the doctor wrote stay as written (the paper's own rule, Task 8.22-F).
+  const duration = durationText(drug.duration)
 
   return (
     <div
@@ -97,11 +100,7 @@ export function DrugCard({ drug, className }: { drug: Drug; className?: string }
           ) : (
             <Chip label="Frequency">{drug.frequency}</Chip>
           ))}
-        {drug.duration && (
-          <Chip label="Duration">
-            {drug.duration} {Number.isFinite(Number(drug.duration)) ? 'days' : ''}
-          </Chip>
-        )}
+        {duration && <Chip label="Duration">{duration}</Chip>}
         {typeof drug.quantity === 'number' && drug.quantity > 0 && (
           <Chip label="Qty">{drug.quantity}</Chip>
         )}

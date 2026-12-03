@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import { clearAlertedAppointments } from '@/features/appointments/alerted-appointments'
 import { AuthLayout } from '@/features/auth/components/auth-layout'
 import { clearTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
 import { Button } from '@/shared/components/ui/button'
@@ -33,6 +34,8 @@ export default function LoginPage() {
         queryClient.clear()
         // Today's sales draft is per browser too: the one the last person left is not this person's.
         clearTodaySalesCart()
+        // The bell alerts that rang in this tab are kept for the tab: a new sign-in hears them afresh.
+        clearAlertedAppointments()
         navigate(result.redirectPath)
       } else {
         setError('Sign-in failed. Please try again.')

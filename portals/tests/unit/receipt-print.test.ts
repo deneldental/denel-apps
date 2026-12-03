@@ -244,6 +244,25 @@ describe('text people typed', () => {
     expect(html).toContain('&lt;img src=x')
   })
 
+  // Task 8.22-E fix round 1 (M-5). The Reference row (E-6) prints the invoice number(s) the payment settled, else
+  // its own payment number(s). Those are system-made, so nothing typed reaches them today, but the row is written
+  // as text like every other value of the document: a number that ever carries markup is shown, never run. The
+  // fixtures below put the hostile text nowhere else, so the escaped value can only be the Reference row's.
+  it('is printed as text in the Reference row, whether it is an invoice number or a payment number', () => {
+    const escaped = '<span class="value">&lt;img src=x onerror=alert(1)&gt;</span>'
+    const documents = {
+      'an invoice number': printed({ invoiceNumbers: [hostile] }),
+      'the payment numbers': printed({ invoiceNumbers: [], paymentNumbers: [hostile] }),
+      'the payment’s own number': printed({ paymentNumber: hostile }),
+    }
+
+    for (const [what, html] of Object.entries(documents)) {
+      expect(html, what).toContain('<span class="label">Reference:</span>')
+      expect(html, what).toContain(escaped)
+      expect(html, what).not.toContain('<img src=x')
+    }
+  })
+
   it('still prints names that merely contain an ampersand or an apostrophe, readably', () => {
     const html = printed({ patientName: "Kofi O'Brien & Sons" })
     expect(html).toContain('Kofi O&#39;Brien &amp; Sons')

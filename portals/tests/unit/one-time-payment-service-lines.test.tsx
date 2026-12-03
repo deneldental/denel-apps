@@ -292,7 +292,7 @@ describe('what the sheet refuses to record', () => {
     expect(await screen.findByText('No services added yet.')).toBeInTheDocument()
     expect(recordButton()).toBeDisabled()
 
-    // A form can still be submitted from the keyboard.
+    // A programmatic submit still reaches the refusal (a browser does not submit a form whose button is greyed).
     fireEvent.submit(formOfSheet())
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Please add at least one service'))
     expect(createPayment).not.toHaveBeenCalled()
@@ -640,7 +640,10 @@ describe('tax is part of what the sheet takes (Task 8.1)', () => {
     // The price before tax is 100.00; the invoice is 115.00.
     fireEvent.change(amountBox(1), { target: { value: '60' } })
     fireEvent.change(amountBox(2), { target: { value: '40' } })
-    await record()
+    // Task 8.22-G (G-2): the button waits for the methods to add up to the total WITH tax, so it is greyed
+    // here; the refusal stays as the second line of defence and is reached by submitting the form.
+    expect(recordButton()).toBeDisabled()
+    fireEvent.submit(recordButton().closest('form') as HTMLFormElement)
 
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(

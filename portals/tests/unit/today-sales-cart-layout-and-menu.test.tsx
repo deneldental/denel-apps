@@ -230,11 +230,22 @@ describe('the name menu — Sign out', () => {
     }) => {
       options.fetchOptions?.onError?.(new Error('network'))
     }) as never)
+    // The menu reports a failed sign-out to the console: the deliberate failure is asserted, not printed.
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
 
-    await pressSignOut()
+    try {
+      await pressSignOut()
 
-    await waitFor(() => expect(signOut).toHaveBeenCalledTimes(1))
-    expect(localStorage.getItem(KEY)).not.toBeNull()
-    expect(todaySalesCart.getSnapshot().items).toHaveLength(1)
+      await waitFor(() => expect(signOut).toHaveBeenCalledTimes(1))
+      expect(consoleError).toHaveBeenCalledTimes(1)
+      expect(consoleError).toHaveBeenCalledWith(
+        'Sign-out error:',
+        expect.objectContaining({ message: 'network' })
+      )
+      expect(localStorage.getItem(KEY)).not.toBeNull()
+      expect(todaySalesCart.getSnapshot().items).toHaveLength(1)
+    } finally {
+      consoleError.mockRestore()
+    }
   })
 })

@@ -8,6 +8,7 @@ import {
   ReceiptViewDialog,
 } from '@/features/payments/components/receipt-view-dialog'
 import { ReversePaymentDialog } from '@/features/payments/components/reverse-payment-dialog'
+import { isOutgoingPayment, isRefundPayment } from '@/features/payments/payment-kind'
 import { getPaymentPlanByPatientId } from '@/lib/actions/payment-plans'
 import { deletePayment, getPaymentsByPatientId } from '@/lib/actions/payments'
 import { useBranding } from '@/lib/branding-context'
@@ -431,9 +432,56 @@ function PaymentActions({ payment, onReload }: { payment: Payment; onReload: () 
         paymentId={payment.id}
         paymentLabel={payment.paymentNumber}
         amount={payment.amount}
+        patientId={payment.patientId}
         onReversed={onReload}
       />
     </>
+  )
+}
+
+/**
+ * Money that left the till (a refund to a patient, a supplier bill that was paid, a specialist's payout) carries
+ * a minus sign and is red, the way the patient's Transactions list marks a refund (P2-212). A payment received
+ * is plain, as it was.
+ */
+function PaymentAmount({ payment }: { payment: Payment }) {
+  if (isOutgoingPayment(payment)) {
+    return (
+      <div className="font-medium text-red-500">{`−${formatCurrency(Math.abs(payment.amount))}`}</div>
+    )
+  }
+  return <div className="font-medium">{formatCurrency(payment.amount)}</div>
+}
+
+/**
+ * The row's status. A refund, money paid back to a PATIENT, reads "Refund" (what the row is tells more than
+ * "posted"); a refund in any other state keeps that state beside the word. A supplier payment or a
+ * specialist's payout is outgoing money too but no refund, so it keeps the status words it had.
+ */
+function PaymentStatus({ payment }: { payment: Payment }) {
+  const status = payment.status
+  const badge = (
+    <Badge
+      variant={
+        status === 'completed'
+          ? 'success'
+          : status === 'pending'
+            ? 'warning'
+            : status === 'failed'
+              ? 'destructive'
+              : 'outline'
+      }
+    >
+      {status}
+    </Badge>
+  )
+  if (!isRefundPayment(payment)) return badge
+  const settled = status === 'posted' || status === 'completed'
+  return (
+    <div className="flex items-center gap-1">
+      <Badge variant="outline">Refund</Badge>
+      {!settled && badge}
+    </div>
   )
 }
 
@@ -456,10 +504,7 @@ export const getOneTimePaymentColumns = (onReload: () => void): ColumnDef<Paymen
   {
     accessorKey: 'amount',
     header: ({ column }) => <DataTableColumnHeader column={column} title="Amount" />,
-    cell: ({ row }) => {
-      const amount = row.getValue('amount') as number
-      return <div className="font-medium">{formatCurrency(amount)}</div>
-    },
+    cell: ({ row }) => <PaymentAmount payment={row.original} />,
   },
   {
     accessorKey: 'method',
@@ -472,24 +517,7 @@ export const getOneTimePaymentColumns = (onReload: () => void): ColumnDef<Paymen
   {
     accessorKey: 'status',
     header: ({ column }) => <DataTableColumnHeader column={column} title="Status" />,
-    cell: ({ row }) => {
-      const status = row.getValue('status') as string
-      return (
-        <Badge
-          variant={
-            status === 'completed'
-              ? 'success'
-              : status === 'pending'
-                ? 'warning'
-                : status === 'failed'
-                  ? 'destructive'
-                  : 'outline'
-          }
-        >
-          {status}
-        </Badge>
-      )
-    },
+    cell: ({ row }) => <PaymentStatus payment={row.original} />,
   },
   {
     accessorKey: 'description',
@@ -557,10 +585,7 @@ export const getPlanPaymentColumns = (onReload: () => void): ColumnDef<Payment>[
   {
     accessorKey: 'amount',
     header: ({ column }) => <DataTableColumnHeader column={column} title="Amount" />,
-    cell: ({ row }) => {
-      const amount = row.getValue('amount') as number
-      return <div className="font-medium">{formatCurrency(amount)}</div>
-    },
+    cell: ({ row }) => <PaymentAmount payment={row.original} />,
   },
   {
     accessorKey: 'method',
@@ -573,24 +598,7 @@ export const getPlanPaymentColumns = (onReload: () => void): ColumnDef<Payment>[
   {
     accessorKey: 'status',
     header: ({ column }) => <DataTableColumnHeader column={column} title="Status" />,
-    cell: ({ row }) => {
-      const status = row.getValue('status') as string
-      return (
-        <Badge
-          variant={
-            status === 'completed'
-              ? 'success'
-              : status === 'pending'
-                ? 'warning'
-                : status === 'failed'
-                  ? 'destructive'
-                  : 'outline'
-          }
-        >
-          {status}
-        </Badge>
-      )
-    },
+    cell: ({ row }) => <PaymentStatus payment={row.original} />,
   },
   {
     accessorKey: 'description',

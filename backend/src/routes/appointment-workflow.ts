@@ -42,7 +42,7 @@ import { clinicNameForSms, renderSms, resolveSmsTemplate } from '../lib/sms-temp
 import type { HonoEnv } from '../lib/types'
 import { isPastAppointmentDate } from '../lib/validate-date'
 import { visitInvoiceLineSchema, visitPaidTotalOf } from '../lib/visit-invoice'
-import { noteAuthor, visitNoteLine } from '../lib/visit-note'
+import { appendVisitNote, noteAuthor, visitNoteLine } from '../lib/visit-note'
 
 const appointmentWorkflowApp = new Hono<HonoEnv>()
 
@@ -188,7 +188,7 @@ appointmentWorkflowApp.patch('/:id/transition', async (c) => {
           by: noteAuthor(user.name),
           at: now,
         })
-        updates.notes = current.notes ? `${current.notes}\n${line}` : line
+        updates.notes = appendVisitNote(current.notes, line)
       }
 
       const [updated] = await rawTx

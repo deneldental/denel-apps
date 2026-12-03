@@ -1,6 +1,7 @@
 import type { WorklistVisit } from '@/lib/actions/worklist'
 import { Badge } from '@/shared/components/ui/badge'
 import { formatCurrency } from '@/shared/utils/currency'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
 
 /** Integer CENTS in — every money value in this feature is a cent count. */
 export const ghs = (cents: number) => formatCurrency(cents)
@@ -62,20 +63,37 @@ export function VisitFrequencyLine({
   return <p className={className ?? 'text-xs text-muted-foreground'}>{`Visits: ${label}`}</p>
 }
 
-/**
- * An invoice that is no longer anyone's to collect on: the server never chooses one as a visit's
- * invoice (the day's list ranks them out), and a screen must not offer to collect on one if it ever
- * arrives.
- */
-export const isClosedInvoiceStatus = (status: string | null | undefined) =>
-  status === 'void' || status === 'written_off'
+// An invoice that is no longer anyone's to collect on. It lives beside the status words now
+// (`shared/utils/invoice-status.ts`, so the finance page does not import this component module); this
+// re-export keeps every import from here working.
+export { isClosedInvoiceStatus } from '@/shared/utils/invoice-status'
 
-/** The estimate-routing state of a visit (only for requires-estimate visits). */
-export function EstimateBadge({ visit }: { visit: WorklistVisit }) {
+/**
+ * What "paid" says on the doctor's list. The row carries ONE invoice, the one the visit shows (the doctor's estimate,
+ * for a visit that went through him), and nothing about the visit's others, so a bare "Paid" read as "everything is
+ * settled" while a separate X-ray invoice could still be open (Task 8.22-F, P2-228). On his list the word names the
+ * invoice it covers: "Estimate paid", or "Invoice paid" for a visit billed directly, that never had an estimate.
+ */
+function paidWord(visit: WorklistVisit, doctorView: boolean): string {
+  if (!doctorView) return 'Paid'
+  return visit.requiresEstimate ? 'Estimate paid' : 'Invoice paid'
+}
+
+/**
+ * The estimate-routing state of a visit (only for requires-estimate visits). `doctorView` is the doctor's day list,
+ * where "paid" names the invoice it covers; reception's list keeps its own wording, "Paid".
+ */
+export function EstimateBadge({
+  visit,
+  doctorView = false,
+}: {
+  visit: WorklistVisit
+  doctorView?: boolean
+}) {
   if (visit.estimateInvoiceStatus === 'paid') {
     return (
       <Badge className="bg-emerald-100 text-emerald-800 hover:bg-emerald-100 text-[10px]">
-        Paid
+        {paidWord(visit, doctorView)}
       </Badge>
     )
   }
@@ -87,7 +105,7 @@ export function EstimateBadge({ visit }: { visit: WorklistVisit }) {
   ) {
     return (
       <Badge className="bg-teal-100 text-teal-800 hover:bg-teal-100 text-[10px]">
-        Partially Paid
+        {invoiceStatusLabel('partially_paid')}
       </Badge>
     )
   }

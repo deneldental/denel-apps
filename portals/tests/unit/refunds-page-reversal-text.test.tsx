@@ -2,7 +2,8 @@
  * Follow-up M-13 (final review 2, R7-4) — what the Refunds & Reversals page says about reversing a payment.
  *
  * The "Payment reversals" tab used to say a reversal "rolls back the invoice balance(s) it settled and any
- * wallet credit it created". That is true of a payment that LEFT credit (an overpayment's), and not of one
+ * wallet credit it created" (and, until Task 8.22-E-4, that it "posts a reversing journal entry": it now says
+ * that the invoice goes back to what the patient still owes). That is true of a payment that LEFT credit (an overpayment's), and not of one
  * that SPENT credit: since fix M-2 reversing a payment made from the patient's credit GIVES THAT CREDIT BACK.
  * The tab now says both. The page is real; the network is stubbed.
  */
@@ -41,10 +42,15 @@ describe('the Payment reversals tab', () => {
       /A payment made from the patient.s credit gives that credit back/i
     )
     expect(text).toHaveTextContent(/any other payment also takes back the credit it created/i)
-    // It still says what it always said about the entry, the invoice and the status.
-    expect(text).toHaveTextContent(/reversing journal entry/i)
-    expect(text).toHaveTextContent(/invoice balance\(s\) it settled/i)
+    // It still says what a reversal does to the invoice and the status, in plain words: the receptionist
+    // reads this tab, and "journal entry" is an accountant's word (Task 8.22-E-4, P2-222). The invoice
+    // sentence is conditional (fix round 1, M-9): a payment that paid no invoice names none.
+    expect(text).toHaveTextContent(
+      /if it paid an invoice, the invoice goes back to what the patient still owes/i
+    )
+    expect(text).not.toHaveTextContent(/the invoice it paid goes back/i)
     expect(text).toHaveTextContent(/reversed/)
+    expect(text).not.toHaveTextContent(/journal/i)
     expect(text).not.toHaveTextContent(/and any wallet credit it created/i)
   })
 })

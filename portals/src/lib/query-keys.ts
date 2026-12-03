@@ -31,6 +31,8 @@ export const queryKeys = {
     detail: (id: string) => ['patients', id] as const,
     timeline: (id: string) => ['patients', id, 'timeline'] as const,
     balance: (id: string) => ['patients', id, 'balance'] as const,
+    /** `GET /api/patients/:id/summary`: the patient page's side pin (Outstanding Balance and Payment Plans). */
+    summary: (id: string) => ['patients', id, 'summary'] as const,
     tags: (id: string) => ['patients', id, 'tags'] as const,
     /** Archived invoices + payment plans, combined (archived-tab.tsx). */
     archived: (id: string) => ['patients', id, 'archived'] as const,

@@ -122,3 +122,80 @@ describe('GET /api/doctors — a specialist is listed with one "Dr."', () => {
     ])
   })
 })
+
+// Task 8.22-F (P2-235): the roster put "Dr." in front of a specialist whose name already starts with another
+// honorific ("Mr Dan" was listed as "Dr. Mr Dan", and so was the Add X-ray sheet's "Taken by"). It asks the one
+// rule, `withDoctorTitle`, which keeps an honorific as it was typed.
+describe('GET /api/doctors — a specialist who already has an honorific keeps it', () => {
+  it('"Mr Dan" and "Prof. Kofi" are listed as typed, and a plain name is titled', async () => {
+    mockGetCurrentUser.mockResolvedValue(staff)
+    mockCheckPermission.mockResolvedValue(true)
+    vi.mocked(getDb).mockReturnValue({
+      query: {
+        specialists: {
+          findMany: vi.fn().mockResolvedValue([
+            { id: 's1', name: 'Mr Dan', user: null },
+            { id: 's2', name: 'Prof. Kofi', user: null },
+            { id: 's3', name: 'Mrs Ama', user: { id: 'u3', email: 'a@x.test' } },
+            { id: 's4', name: 'Dan', user: null },
+          ]),
+        },
+        doctors: {
+          findMany: vi
+            .fn()
+            .mockResolvedValue(
+              ['s1', 's2', 's3', 's4'].map((id) => ({ id: `d-${id}`, specialistId: id }))
+            ),
+        },
+      },
+    } as never)
+
+    const res = await makeApp().request('/api/doctors')
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { data: Array<{ user: { name: string } }> }
+    expect(body.data.map((row) => row.user.name)).toEqual([
+      'Mr Dan',
+      'Prof. Kofi',
+      'Mrs Ama',
+      'Dr. Dan',
+    ])
+  })
+})
+
+// `GET /api/doctors/me` kept a copy of the rule of its own (`!/^Dr\.? /.test(name)`): case-sensitive, so "DR. kofi"
+// became "Dr. DR. kofi", and it knew no other honorific. It asks `withDoctorTitle` too.
+describe('GET /api/doctors/me — the calling specialist’s name carries one title', () => {
+  async function nameOf(specialistName: string | null) {
+    mockGetCurrentUser.mockResolvedValue(staff)
+    vi.mocked(getDb).mockReturnValue({
+      query: {
+        doctors: {
+          // No doctors row of his own (userId), then the one a specialist is linked through.
+          findFirst: vi
+            .fn()
+            .mockResolvedValueOnce(undefined)
+            .mockResolvedValueOnce({ id: 'd-1', specialty: 'Dentist' }),
+        },
+        specialists: { findFirst: vi.fn().mockResolvedValue({ id: 's-1', name: specialistName }) },
+      },
+    } as never)
+    const res = await makeApp().request('/api/doctors/me')
+    expect(res.status).toBe(200)
+    return ((await res.json()) as { data: { name: string | null } }).data.name
+  }
+
+  it('keeps an honorific as typed, and titles a plain name once', async () => {
+    expect(await nameOf('Mr Dan')).toBe('Mr Dan')
+    expect(await nameOf('Prof. Kofi')).toBe('Prof. Kofi')
+    expect(await nameOf('DR. kofi')).toBe('DR. kofi')
+    expect(await nameOf('Dr. Efua Mensah')).toBe('Dr. Efua Mensah')
+    expect(await nameOf('Kofi Boateng')).toBe('Dr. Kofi Boateng')
+    expect(await nameOf('Drew Mensah')).toBe('Dr. Drew Mensah')
+  })
+
+  it('a specialist with no name stays without one', async () => {
+    expect(await nameOf(null)).toBeNull()
+    expect(await nameOf('')).toBe('')
+  })
+})

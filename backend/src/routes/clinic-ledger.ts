@@ -16,11 +16,22 @@ import { getDb } from '../db'
 import { expenses, invoices, patientWallets, paymentPlans, payments } from '../db/schema'
 import { logAnalyticsAccess } from '../lib/analytics-audit'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { OUTSTANDING_INVOICE_STATUSES } from '../lib/outstanding-invoice-statuses'
 import { redactArchivedPatient } from '../lib/patient-visibility'
 import { checkPermission, getCurrentUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
 const clinicLedgerApp = new Hono<HonoEnv>()
+
+// "Outstanding" is ONE list of statuses that owe money (`lib/outstanding-invoice-statuses.ts`, the list the
+// patient ledger and the statements read), an ALLOW-LIST: a draft estimate (nothing is posted to receivables),
+// a void and a written-off invoice keep their amount but nobody owes it (P2-213). The list, its count and the
+// summary's figures all use these two fragments, so they cannot drift apart.
+const statusIsOutstanding = sql`status IN (${sql.join(
+  OUTSTANDING_INVOICE_STATUSES.map((status) => sql`${status}`),
+  sql`, `
+)})`
+const outstandingInvoices = sql`${statusIsOutstanding} AND (amount - "paidAmount") > 0`
 
 // GET /api/clinic-ledger/summary?from=YYYY-MM-DD&to=YYYY-MM-DD
 clinicLedgerApp.get('/summary', async (c) => {
@@ -42,7 +53,7 @@ clinicLedgerApp.get('/summary', async (c) => {
     .select({
       totalInvoiced: sql<number>`COALESCE(SUM(amount), 0)`,
       totalPaid: sql<number>`COALESCE(SUM("paidAmount"), 0)`,
-      totalOutstanding: sql<number>`COALESCE(SUM(amount - "paidAmount") FILTER (WHERE status NOT IN ('paid','waived')), 0)`,
+      totalOutstanding: sql<number>`COALESCE(SUM(amount - "paidAmount") FILTER (WHERE ${statusIsOutstanding}), 0)`,
       countPending: sql<number>`COUNT(*) FILTER (WHERE status = 'pending')`,
       countPartial: sql<number>`COUNT(*) FILTER (WHERE status = 'partial')`,
       countOverdue: sql<number>`COUNT(*) FILTER (WHERE status = 'overdue')`,
@@ -81,7 +92,7 @@ clinicLedgerApp.get('/summary', async (c) => {
       overdue90plus: sql<number>`COALESCE(SUM(amount - "paidAmount") FILTER (WHERE "dueDate" < ${d90}), 0)`,
     })
     .from(invoices)
-    .where(sql`status NOT IN ('paid', 'waived') AND (amount - "paidAmount") > 0`)
+    .where(outstandingInvoices)
 
   // ── Expenses by category in period ────────────────────────────────────────
   const expensesByCategory = await db
@@ -181,10 +192,10 @@ clinicLedgerApp.get('/outstanding', async (c) => {
   )
   const offset = (page - 1) * limit
 
-  const outstandingWhere = sql`status NOT IN ('paid', 'waived') AND (amount - "paidAmount") > 0`
+  // The list and the count below share the one condition (the allow-list above).
   const [rows, countRows] = await Promise.all([
     db.query.invoices.findMany({
-      where: outstandingWhere,
+      where: outstandingInvoices,
       with: {
         // `archived` is asked to tell an archived patient from an active one: see below (Task 8.20-B2b).
         patient: {
@@ -196,7 +207,7 @@ clinicLedgerApp.get('/outstanding', async (c) => {
       limit,
       offset,
     }),
-    db.select({ total: count() }).from(invoices).where(outstandingWhere),
+    db.select({ total: count() }).from(invoices).where(outstandingInvoices),
   ])
 
   const total = countRows[0]?.total ?? 0

@@ -293,7 +293,7 @@ describe('DailyReportForm tells its parent whether the person has put anything i
     expect(screen.getByTestId('products-chosen')).toHaveTextContent('prod-1x3,prod-9x1')
   })
 
-  it('moving the day away from the cart’s keeps the products it put in from being work', async () => {
+  it('moving the day away from the cart’s takes the products it put in back out, and that is not work either', async () => {
     cartHoldsGloves()
     const onDirtyChange = mountForm()
     await waitFor(() => expect(screen.getByTestId('products-chosen')).toHaveTextContent('prod-1x3'))
@@ -301,8 +301,9 @@ describe('DailyReportForm tells its parent whether the person has put anything i
     fireEvent.change(screen.getByLabelText('Date'), { target: { value: '2026-11-03' } })
     await waitFor(() => expect(getDailyPayments).toHaveBeenCalledWith('2026-11-03'))
 
-    // The form keeps them in the list when the day moves; they are still what it started as.
-    expect(screen.getByTestId('products-chosen')).toHaveTextContent('prod-1x3')
+    // The draft is today's (P2-215): a report for another day takes none of it, so the form takes back out the
+    // lines it put in. Putting them in was not work, and taking them out is not either.
+    await waitFor(() => expect(screen.getByTestId('products-chosen')).toBeEmptyDOMElement())
     neverWork(onDirtyChange)
   })
 

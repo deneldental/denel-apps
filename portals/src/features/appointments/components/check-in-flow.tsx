@@ -22,7 +22,14 @@ type Stage = 'payment' | 'no-payment' | 'retry'
 interface CheckInFlowProps {
   /** The visit being checked in, or null when no check-in is under way. */
   appointment: { id: string; patientId?: string; patient?: { name?: string | null } | null } | null
-  /** Called once when the attempt ends, whichever way. The caller closes and refreshes. */
+  /**
+   * Called once when the attempt ends, whichever way. The caller closes and refreshes, and MUST clear
+   * `appointment` (set it to null) in this call, in the same update: the flow forgets the attempt when it ends
+   * (P2-200), so a visit the caller leaves set starts again at the payment sheet, straight after a successful
+   * check-in, and a second payment could be taken. Both callers do (`setCheckInOpen(false)` in Appointment
+   * Details, `setCheckInAppt(null)` in the Today column), and each has a test that no payment sheet is open
+   * after a successful one-time check-in.
+   */
   onFinished: (outcome: CheckInOutcome) => void
 }
 
@@ -44,7 +51,7 @@ export function CheckInFlow({ appointment, onFinished }: CheckInFlowProps) {
   // Stage is remembered per visit, so selecting a different visit starts afresh.
   const [progress, setProgress] = useState<{
     id: string
-    stage: Stage | null
+    stage: Stage
     failure: string
   } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -61,8 +68,11 @@ export function CheckInFlow({ appointment, onFinished }: CheckInFlowProps) {
     []
   )
 
+  // An ended attempt is forgotten, not parked at "no stage" for its visit: the caller clears the visit when
+  // it is told, and a record left behind would still be found when the SAME visit is set again, so the next
+  // press of Check In opened nothing until the page was reloaded (P2-200).
   const finish = (outcome: CheckInOutcome) => {
-    if (id) setProgress({ id, stage: null, failure: '' })
+    setProgress(null)
     onFinished(outcome)
   }
 

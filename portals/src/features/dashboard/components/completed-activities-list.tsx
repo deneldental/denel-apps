@@ -7,6 +7,7 @@ import {
   getCompletedActivities,
   uncompleteActivity,
 } from '@/lib/actions/activities'
+import { useCan } from '@/lib/permissions-context'
 import { useApiMutation } from '@/lib/query'
 import { Button } from '@/shared/components/ui/button'
 import { Skeleton } from '@/shared/components/ui/skeleton'
@@ -23,6 +24,10 @@ const TYPE_LABEL: Record<string, string> = {
 const PAGE = 10
 
 export function CompletedActivitiesList() {
+  // Undo is `DELETE /api/activities/completed/:id`, which the server answers 403 unless the caller holds
+  // `patients:delete` (the receptionist does not): the control is drawn only for a role it would accept, failing
+  // closed while the permissions load (P2-225).
+  const canUndo = useCan('patients', 'delete')
   const [rows, setRows] = useState<CompletedActivity[]>([])
   const [total, setTotal] = useState(0)
   const [offset, setOffset] = useState(0)
@@ -86,14 +91,16 @@ export function CompletedActivitiesList() {
               {formatDistanceToNow(new Date(r.completedAt), { addSuffix: true })}
             </p>
           </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-7 shrink-0 px-2 text-xs"
-            onClick={() => undo(r.id)}
-          >
-            <RotateCcw className="mr-1 h-3.5 w-3.5" /> Undo
-          </Button>
+          {canUndo && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 shrink-0 px-2 text-xs"
+              onClick={() => undo(r.id)}
+            >
+              <RotateCcw className="mr-1 h-3.5 w-3.5" /> Undo
+            </Button>
+          )}
         </div>
       ))}
       {rows.length < total && (

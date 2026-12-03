@@ -179,7 +179,9 @@ const STAGE_OPTIONS: StageOption[] = [
   // §2.3 — examine first, then diagnose
   { value: 'examination', label: 'Examination', description: 'Findings + dental chart' },
   { value: 'diagnosis', label: 'Diagnosis', description: 'Working clinical diagnosis' },
-  { value: 'treatment_plan', label: 'Treatment Plan', description: 'Planned treatments' },
+  // No "Treatment Plan" here (Task 8.22-F, P2-229): a plan comes from the estimate, reception's confirm makes it,
+  // and a stage of this type the doctor added by hand made a SECOND plan with its items (the server still does:
+  // P2-99). A stage that already exists is still named, shown and edited: `StageType` and `renderForm` keep it.
   { value: 'prescription', label: 'Prescription', description: 'Prescriptions dispensed' },
   // §2.5 — single Review stage with a General | Ortho card-chooser
   { value: 'review', label: 'Review', description: 'Recall / follow-up — general or ortho' },
@@ -1068,7 +1070,8 @@ function DosageInput({
           // storing a bare unit string (e.g. "mg") when the field is cleared.
           onChange(amt ? amt + (parsed.unit || units[0] || '') : '')
         }}
-        className="h-8 text-sm w-16 shrink-0"
+        // 96px: four digits, the browser's spin arrows and the padding. `w-16` (64px) cut "500" to "50C".
+        className="h-8 text-sm w-24 shrink-0"
         placeholder="0"
       />
       <Select
@@ -1400,6 +1403,13 @@ function PrescriptionForm({
                           : 'The amount to dispense. It is printed on the prescription and not taken from inventory.'
                       }
                     />
+                    {/* Stock is taken once, when the prescription is first saved: an edit changes the paper and
+                        nothing else (Task 8.22-F, P2-230). Only a drug from the inventory has stock to speak of. */}
+                    {!takesStock && drug.inventoryItemId && (
+                      <p className="text-[11px] text-muted-foreground">
+                        Changing the quantity here does not change the stock.
+                      </p>
+                    )}
                     {/* Saving stays allowed: the server flags a shortfall, it does not refuse it. */}
                     {overStock && (
                       <p className="flex items-start gap-1 text-[11px] text-destructive-text">
@@ -2179,8 +2189,8 @@ export function AddStageSheet({
     }
   }
 
-  // The picker offers ten stage types; Edit is offered on every stage, so a legacy or estimate
-  // stage is named by the shared map, never by its key.
+  // The picker offers nine stage types; Edit is offered on every stage, so a legacy, estimate or
+  // treatment-plan stage is named by the shared map, never by its key.
   const currentLabel =
     STAGE_OPTIONS.find((o) => o.value === stageType)?.label ?? stageLabel(stageType ?? '')
 

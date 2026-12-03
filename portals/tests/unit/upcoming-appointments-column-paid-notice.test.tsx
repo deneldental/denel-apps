@@ -10,7 +10,7 @@
  *
  * The column is real; the sheets, the check-in flow's payment sheet and the network are stubbed.
  */
-import { screen, waitFor } from '@testing-library/react'
+import { act, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
@@ -47,6 +47,7 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }))
 
+import { toast } from 'sonner'
 import { UpcomingAppointmentsColumn } from '@/features/appointments/components/upcoming-appointments-column'
 import { getVisitPaidTotal } from '@/lib/actions/worklist'
 import { api } from '@/lib/api-client'
@@ -92,13 +93,15 @@ const SENTENCE = (amount: number) =>
 const paid = (paidTotal: unknown) => ({ success: true, data: { paidTotal } }) as never
 
 function mount() {
-  return renderWithRouter(
+  const onReload = vi.fn()
+  const view = renderWithRouter(
     <UpcomingAppointmentsColumn
       appointments={[APPOINTMENT]}
       unavailability={[]}
-      onReload={vi.fn()}
+      onReload={onReload}
     />
   )
+  return Object.assign(view, { onReload })
 }
 
 /** Open the card's menu and choose "Cancel appointment". */
@@ -159,6 +162,124 @@ describe('the Today column’s cancel dialog', () => {
         action: 'cancel',
       })
     )
+  })
+
+  // The dialog is the one the red cross in Appointment Details asks too (Task 8.22-A, P2-202): the column's
+  // own behaviour is pinned here so that sharing it changes nothing on the card.
+  describe('what the card does with the shared cancel question (P2-202)', () => {
+    it('the confirm closes it, says "Appointment cancelled" and reloads the list', async () => {
+      vi.mocked(getVisitPaidTotal).mockResolvedValue(paid(0))
+      vi.mocked(api.patch).mockResolvedValue({ success: true } as never)
+      const { onReload } = mount()
+      await openCancelDialog()
+
+      await userEvent.click(screen.getByRole('button', { name: 'Cancel Appointment' }))
+
+      await waitFor(() => expect(onReload).toHaveBeenCalledTimes(1))
+      expect(toast.success).toHaveBeenCalledWith('Appointment cancelled')
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    })
+
+    // Review M-7: the card used to show it was busy (its Check In and menu disabled, a spinner) while the cancel
+    // was on its way; extracting the dialog dropped that. The dialog tells the card, and the card shows it again.
+    it('the card shows it is busy while the cancel is on its way, and is free again once it is done', async () => {
+      vi.mocked(getVisitPaidTotal).mockResolvedValue(paid(0))
+      let finish: (answer: unknown) => void = () => undefined
+      vi.mocked(api.patch).mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve
+        }) as never
+      )
+      mount()
+      // The card's Check In sits behind the modal dialog, hidden from the accessibility tree: found by its text.
+      const checkIn = () => screen.getByText('Check In').closest('button') as HTMLButtonElement
+      expect(checkIn()).toBeEnabled()
+      await openCancelDialog()
+
+      await userEvent.click(screen.getByRole('button', { name: 'Cancel Appointment' }))
+
+      await waitFor(() => expect(checkIn()).toBeDisabled())
+      await act(async () => {
+        finish({ success: true })
+      })
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+      expect(checkIn()).toBeEnabled()
+    })
+
+    it('the card is free again after a refused cancel too', async () => {
+      vi.mocked(getVisitPaidTotal).mockResolvedValue(paid(0))
+      vi.mocked(api.patch).mockResolvedValue({
+        success: false,
+        error: 'Already cancelled.',
+      } as never)
+      mount()
+      await openCancelDialog()
+
+      await userEvent.click(screen.getByRole('button', { name: 'Cancel Appointment' }))
+
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Already cancelled.'))
+      expect((screen.getByText('Check In').closest('button') as HTMLButtonElement).disabled).toBe(
+        false
+      )
+    })
+
+    it('the typed reason is sent as the note', async () => {
+      vi.mocked(getVisitPaidTotal).mockResolvedValue(paid(0))
+      vi.mocked(api.patch).mockResolvedValue({ success: true } as never)
+      mount()
+      await openCancelDialog()
+      await userEvent.type(screen.getByLabelText('Reason (optional)'), 'Called to cancel')
+
+      await userEvent.click(screen.getByRole('button', { name: 'Cancel Appointment' }))
+
+      await waitFor(() =>
+        expect(api.patch).toHaveBeenCalledWith('/api/appointment-workflow/appt-77/transition', {
+          action: 'cancel',
+          notes: 'Called to cancel',
+        })
+      )
+    })
+
+    it('Keep closes it and sends nothing', async () => {
+      vi.mocked(getVisitPaidTotal).mockResolvedValue(paid(0))
+      const { onReload } = mount()
+      await openCancelDialog()
+
+      await userEvent.click(screen.getByRole('button', { name: 'Keep' }))
+
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+      expect(api.patch).not.toHaveBeenCalled()
+      expect(onReload).not.toHaveBeenCalled()
+    })
+
+    it('a refused cancel keeps the question open, says why, and reloads nothing', async () => {
+      vi.mocked(getVisitPaidTotal).mockResolvedValue(paid(0))
+      vi.mocked(api.patch).mockResolvedValue({
+        success: false,
+        error: 'Already cancelled.',
+      } as never)
+      const { onReload } = mount()
+      await openCancelDialog()
+
+      await userEvent.click(screen.getByRole('button', { name: 'Cancel Appointment' }))
+
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Already cancelled.'))
+      expect(screen.getByRole('dialog')).toBeInTheDocument()
+      expect(onReload).not.toHaveBeenCalled()
+    })
+
+    it('what was typed is gone the next time the question opens', async () => {
+      vi.mocked(getVisitPaidTotal).mockResolvedValue(paid(0))
+      mount()
+      await openCancelDialog()
+      await userEvent.type(screen.getByLabelText('Reason (optional)'), 'Called to cancel')
+      await userEvent.click(screen.getByRole('button', { name: 'Keep' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+      await openCancelDialog()
+
+      expect(screen.getByLabelText('Reason (optional)')).toHaveValue('')
+    })
   })
 
   it('says nothing after the dialog is closed, and reads again the next time it opens', async () => {

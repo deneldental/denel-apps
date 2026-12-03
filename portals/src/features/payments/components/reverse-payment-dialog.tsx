@@ -1,6 +1,9 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import { reversePayment } from '@/lib/actions/payments'
+import { usePermissions } from '@/lib/permissions-context'
 import { Button } from '@/shared/components/ui/button'
 import {
   Dialog,
@@ -24,6 +27,12 @@ type Props = {
   paymentLabel?: string | null
   /** Optional amount, surfaced in the description for an extra sanity check. */
   amount?: number | null
+  /**
+   * The payment's patient. A reversal puts the invoice it paid back to unpaid and moves the patient's credit,
+   * so the dialog tells that patient's money screens (the ledger, the side pin, the plan lists) once it is
+   * done. Left out (or null) for a payment whose patient is not known: nothing of a patient is refreshed.
+   */
+  patientId?: string | null
   /** Fired after a successful reversal so the caller can refresh its view. */
   onReversed?: () => void
 }
@@ -46,8 +55,13 @@ export function ReversePaymentDialog({
   paymentId,
   paymentLabel,
   amount,
+  patientId,
   onReversed,
 }: Props) {
+  const queryClient = useQueryClient()
+  // What to do about the invoice differs by role: an administrator can cancel it from Credit notes & voids,
+  // reception asks one (a tab she cannot see is never named to her).
+  const isAdmin = usePermissions()?.isAdmin ?? false
   const [reason, setReason] = useState('')
   const { isSubmitting, submit } = useSubmitGuard()
 
@@ -72,10 +86,11 @@ export function ReversePaymentDialog({
         surfaceApiError(res, 'Failed to reverse payment')
         return
       }
-      toast.success(
-        `Payment reversed${res.data?.reversal?.entryNumber ? ` — JE ${res.data.reversal.entryNumber}` : ''}`
-      )
+      // No journal-entry number: reception reverses payments, and that number is the accountant's reference
+      // (Task 8.22-E fix round 1, M-3).
+      toast.success('Payment reversed')
       onOpenChange(false)
+      if (patientId) invalidatePatientMoney(queryClient, patientId)
       onReversed?.()
     })
   }
@@ -86,14 +101,14 @@ export function ReversePaymentDialog({
         <DialogHeader>
           <DialogTitle>Reverse payment{paymentLabel ? ` — ${paymentLabel}` : ''}</DialogTitle>
           <DialogDescription>
-            Posts a reversing journal entry and rolls back the invoice balance(s) this payment
-            settled
-            {amount != null ? `, undoing ${formatCurrency(amount)}` : ''}. A payment made from the
-            patient’s credit gives that credit back; any other payment also takes back the credit it
-            created. If it paid an invoice, that invoice becomes unpaid again and shows as
-            outstanding in the patient’s ledger until an administrator voids it (Refunds &amp;
-            Reversals → Credit notes &amp; voids → Void). Use a <strong>credit note</strong> instead
-            if you only want to reduce what the patient owes on an invoice.
+            The payment is cancelled
+            {amount != null ? `, undoing ${formatCurrency(amount)}` : ''}. If it paid an invoice,
+            the invoice goes back to what the patient still owes. A payment made from the patient’s
+            credit gives that credit back; any other payment also takes back the credit it created.
+            This cannot be undone.{' '}
+            {isAdmin
+              ? 'If the invoice itself was a mistake, or you only want to reduce what the patient owes, use Refunds & Reversals → Credit notes & voids.'
+              : 'If the invoice itself was a mistake, ask an administrator to cancel it.'}
           </DialogDescription>
         </DialogHeader>
 

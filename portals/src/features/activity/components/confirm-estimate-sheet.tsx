@@ -1,6 +1,8 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { CalendarClock, Loader2, Plus, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import { listSpecialistDirectory, type SpecialistDirectoryEntry } from '@/lib/actions/specialists'
 import { confirmEstimate } from '@/lib/actions/worklist'
 import { api } from '@/lib/api-client'
@@ -83,6 +85,7 @@ export function ConfirmEstimateSheet({
   const [doctorEdits, setDoctorEdits] = useState<Record<string, string | null>>({})
 
   const { isSubmitting, submit } = useSubmitGuard()
+  const queryClient = useQueryClient()
   const [statusMessage, setStatusMessage] = useState<string | undefined>()
 
   const linesQuery = useApiQuery(
@@ -123,6 +126,10 @@ export function ConfirmEstimateSheet({
     { enabled: open && !!patientId }
   )
   const walletBalance = Number(walletQuery.data?.walletBalance) || 0
+  // Wallet credit is a way to pay only while there is some (P2-219): a wallet that was READ and holds nothing
+  // does not offer it. A wallet that could not be read (or has not been yet) keeps the option.
+  const walletRead = walletQuery.data?.walletBalance
+  const walletEmpty = walletRead != null && Number(walletRead) <= 0
 
   const activeTotal =
     lines.length > 0
@@ -152,9 +159,11 @@ export function ConfirmEstimateSheet({
   }, [lines])
 
   // Source inputs hold cedis TEXT; `parseCurrency` returns integer CENTS, the
-  // unit `activeTotal` and `walletBalance` already use.
+  // unit `activeTotal` and `walletBalance` already use. Only amounts above zero count: that is all the
+  // request sends (`handleConfirm` drops the rest), so the total under the boxes, the remainder and the
+  // sentences about it are worked out from what will really be recorded, never from a negative box.
   const sourceTotal = useMemo(
-    () => sources.reduce((s, src) => s + parseCurrency(src.amount), 0),
+    () => sources.reduce((s, src) => s + Math.max(0, parseCurrency(src.amount)), 0),
     [sources]
   )
 
@@ -167,7 +176,15 @@ export function ConfirmEstimateSheet({
   )
 
   const remainder = activeTotal - sourceTotal
+  // A payment above zero and below the total is a part payment (P2-207): accepted, the invoice is issued
+  // part-paid and the rest stays owing, and said plainly. An empty amount is not one.
+  const isPartPayment = sourceTotal > 0 && remainder > 0
   const walletOverdrawn = walletUsed > walletBalance
+
+  // The sheet splits when some services are ticked and some are not: what it sends as `acceptedLineItemIds`,
+  // and the server moves the unticked ones to a new draft estimate (P2-210). Nothing ticked issues nothing.
+  const tickedCount = lines.filter((l) => selectedLineIds.has(l.id)).length
+  const splitsEstimate = tickedCount > 0 && tickedCount < lines.length
 
   const canSubmit =
     selectedLineIds.size > 0 &&
@@ -252,6 +269,11 @@ export function ConfirmEstimateSheet({
         return
       }
 
+      // The estimate's invoice was issued, and a payment may have been taken with it: what the patient owes,
+      // their wallet and their plans changed, so the ledger, the side pin and the plan lists are told (the
+      // same set Receive Payment tells, P2-206). The Activity list refetches its worklist through `onConfirmed`.
+      invalidatePatientMoney(queryClient, patientId)
+
       toast.success(
         takePayment ? 'Confirmed — payment recorded.' : 'Estimate issued — collect later.'
       )
@@ -335,6 +357,14 @@ export function ConfirmEstimateSheet({
                 </div>
               </div>
             ))}
+            {/* The unticked services are not lost, but they are out of sight until this invoice is paid: they
+                are a new draft estimate that the day's list shows again as Confirm & pay (P2-210). */}
+            {splitsEstimate && (
+              <p className="border-t pt-2 text-xs text-muted-foreground">
+                The services you leave unticked stay with the doctor's estimate. They come back here
+                as Confirm &amp; pay once this invoice is paid.
+              </p>
+            )}
           </div>
         ) : null}
 
@@ -391,6 +421,8 @@ export function ConfirmEstimateSheet({
                   <PaymentMethodSelect
                     value={src.method}
                     onValueChange={(v) => updateSource(src.key, { method: v })}
+                    // A source already on the wallet keeps its option, so its box is never left blank.
+                    excludeMethods={walletEmpty && src.method !== 'wallet' ? ['wallet'] : undefined}
                     placeholder="Select method"
                   />
                 </div>
@@ -443,9 +475,11 @@ export function ConfirmEstimateSheet({
 
             {remainder !== 0 && (
               <p className={`text-sm ${remainder > 0 ? 'text-amber-600' : 'text-blue-600'}`}>
-                {remainder > 0
-                  ? `Remaining balance: ${ghs(remainder)}`
-                  : `Overpayment (will become wallet credit): ${ghs(Math.abs(remainder))}`}
+                {remainder < 0
+                  ? `Overpayment (will become wallet credit): ${ghs(Math.abs(remainder))}`
+                  : isPartPayment
+                    ? `This is a part payment: ${ghs(remainder)} stays unpaid.`
+                    : `Remaining balance: ${ghs(remainder)}`}
               </p>
             )}
 

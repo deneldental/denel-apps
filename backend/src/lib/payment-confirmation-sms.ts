@@ -29,6 +29,7 @@ import {
   payments,
 } from '../db/schema'
 import { logError } from './logger'
+import { OUTSTANDING_INVOICE_STATUSES } from './outstanding-invoice-statuses'
 import { contactPhoneOf } from './patient-contact'
 import { sendPaymentReceiptSms } from './payment-receipt-sms'
 
@@ -40,10 +41,7 @@ export interface PaymentConfirmationSmsResult {
   skipped?: 'not_posted' | 'no_phone' | 'already_sent'
 }
 
-/** The invoice states that still owe money, as the patient ledger counts them (routes/patients.ts). */
-const OUTSTANDING_STATUSES = ['issued', 'partially_paid', 'pending', 'partial', 'overdue']
-
-/** What a plan's invoices still owe, in cents, by the ledger's rule. */
+/** What a plan's invoices still owe, in cents, by the ledger's rule (`OUTSTANDING_INVOICE_STATUSES`). */
 async function planOutstanding(db: DB, planId: string): Promise<number> {
   const rows = await db
     .select({ amount: invoices.amount, paidAmount: invoices.paidAmount, balance: invoices.balance })
@@ -51,7 +49,7 @@ async function planOutstanding(db: DB, planId: string): Promise<number> {
     .where(
       and(
         eq(invoices.planId, planId),
-        inArray(invoices.status, OUTSTANDING_STATUSES),
+        inArray(invoices.status, [...OUTSTANDING_INVOICE_STATUSES]),
         eq(invoices.archived, false)
       )
     )

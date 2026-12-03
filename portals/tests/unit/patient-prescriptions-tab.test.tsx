@@ -12,7 +12,11 @@ import { installRadixPolyfills } from './_service-lines-kit'
 import { renderWithRouter } from './_test-utils'
 
 vi.mock('@/lib/api-client', () => ({ api: { get: vi.fn() } }))
-vi.mock('@/shared/utils/prescription-print', () => ({ generatePrescriptionReceipt: vi.fn() }))
+// Only the print is a spy: the drug card on the tab reads the paper's own `durationText` from the same module.
+vi.mock('@/shared/utils/prescription-print', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/shared/utils/prescription-print')>()),
+  generatePrescriptionReceipt: vi.fn(),
+}))
 vi.mock('@/lib/branding-context', () => ({
   useBranding: () => ({ name: 'Denel Dental Clinic', phones: ['0302 000 000'], address: 'Accra' }),
 }))

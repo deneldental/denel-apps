@@ -44,6 +44,8 @@ export type InvoiceDraft = {
   currency: string
   subtotal: Cents
   discountTotal: Cents
+  /** The surcharge the invoice stores (the server returns it on the row); `total = subtotal + surcharge - discount + tax`. */
+  surchargeTotal?: Cents
   taxableAmount: Cents
   taxTotal: Cents
   total: Cents

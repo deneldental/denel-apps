@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import { postRefund, type RefundInput } from '@/lib/actions/credit-notes'
 import { getPatientCredit, type PatientCredit } from '@/lib/actions/payments-v2'
 import { useApiQuery } from '@/lib/query'
@@ -130,10 +131,13 @@ export function RefundDialog({ open, onOpenChange, patientId, patientName, onPos
         surfaceApiError(res, 'Failed to post refund')
         return
       }
-      toast.success(
-        `Refunded — payment ${res.data?.payment.paymentNumber ?? ''}, JE ${res.data?.journalEntry.entryNumber ?? ''}`
-      )
+      // The payment number is the one reception finds on the Payments page; the journal entry is the
+      // accountant's, so it is left out (Task 8.22-E fix round 1, M-3).
+      const paymentNumber = res.data?.payment.paymentNumber
+      toast.success(paymentNumber ? `Refunded — payment ${paymentNumber}` : 'Refunded')
       queryClient.invalidateQueries({ queryKey: queryKeys.patients.credit(patientId) })
+      // The refund lowered the wallet, which the ledger's Wallet card and Transactions tab draw (P2-206).
+      invalidatePatientMoney(queryClient, patientId)
       onOpenChange(false)
       onPosted?.()
     })

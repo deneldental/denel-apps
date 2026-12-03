@@ -74,16 +74,27 @@ describe('the portal name menu', () => {
     }) => {
       options.fetchOptions?.onError?.(new Error('network'))
     }) as never)
+    // The menu reports a failed sign-out to the console: the deliberate failure is asserted, not printed.
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     const user = userEvent.setup()
     await openMenu(user)
 
-    await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }))
+    try {
+      await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }))
 
-    await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith('Could not sign out. Please try again.', {
-        id: 'logout',
-      })
-    )
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith('Could not sign out. Please try again.', {
+          id: 'logout',
+        })
+      )
+      expect(consoleError).toHaveBeenCalledTimes(1)
+      expect(consoleError).toHaveBeenCalledWith(
+        'Sign-out error:',
+        expect.objectContaining({ message: 'network' })
+      )
+    } finally {
+      consoleError.mockRestore()
+    }
   })
 })
 

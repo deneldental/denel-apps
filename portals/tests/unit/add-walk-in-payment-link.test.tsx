@@ -11,8 +11,10 @@
  * hands that invoice over too, so the payment step offers "Pay invoice INV-…" instead of a one-time
  * payment, which would raise a second invoice for the same services.
  */
+import { QueryClient } from '@tanstack/react-query'
 import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 const seen = vi.hoisted(() => ({ accept: null as null | Record<string, unknown> }))
@@ -53,6 +55,7 @@ vi.mock('@/shared/components/patient-picker', () => ({
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }))
 
 import { AddWalkInSheet } from '@/features/appointments/components/add-walk-in-sheet'
+import { patientMoneyKeys } from '@/features/patients/lib/patient-money-keys'
 import { createWalkIn } from '@/lib/actions/walk-in'
 import { renderWithRouter } from './_test-utils'
 
@@ -73,7 +76,10 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-/** Records a walk-in; `invoice` is what the server answers with (`null`: it sent none). */
+/**
+ * Records a walk-in; `invoice` is what the server answers with (`null`: it sent none), and `refusal` makes
+ * the server refuse the walk-in instead.
+ */
 async function recordWalkIn(
   invoice: Record<string, unknown> | null = {
     id: 'inv-1',
@@ -81,16 +87,21 @@ async function recordWalkIn(
     total: 15000,
     balance: 15000,
     status: 'issued',
-  }
+  },
+  refusal?: string
 ) {
-  vi.mocked(createWalkIn).mockResolvedValue({
-    success: true,
-    data: {
-      appointment: { id: 'walk-1' },
-      ...(invoice ? { invoice } : {}),
-      payment: null,
-    },
-  } as never)
+  vi.mocked(createWalkIn).mockResolvedValue(
+    (refusal
+      ? { success: false, error: refusal }
+      : {
+          success: true,
+          data: {
+            appointment: { id: 'walk-1' },
+            ...(invoice ? { invoice } : {}),
+            payment: null,
+          },
+        }) as never
+  )
   const user = userEvent.setup()
   renderWithRouter(<AddWalkInSheet trigger={<button type="button">Walk-in</button>} />)
   // The parent uses the sheet with its own trigger (uncontrolled); open it that way.
@@ -153,5 +164,46 @@ describe('walk-in → Accept Payment', () => {
     await waitFor(() => expect(seen.accept).not.toBeNull())
 
     expect(seen.accept?.invoice).toBeUndefined()
+  })
+})
+
+// Fix round 2 (I-3, P2-206): a walk-in with services is recorded with its OWN invoice (issued), so what the
+// patient owes changed before any payment is taken: the ledger's Outstanding card, the side pin's Outstanding
+// Balance and the plan lists (`patientMoneyKeys`) read the money from before it until a reload. The patient is
+// the one the sheet recorded the walk-in for.
+describe('walk-in → the patient’s money screens', () => {
+  /** What the query clients made while the test runs were told is out of date, as key text. */
+  const told = (spy: { mock: { calls: unknown[][] } }) =>
+    spy.mock.calls.map(([filters]) =>
+      JSON.stringify((filters as { queryKey?: unknown } | undefined)?.queryKey)
+    )
+
+  it('tells the patient’s ledger, side pin and plan lists once the walk-in’s invoice is raised', async () => {
+    const spy = vi.spyOn(QueryClient.prototype, 'invalidateQueries')
+    try {
+      await recordWalkIn()
+
+      await waitFor(() => {
+        for (const key of patientMoneyKeys('pat-1')) {
+          expect(told(spy)).toContain(JSON.stringify(key))
+        }
+      })
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('a walk-in the server refused raised no invoice, so nothing is refreshed', async () => {
+    const spy = vi.spyOn(QueryClient.prototype, 'invalidateQueries')
+    try {
+      await recordWalkIn(undefined, 'Failed to record walk-in')
+
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Failed to record walk-in'))
+      for (const key of patientMoneyKeys('pat-1')) {
+        expect(told(spy)).not.toContain(JSON.stringify(key))
+      }
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

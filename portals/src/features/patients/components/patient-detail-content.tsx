@@ -26,6 +26,8 @@ import { TagPills } from '@/features/patients/components/tag-pills'
 import type { PatientSummary } from '@/features/patients/types/patient-summary'
 import { api } from '@/lib/api-client'
 import type { patients } from '@/lib/db/schema'
+import { useApiQuery } from '@/lib/query'
+import { queryKeys } from '@/lib/query-keys'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import { Badge } from '@/shared/components/ui/badge'
 import {
@@ -131,19 +133,26 @@ export function PatientDetailContent({
   // from ~7 queries) and every non-archived payment plan with its invoices,
   // payments and invoice lines eager-loaded — issued purely to render the
   // numbers below. `/summary` returns exactly those numbers.
+  //
+  // It is a query, not an effect that runs once, so an action that moves the patient's money can
+  // refresh both cards (`invalidatePatientMoney` names `queryKeys.patients.summary`): a plan that was
+  // created used to leave "No active plans." and the old balance up until the page was reloaded (P2-206).
+  // `staleTime` and `gcTime` 0: the page used to read it afresh each time it opened, with a skeleton
+  // until it landed, and several money screens do not invalidate this key, so a remembered copy must
+  // never be shown as the current one. `retry: false`: it was asked once, and a Doctor holds no payments
+  // access (the server refuses with 403, and the pin draws no money for that role): a refusal is a
+  // permission, not a hiccup (the same choice as `visit-paid-notice.tsx`).
+  const summaryQuery = useApiQuery<PatientSummary>(
+    queryKeys.patients.summary(patient.id),
+    () => api.get<PatientSummary>(`/api/patients/${patient.id}/summary`),
+    { staleTime: 0, gcTime: 0, retry: false }
+  )
+  const summary = summaryQuery.data
   useEffect(() => {
-    let cancelled = false
-    api.get<PatientSummary>(`/api/patients/${patient.id}/summary`).then((res) => {
-      if (cancelled) return
-      if (res.success && res.data) {
-        setActivePlans(res.data.paymentPlans ?? [])
-        setOutstandingBalance(res.data.outstandingBalance ?? 0)
-      }
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [patient.id])
+    if (!summary) return
+    setActivePlans(summary.paymentPlans ?? [])
+    setOutstandingBalance(summary.outstandingBalance ?? 0)
+  }, [summary])
 
   // PatientLedgerTab calls this every time it refreshes the ledger — keeps
   // the bio-pin "Outstanding Balance" in sync with payments posted from inside

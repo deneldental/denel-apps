@@ -26,6 +26,8 @@ import {
 } from '@/shared/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/shared/components/ui/tabs'
 import { formatCurrency } from '@/shared/utils/currency'
+import { isClosedInvoiceStatus, isDraftInvoiceStatus } from '@/shared/utils/invoice-status'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
 
 type OutstandingInvoice = {
   id: string
@@ -78,6 +80,12 @@ export default function ClinicLedgerPage() {
 
   const oneTimePayments = allPayments.filter((p: any) => !p.paymentPlanId)
   const planPayments = allPayments.filter((p: any) => p.paymentPlanId)
+  // The server lists only invoices that owe money: a voided or written-off invoice and a draft estimate (nothing
+  // is posted to receivables for it yet) are not on it. They are not drawn if one arrives anyway (the portal and
+  // the backend deploy in parallel, so a new portal can meet the old server): nobody owes them.
+  const openInvoices = outstanding.filter(
+    (inv) => !isClosedInvoiceStatus(inv.status) && !isDraftInvoiceStatus(inv.status)
+  )
 
   function refresh() {
     queryClient.invalidateQueries({ queryKey: queryKeys.clinicLedger.all })
@@ -166,7 +174,7 @@ export default function ClinicLedgerPage() {
         <TabsContent value="outstanding-invoices" className="mt-4">
           {outstandingLoading ? (
             <Skeleton className="h-40 w-full rounded-xl" />
-          ) : outstanding.length === 0 ? (
+          ) : openInvoices.length === 0 ? (
             <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border py-16 text-center">
               <CheckCircle2 className="h-10 w-10 text-emerald-500/40" />
               <p className="font-medium text-muted-foreground">All invoices are settled</p>
@@ -187,7 +195,7 @@ export default function ClinicLedgerPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {outstanding.map((inv) => {
+                  {openInvoices.map((inv) => {
                     const balance = inv.amount - inv.paidAmount
                     const overdue = inv.dueDate && new Date(inv.dueDate) < new Date()
                     return (
@@ -233,9 +241,9 @@ export default function ClinicLedgerPage() {
                         <TableCell>
                           <Badge
                             variant={AGING_STATUS_VARIANT[inv.status] ?? 'outline'}
-                            className="capitalize text-xs"
+                            className="text-xs"
                           >
-                            {inv.status}
+                            {invoiceStatusLabel(inv.status)}
                           </Badge>
                         </TableCell>
                       </TableRow>

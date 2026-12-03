@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { Loader2, Trash2, UserPlus } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
@@ -11,6 +12,7 @@ import {
   useAppointmentPickers,
 } from '@/features/appointments/hooks/use-appointment-pickers'
 import { AddPatientSheet } from '@/features/patients/components/add-patient-sheet'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import { AcceptPaymentSheet } from '@/features/payments/components/accept-payment-sheet'
 import { createAppointment } from '@/lib/actions/appointments'
 import { getDoctorUnavailability } from '@/lib/actions/doctor-availability'
@@ -82,6 +84,7 @@ export function AddWalkInSheet({
   const [internalOpen, setInternalOpen] = useState(false)
   const open = isControlled ? controlledOpen : internalOpen
 
+  const queryClient = useQueryClient()
   const { isSubmitting, submit } = useSubmitGuard()
   const { doctors, refresh: refreshPickers } = useAppointmentPickers(open)
 
@@ -321,6 +324,10 @@ export function AddWalkInSheet({
       }
 
       toast.success('Walk-in recorded.')
+
+      // The walk-in was recorded with its own invoice, so what the patient owes changed before anything is
+      // paid: the ledger's Outstanding card, the side pin and the plan lists read the money from before it.
+      invalidatePatientMoney(queryClient, selectedPatientId)
 
       // Open payment dialog for this appointment/patient. What is owed is the balance AFTER the
       // walk-in was recorded, not the total.

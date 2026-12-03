@@ -1,6 +1,7 @@
 import { Camera, ClipboardList, Delete, Lock, PenLine, Search, ShieldCheck, X } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { clearAlertedAppointments } from '@/features/appointments/alerted-appointments'
 import { specialtyLabel } from '@/features/specialists/specialty-label'
 import {
   captureKioskXray,
@@ -206,6 +207,13 @@ export default function KioskApp() {
         <LockScreen
           me={me}
           onUnlock={(c, session) => {
+            // The next operator is another person on this tab: the bell alerts the last one reviewed are
+            // forgotten at the one door every unlock passes (P2-201, re-review I-A).
+            try {
+              clearAlertedAppointments()
+            } catch {
+              // The unlock goes through whatever the tab's storage does.
+            }
             setCaps(c)
             if (session?.operator) {
               sessionStorage.setItem('kiosk_mode', 'true')

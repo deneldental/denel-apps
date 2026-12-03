@@ -181,7 +181,11 @@ export function DayAppointmentsSheet({
                       {patientName}
                     </p>
                     {doctorName && <p className="text-xs opacity-80 truncate">{doctorName}</p>}
-                    {notes && <p className="mt-1 text-xs opacity-70 line-clamp-2">{notes}</p>}
+                    {notes && (
+                      <p className="mt-1 text-xs opacity-70 line-clamp-2 whitespace-pre-line">
+                        {notes}
+                      </p>
+                    )}
                   </div>
                 </button>
               )

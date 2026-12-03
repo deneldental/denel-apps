@@ -8,6 +8,7 @@ import {
   CardHeader,
   CardTitle,
 } from '@/shared/components/ui/card'
+import { useExpenseCategoryLabel } from '@/shared/hooks/use-lookup-label'
 
 interface TopExpensesCardProps {
   expenses: Expense[]
@@ -23,6 +24,8 @@ import { formatCurrency } from '@/shared/utils/currency'
  * Caller is responsible for the admin gate.
  */
 export function TopExpensesCard({ expenses, limit = 5 }: TopExpensesCardProps) {
+  // A category as the clinic names it (the Expense Categories lookup), never the stored slug.
+  const categoryLabel = useExpenseCategoryLabel()
   const { topCategories, grandTotal } = useMemo(() => {
     const totals = new Map<string, number>()
     let total = 0
@@ -68,7 +71,7 @@ export function TopExpensesCard({ expenses, limit = 5 }: TopExpensesCardProps) {
             return (
               <li key={category} className="space-y-1">
                 <div className="flex items-center justify-between gap-4 text-sm">
-                  <span className="font-medium capitalize truncate">{category}</span>
+                  <span className="font-medium truncate">{categoryLabel(category)}</span>
                   <span className="flex items-center gap-2 tabular-nums">
                     <span className="text-muted-foreground text-xs">
                       {Number(pctOfTotal).toFixed(1)}%

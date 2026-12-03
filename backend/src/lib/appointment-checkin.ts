@@ -37,7 +37,7 @@ import { errMessage } from './error-message'
 import type { EstimateLineInput } from './estimate-service'
 import { ensurePendingMedicalRecord } from './pending-medical-record-service'
 import { invoiceAndPay } from './visit-invoice'
-import { noteAuthor, visitNoteLine } from './visit-note'
+import { appendVisitNote, noteAuthor, visitNoteLine } from './visit-note'
 
 export class CheckInError extends Error {
   constructor(
@@ -224,7 +224,8 @@ export async function checkInAppointment(db: DB, input: CheckInInput): Promise<C
         by: noteAuthor(user.name),
         at: now,
       })
-      updates.notes = appt.notes ? `${appt.notes}\n${line}` : line
+      // On a line of its own after the booking note, never joined with a space (G-1, P2-237).
+      updates.notes = appendVisitNote(appt.notes, line)
     }
 
     const [updated] = await rawTx

@@ -122,6 +122,17 @@ import { renderWithRouter } from './_test-utils'
 afterEach(() => vi.resetAllMocks())
 
 let n = 0
+/**
+ * Today, already begun: this morning's 00:00:00.001 (never "an hour ago", which is yesterday just after
+ * midnight). The rows are today's visits: the lens draws Cancel Visit by the rule Appointment Details uses
+ * (`appointmentAccess`), which keeps a non-administrator's hands off a past day, so a fixed date in the
+ * past would make these rows lose the button on the day the suite runs, not on the day it was written.
+ */
+const startedToday = () => {
+  const d = new Date()
+  d.setHours(0, 0, 0, 1)
+  return d.toISOString()
+}
 /** One of the day's visits as the server lists it: arrived, no invoice, nothing paid. */
 function visit(name: string, over: Partial<WorklistVisit> = {}): WorklistVisit {
   n += 1
@@ -132,7 +143,7 @@ function visit(name: string, over: Partial<WorklistVisit> = {}): WorklistVisit {
     patientPhone: null,
     doctorId: 'doc-1',
     doctorName: 'Mensah',
-    date: '2026-11-11T09:00:00.000Z',
+    date: startedToday(),
     status: 'checked_in',
     type: 'consultation',
     requiresEstimate: false,
@@ -388,10 +399,14 @@ describe('Collect Payment', () => {
     )
   })
 
-  it('does not hold an invoice that is already paid on the list', async () => {
+  it('keeps a visit whose invoice is already paid on the list (P2-208): looked at, never collected on', async () => {
     await renderLens([visit('Arrived Ama'), invoiced('Paid Kwame', 'paid')])
 
-    expect(screen.queryByRole('link', { name: 'Paid Kwame' })).not.toBeInTheDocument()
+    const row = rowOf('Paid Kwame')
+    expect(within(row).getByText('Paid')).toBeInTheDocument()
+    expect(button(row, /view invoice/i)).toBeInTheDocument()
+    expect(button(row, /collect payment/i)).not.toBeInTheDocument()
+    expect(button(row, /confirm & pay/i)).not.toBeInTheDocument()
   })
 })
 
@@ -459,17 +474,18 @@ describe('a draft estimate', () => {
 
 describe('the badge', () => {
   it('the badge reads for partially_paid', async () => {
-    // "Partially Paid", as the server spells the status of a part-paid invoice.
+    // "Partially paid": the words every other screen uses for the status the server spells `partially_paid`.
     await renderLens([invoiced('Owing Ama', 'partially_paid')])
 
-    expect(within(rowOf('Owing Ama')).getByText('Partially Paid')).toBeInTheDocument()
+    expect(within(rowOf('Owing Ama')).getByText('Partially paid')).toBeInTheDocument()
   })
 
   it('still reads it for the shorter spelling the old rows used', () => {
     const { container } = renderWithRouter(
       <EstimateBadge visit={invoiced('Owing Ama', 'partial')} />
     )
-    expect(container).toHaveTextContent('Partially Paid')
+    expect(container).toHaveTextContent('Partially paid')
+    expect(container).not.toHaveTextContent('Partially Paid')
   })
 
   it('reads Paid for a paid invoice', () => {
@@ -506,21 +522,41 @@ describe('the badge', () => {
 })
 
 // Task 8.9 (P2-06): the day's lists now name a doctor made by Add specialist, and the server sends the
-// doctor's display name already titled ("Dr. Mathias Elorm", `doctorDisplayName`). The lens puts "Dr."
-// in front itself, so it must not say it twice — for the titled name the server sends now, and for the
-// bare one an older answer (or a doctor whose login name has no title) carries.
+// doctor's display name already titled ("Dr. Mathias Elorm", `doctorDisplayName`). The lens must not say
+// "Dr." twice — for the titled name the server sends now, and for the bare one an older answer (or a doctor
+// whose login name has no title) carries. Task 8.22-F (P2-235): it uses the portal's ONE title rule
+// (`withDoctorTitle`), so a name that already starts with another title ("Mr Dan") stays as it was typed
+// instead of reading "Dr. Mr Dan", and a title written without its dot ("Dr Mathias") is kept as typed,
+// as it is on every other screen and in every text.
 describe('the doctor on a visit', () => {
-  it('is written "Dr. Name" once, whether or not the server already titled it', async () => {
+  it('is titled once, whether or not the server already titled it', async () => {
     await renderLens([
       visit('Titled Ama', { doctorName: 'Dr. Mathias Elorm' }),
       visit('Bare Ama', { doctorName: 'Mathias Elorm' }),
       visit('Spaced Ama', { doctorName: 'Dr Mathias Elorm' }),
     ])
 
+    expect(rowOf('Titled Ama').textContent).toContain(' · Dr. Mathias Elorm')
+    expect(rowOf('Bare Ama').textContent).toContain(' · Dr. Mathias Elorm')
+    expect(rowOf('Spaced Ama').textContent).toContain(' · Dr Mathias Elorm')
     for (const name of ['Titled Ama', 'Bare Ama', 'Spaced Ama']) {
-      expect(rowOf(name).textContent, name).toContain(' · Dr. Mathias Elorm')
       expect(rowOf(name).textContent, name).not.toMatch(/Dr\.? Dr/)
     }
+  })
+
+  it('keeps a name that already starts with another title as it was typed (Task 8.22-F, P2-235)', async () => {
+    await renderLens([
+      visit('Mister Ama', { doctorName: 'Mr Dan' }),
+      visit('Professor Ama', { doctorName: 'Prof. Kofi Mensah' }),
+      visit('Drew Ama', { doctorName: 'Drew Mensah' }),
+    ])
+
+    expect(rowOf('Mister Ama').textContent).toContain(' · Mr Dan')
+    expect(rowOf('Mister Ama').textContent).not.toContain('Dr. Mr')
+    expect(rowOf('Professor Ama').textContent).toContain(' · Prof. Kofi Mensah')
+    expect(rowOf('Professor Ama').textContent).not.toContain('Dr. Prof')
+    // "Drew" is a name, not a title: it still gets one.
+    expect(rowOf('Drew Ama').textContent).toContain(' · Dr. Drew Mensah')
   })
 
   it('says nothing of a doctor when the server names none', async () => {
@@ -531,10 +567,22 @@ describe('the doctor on a visit', () => {
 })
 
 describe('what the visit paid', () => {
-  it('says what was paid at check-in on a visit that has no invoice yet', async () => {
+  // Task 8.22-E-8 (P2-226): the figure is what was RECEIVED against the visit at check-in, and a payment plan's
+  // installment taken there counts too. "Paid at check-in" read as if the visit's fee had been paid, while
+  // Create invoice stayed offered; "received" is true of both.
+  it('says what was received at check-in on a visit that has no invoice yet', async () => {
     await renderLens([visit('Arrived Ama', { visitPaidTotal: 10000 })])
 
-    expect(rowOf('Arrived Ama')).toHaveTextContent(`${formatCurrency(10000)} paid at check-in`)
+    expect(rowOf('Arrived Ama')).toHaveTextContent(`${formatCurrency(10000)} received at check-in`)
+    expect(rowOf('Arrived Ama')).not.toHaveTextContent(/paid at check-in/i)
+  })
+
+  it('keeps the figure and offers Create invoice as before: what was received is not the visit’s fee', async () => {
+    await renderLens([visit('Arrived Ama', { visitPaidTotal: 1000 })])
+
+    const row = rowOf('Arrived Ama')
+    expect(row).toHaveTextContent(`${formatCurrency(1000)} received at check-in`)
+    expect(button(row, /create invoice/i)).toBeInTheDocument()
   })
 
   it.each([
@@ -543,14 +591,14 @@ describe('what the visit paid', () => {
   ])('says nothing when %s, and never a zero', async (_what, visitPaidTotal) => {
     await renderLens([visit('Arrived Ama', { visitPaidTotal })])
 
-    expect(rowOf('Arrived Ama')).not.toHaveTextContent(/paid at check-in/i)
+    expect(rowOf('Arrived Ama')).not.toHaveTextContent(/(paid|received) at check-in/i)
     expect(rowOf('Arrived Ama')).not.toHaveTextContent(formatCurrency(0))
   })
 
   it('says nothing once the visit has an invoice: the invoice has its own figures', async () => {
     await renderLens([invoiced('Invoiced Kwame', 'issued', { visitPaidTotal: 10000 })])
 
-    expect(rowOf('Invoiced Kwame')).not.toHaveTextContent(/paid at check-in/i)
+    expect(rowOf('Invoiced Kwame')).not.toHaveTextContent(/(paid|received) at check-in/i)
   })
 })
 
@@ -583,8 +631,9 @@ describe('Cancel Visit', () => {
  * Task 8.8 (P2-24): a completed visit stays on the reception's day list, in a Done section after the
  * visits still to do. A Done row is for the bill only: it keeps "View Ledger" and the billing buttons
  * (View invoice, Collect Payment, Create invoice when nothing was raised), and shows no Cancel Visit,
- * no Cancel Estimate and no "Send to doctor". It bypasses the paid filter (a completed, paid visit is
- * exactly the one the day's list must keep), and the header counts exactly the rows listed.
+ * no Cancel Estimate and no "Send to doctor". A completed, paid visit is listed like any other, and the
+ * header counts exactly the rows listed. (An ACTIVE visit whose invoice is paid is listed too since Task
+ * 8.22-C, P2-208: among the visits still to do, with Mark completed.)
  */
 describe('the Done section (P2-24)', () => {
   afterEach(() => {
@@ -646,8 +695,8 @@ describe('the Done section (P2-24)', () => {
       invoiced('Paid Kwame', 'paid', { status: 'completed' }),
     ])
 
-    // The paid filter keeps an ACTIVE visit whose invoice is paid off the billing lens; it does not
-    // apply to a Done row.
+    // A completed, paid visit goes under Done (an active one with a paid invoice stays among the visits
+    // to do: P2-208).
     expect(screen.getByRole('link', { name: 'Paid Kwame' })).toBeInTheDocument()
     expect(screen.getByText('Done (1)')).toBeInTheDocument()
     expect(within(rowOf('Paid Kwame')).getByText('Paid')).toBeInTheDocument()
@@ -655,10 +704,10 @@ describe('the Done section (P2-24)', () => {
     expect(button(rowOf('Paid Kwame'), /create invoice/i)).not.toBeInTheDocument()
   })
 
-  it('an active visit whose invoice is paid stays off the list, as before', async () => {
+  it('an active visit whose invoice is paid stays on the list among the visits to do, not under Done (P2-208)', async () => {
     await renderLens([visit('Arrived Ama'), invoiced('Paid Kwame', 'paid')])
 
-    expect(screen.queryByRole('link', { name: 'Paid Kwame' })).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Paid Kwame' })).toBeInTheDocument()
     expect(screen.queryByText(/Done \(/)).not.toBeInTheDocument()
   })
 
@@ -735,14 +784,14 @@ describe('the Done section (P2-24)', () => {
     await renderLens([
       visit('Arrived Ama'),
       visit('Seated Kofi', { status: 'in_chair' }),
-      // Not listed: its estimate is paid and the visit is still active.
+      // Listed among the visits to do: its invoice is paid, and the visit is still active (P2-208).
       invoiced('Paid Kwame', 'paid'),
       done('Done Efua'),
       // Listed under Done whether paid or not.
       invoiced('Done Paid Yaw', 'paid', { status: 'completed' }),
     ])
 
-    expect(screen.getByText(/2 visits · 2 done/)).toBeInTheDocument()
+    expect(screen.getByText(/3 visits · 2 done/)).toBeInTheDocument()
     const listed = screen
       .getAllByRole('link')
       .filter((a) => a.getAttribute('href')?.startsWith('/patients/'))
@@ -750,14 +799,14 @@ describe('the Done section (P2-24)', () => {
     // The patient links are the ledger links' siblings: names only, one per listed row.
     const names = listed.filter((text) => !/ledger/i.test(text ?? ''))
     expect(names.sort()).toEqual(
-      ['Arrived Ama', 'Seated Kofi', 'Done Efua', 'Done Paid Yaw'].sort()
+      ['Arrived Ama', 'Seated Kofi', 'Paid Kwame', 'Done Efua', 'Done Paid Yaw'].sort()
     )
   })
 
-  it('a day whose visits are all paid off says there are no visits, not an empty list', async () => {
+  it('a day with nothing to list says there are no visits, not an empty list', async () => {
     vi.mocked(getReceptionWorklist).mockResolvedValue({
       success: true,
-      data: { date: '2026-11-11', visits: [invoiced('Paid Kwame', 'paid')] },
+      data: { date: '2026-11-11', visits: [] },
     } as never)
     renderWithRouter(<ReceptionLens date="2026-11-11" />)
 

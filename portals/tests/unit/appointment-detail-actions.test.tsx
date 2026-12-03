@@ -57,6 +57,13 @@ vi.mock('sonner', () => ({
 vi.mock('@/features/appointments/components/appointment-action-dialogs', () => ({
   SendReminderDialog: () => null,
   NoPaymentCheckInDialog: () => null,
+  // The calendar-clock icon opens the card's Reschedule dialog now (P2-203), tested for real in
+  // appointment-detail-cancel-reschedule.test.tsx; the inline form below is reached through Edit.
+  RescheduleAppointmentDialog: () => null,
+}))
+// The cross asks a question first (P2-202), whose paid-notice reads what was paid for the visit.
+vi.mock('@/lib/actions/worklist', () => ({
+  getVisitPaidTotal: vi.fn().mockResolvedValue({ success: true, data: { paidTotal: 0 } }),
 }))
 vi.mock('@/features/payments/components/accept-payment-sheet', () => ({
   AcceptPaymentSheet: (props: StubProps) => {
@@ -76,7 +83,7 @@ vi.mock('@/features/payments/components/accept-payment-sheet', () => ({
 }))
 
 import { AppointmentDetailDialog } from '@/features/appointments/components/appointment-detail-dialog'
-import { updateAppointment } from '@/lib/actions/appointments'
+import { checkInAppointment, updateAppointment } from '@/lib/actions/appointments'
 import { getAppointmentSyncStatus } from '@/lib/actions/google-calendar'
 import { api } from '@/lib/api-client'
 import { renderWithRouter } from './_test-utils'
@@ -235,6 +242,22 @@ describe('Check in opens the shared flow for this visit (F11)', () => {
 
     await waitFor(() => expect(onUpdate).toHaveBeenCalled())
     expect(onOpenChange).toHaveBeenCalledWith(false)
+  })
+
+  // Review M-1: the check-in flow forgets an attempt when it ends, so it relies on its caller to clear the visit it
+  // was given (the details do, with `setCheckInOpen(false)`); a caller that kept it set would see the payment
+  // sheet open again straight after a successful check-in, and a second payment could be taken. `onOpenChange`
+  // is a mock here, so the details stay open and the flow is still mounted: it is the caller that closes it.
+  it('after a successful one-time check-in no payment sheet is open', async () => {
+    const { onUpdate } = mount(visit('scheduled'))
+    fireEvent.click(screen.getByRole('button', { name: 'Check in' }))
+    fireEvent.click(await screen.findByText('stub: payment taken and checked in'))
+    await waitFor(() => expect(onUpdate).toHaveBeenCalled())
+
+    expect(sheet.props?.open).toBe(false)
+    expect(screen.queryByText('stub: payment taken and checked in')).not.toBeInTheDocument()
+    // Nothing asked the server to check the patient in a second time.
+    expect(vi.mocked(checkInAppointment)).not.toHaveBeenCalled()
   })
 })
 
@@ -442,7 +465,8 @@ describe('after Save Changes the dialog shows what was saved (P2-152)', () => {
     expect(screen.getByText('confirmed')).toBeInTheDocument()
     expect(screen.getByText(/3:30 PM\s*-\s*4:00 PM/)).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
+    // Edit's inline form (the Reschedule icon opens the card's dialog now, P2-203).
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     fireEvent.change(await screen.findByLabelText('Time'), { target: { value: '16:30' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
 
@@ -466,7 +490,12 @@ describe('after Save Changes the dialog shows what was saved (P2-152)', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
 
-    expect(await screen.findByText('Bring your X-rays')).toBeInTheDocument()
+    // The Notes box is a textarea (Task 8.22-G, G-1), and a textarea's text is its value, so it matches this
+    // text while the form is still open: wait for the form to be left, then read the Description.
+    await waitFor(() =>
+      expect(screen.queryByPlaceholderText('Add notes...')).not.toBeInTheDocument()
+    )
+    expect(screen.getByText('Bring your X-rays')).toBeInTheDocument()
     expect(screen.queryByText('No description provided.')).not.toBeInTheDocument()
     expect(toast.success).toHaveBeenCalledWith('Appointment updated successfully.')
   })
@@ -478,7 +507,7 @@ describe('after Save Changes the dialog shows what was saved (P2-152)', () => {
     } as never)
     mount(confirmed())
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     fireEvent.change(await screen.findByLabelText('Time'), { target: { value: '16:30' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
 
@@ -491,15 +520,30 @@ describe('after Save Changes the dialog shows what was saved (P2-152)', () => {
   })
 
   it('a cancelled visit reads cancelled at once, and offers nothing more to do', async () => {
-    answerWith({ status: 'cancelled' })
+    // The cross asks first (P2-202) and the question cancels with the card's request, whose answer is the
+    // stored row: `PATCH /api/appointment-workflow/:id/transition`.
+    mockPatch.mockResolvedValue({
+      success: true,
+      data: {
+        id: 'appt-1',
+        patientId: 'pat-1',
+        doctorId: 'doc-1',
+        durationMinutes: 30,
+        type: 'consultation',
+        notes: null,
+        date: START.toISOString(),
+        status: 'cancelled',
+      },
+    } as never)
     mount(confirmed())
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel appointment' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel Appointment' }))
 
     expect(await screen.findByText('cancelled')).toBeInTheDocument()
     expect(screen.queryByText('confirmed')).not.toBeInTheDocument()
     expect(button('Cancel appointment')).not.toBeInTheDocument()
-    expect(toast.success).toHaveBeenCalledWith('Appointment cancelled successfully.')
+    expect(toast.success).toHaveBeenCalledWith('Appointment cancelled')
   })
 
   it('a fresher copy from the parent takes over from what the save answered', async () => {
@@ -509,7 +553,7 @@ describe('after Save Changes the dialog shows what was saved (P2-152)', () => {
     const view = renderWithRouter(
       <AppointmentDetailDialog open onOpenChange={onOpenChange} appointment={first} />
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     fireEvent.change(await screen.findByLabelText('Time'), { target: { value: '16:30' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await screen.findByText('rescheduled')
@@ -695,16 +739,9 @@ describe('the appointment type and the Google Calendar block (P2-07)', () => {
     expect(screen.queryByText(/root_canal/)).not.toBeInTheDocument()
   })
 
-  it('the reschedule form’s read-only Type line says it the same way', async () => {
-    lookup.rows = [{ id: 't-1', name: 'check_up', displayName: 'Check-up' }]
-    mount(efua())
-
-    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
-
-    const typeLabel = await screen.findByText('Type')
-    expect(typeLabel.parentElement).toHaveTextContent('Check-up')
-    expect(typeLabel.parentElement).not.toHaveTextContent('check_up')
-  })
+  // The read-only Type line of the inline Reschedule form went with that form (P2-203): the calendar-clock icon
+  // opens the card's Reschedule dialog now, which shows no type at all, and Edit's form picks the type from a
+  // list written by the clinic. The title above is what still says it.
 
   describe('Google Calendar', () => {
     const SYNC = {

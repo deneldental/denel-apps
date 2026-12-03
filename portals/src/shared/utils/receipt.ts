@@ -7,6 +7,11 @@ import {
   formatReceiptDate,
   hasInvoiceTotals,
   methodStatusSuffix,
+  receiptBalance,
+  receiptNote,
+  receiptReference,
+  receiptService,
+  receiptTotals,
   reversalBanner,
 } from '@/shared/utils/receipt-display'
 
@@ -35,6 +40,10 @@ interface ReceiptData {
   /** 'reversed' | 'partly_reversed' | 'posted'; `amountPaid` counts only payments still in force. */
   status?: 'posted' | 'reversed' | 'partly_reversed'
   reversedAmount?: number
+  /** What the Reference row says: the invoices the payment settled, else its own payment number(s). */
+  invoiceNumbers?: string[]
+  paymentNumbers?: string[]
+  paymentNumber?: string | null
   allocations?: {
     invoiceNumber: string
     invoiceTotal: number | null
@@ -134,16 +143,16 @@ export function generateReceipt(
   if (receiptWindow) {
     // Clear the placeholder before writing the real document.
     receiptWindow.document.open()
-    // Format amounts using centralized utility (amountPaid, balance, and totalAmount are already in cents from database)
+    // Format amounts using centralized utility (amountPaid and balance are already in cents from database)
     const formattedAmountPaid = formatAmount(receiptData.amountPaid)
-    const formattedBalance =
-      receiptData.balance !== undefined && receiptData.balance !== null
-        ? formatAmount(receiptData.balance)
-        : null
-    const formattedTotalAmount =
-      receiptData.totalAmount !== undefined && receiptData.totalAmount !== null
-        ? formatAmount(receiptData.totalAmount)
-        : null
+    // The Service, Notes, Balance and Reference rows are decided in `receipt-display.ts`, once, for this document
+    // and for the on-screen slip (`receipt-view-dialog.tsx`): the two carry the same rows in the same order
+    // (Task 8.22-E-2 and E-6). The invoice's Total is printed once, in the totals block, never again after Balance.
+    const service = receiptService(receiptData)
+    const note = receiptNote(receiptData.notes, service)
+    const reference = receiptReference(receiptData)
+    const balance = receiptBalance(receiptData)
+    const formattedBalance = balance !== null ? formatAmount(balance) : null
 
     const methods =
       receiptData.methods && receiptData.methods.length > 0
@@ -344,15 +353,15 @@ export function generateReceipt(
                 : `
             <div class="row">
               <span class="label">Service:</span>
-              <span class="value">${escapeHtml(truncateService(receiptData.paymentFor))}</span>
+              <span class="value">${escapeHtml(truncateService(service))}</span>
             </div>`
             }
             ${
-              receiptData.notes
+              note
                 ? `
             <div class="row" style="flex-direction: column;">
               <span class="label">Notes:</span>
-              <span class="value" style="text-align: left; font-size: 12px;">${escapeHtml(receiptData.notes)}</span>
+              <span class="value" style="text-align: left; font-size: 12px;">${escapeHtml(note)}</span>
             </div>`
                 : ''
             }
@@ -363,26 +372,36 @@ export function generateReceipt(
               hasInvoiceTotals(receiptData.allocations)
                 ? (
                     () => {
-                      const subtotal = receiptData.allocations!.reduce(
-                        (acc, a) => acc + (a.invoiceSubtotal || 0),
-                        0
-                      )
-                      const taxes = receiptData.allocations!.reduce(
-                        (acc, a) => acc + (a.invoiceTaxTotal || 0),
-                        0
-                      )
+                      // Subtotal - Discount + Surcharge + Taxes = Total, from the invoices' own figures.
+                      const t = receiptTotals(receiptData.allocations)
                       return `
             <div class="row">
               <span class="label">Subtotal:</span>
-              <span>GHS ${formatAmount(subtotal)}</span>
-            </div>
+              <span>GHS ${formatAmount(t.subtotal)}</span>
+            </div>${
+              t.discount > 0
+                ? `
+            <div class="row">
+              <span class="label">Discount:</span>
+              <span>-GHS ${formatAmount(t.discount)}</span>
+            </div>`
+                : ''
+            }${
+              t.surcharge > 0
+                ? `
+            <div class="row">
+              <span class="label">Surcharge:</span>
+              <span>GHS ${formatAmount(t.surcharge)}</span>
+            </div>`
+                : ''
+            }
             <div class="row">
               <span class="label">Taxes:</span>
-              <span>GHS ${formatAmount(taxes)}</span>
+              <span>GHS ${formatAmount(t.taxes)}</span>
             </div>
             <div class="row" style="margin-bottom: 10px;">
               <span class="label">Total:</span>
-              <span>GHS ${formatAmount(subtotal + taxes)}</span>
+              <span>GHS ${formatAmount(t.total)}</span>
             </div>`
                     }
                   )()
@@ -434,11 +453,11 @@ export function generateReceipt(
                 : ''
             }
             ${
-              formattedTotalAmount !== null
+              reference
                 ? `
-            <div class="balance-row">
-              <span>Total Amount:</span>
-              <span>GHS ${formattedTotalAmount}</span>
+            <div class="row" style="margin-top: 6px;">
+              <span class="label">Reference:</span>
+              <span class="value">${escapeHtml(reference)}</span>
             </div>`
                 : ''
             }
@@ -447,10 +466,6 @@ export function generateReceipt(
           <div class="footer">
             <div class="footer-left">
               <p>Thank you!</p>
-              <div style="margin-top: 10px; font-weight: bold; font-size: 11px; color: #000;">
-                Please Note that Payments Made are Non-refundable.
-              </div>
-              
               <div class="qr-code">
                 <img 
                   src="https://api.qrserver.com/v1/create-qr-code/?size=100x100&data=https://deneldental.com/scan" 
@@ -568,30 +583,18 @@ export async function generatePaymentReceipt(params: PaymentReceiptParams) {
 
   const branding = await loadBranding()
 
-  // Fetch rich receipt data if we have a paymentId
-  let allocations: ReceiptData['allocations'] | undefined
-  let methods: ReceiptData['methods'] | undefined
-  let finalAmountPaid = amountPaidCents
-  let finalBalance = balanceCents
-  let finalTotalAmount = totalAmountCents
-  let finalPaymentFor = treatmentTypes
   // The payment was just made, so "now" is its moment unless the server tells us better.
-  let generatedAt = new Date().toISOString()
+  const madeAt = new Date().toISOString()
 
+  // Fetch rich receipt data if we have a paymentId: the SAME answer the in-page receipt is drawn from, and every
+  // field of it that the document prints is used (Task 8.22-E-6), so a check-in's receipt carries the rows
+  // Receive Payment's does (the visit, the reference) and not a thinner copy of them.
+  let server: Partial<ReceiptData> | undefined
   if (paymentId) {
     try {
       const { api } = await import('@/lib/api-client')
-      const res = await api.get<any>(`/api/payments/${paymentId}/receipt`)
-      if (res.data) {
-        if (res.data.allocations) allocations = res.data.allocations
-        if (res.data.methods) methods = res.data.methods
-        if (res.data.amountPaid != null) finalAmountPaid = res.data.amountPaid
-        if (res.data.totalAmount != null) finalTotalAmount = res.data.totalAmount
-        if (res.data.balance != null) finalBalance = res.data.balance
-        if (res.data.paymentFor) finalPaymentFor = res.data.paymentFor
-        // The payment's own moment (ISO-8601), the same as on every reprint.
-        if (res.data.generatedAt) generatedAt = res.data.generatedAt
-      }
+      const res = await api.get<Partial<ReceiptData>>(`/api/payments/${paymentId}/receipt`)
+      if (res.data) server = res.data
     } catch (error) {
       console.error('Failed to fetch rich receipt data:', error)
     }
@@ -599,17 +602,24 @@ export async function generatePaymentReceipt(params: PaymentReceiptParams) {
 
   const receiptData: ReceiptData = {
     patientName,
-    appointmentDate: appointmentIso,
-    amountPaid: finalAmountPaid,
-    totalAmount: finalTotalAmount,
-    balance: finalBalance,
+    // The visit the caller names, else the visit the payment is linked to (a check-in's payment names its visit).
+    appointmentDate: appointmentIso ?? toIsoText(server?.appointmentDate),
+    amountPaid: server?.amountPaid ?? amountPaidCents,
+    totalAmount: server?.totalAmount ?? totalAmountCents,
+    balance: server?.balance ?? balanceCents,
     paymentType: paymentMethod,
-    methods,
-    paymentFor: finalPaymentFor, // Use treatment types or backend paymentFor
+    methods: server?.methods,
+    paymentFor: server?.paymentFor || treatmentTypes, // Use treatment types or backend paymentFor
     notes: additionalNotes, // Use additional notes in the notes field
-    allocations, // Included for the rich tabular receipt
+    allocations: server?.allocations, // Included for the rich tabular receipt
+    invoiceNumbers: server?.invoiceNumbers,
+    paymentNumbers: server?.paymentNumbers,
+    paymentNumber: server?.paymentNumber,
+    status: server?.status,
+    reversedAmount: server?.reversedAmount,
     ...clinicDetailsFrom(branding),
-    generatedAt,
+    // The payment's own moment (ISO-8601), the same as on every reprint.
+    generatedAt: server?.generatedAt || madeAt,
   }
 
   generateReceipt(receiptData, autoPrint, receiptWindow)

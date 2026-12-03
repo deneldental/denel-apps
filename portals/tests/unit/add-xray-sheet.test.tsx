@@ -73,7 +73,8 @@ async function fillIn({ type }: { type?: string } = {}) {
     new File(['x'], 'bite.png', { type: 'image/png' })
   )
   if (type) {
-    fireEvent.click(screen.getByRole('combobox', { name: 'X-ray type' }))
+    // The label carries the required mark since Task 8.22-B (P2-205), like "Patient *" and "Image *".
+    fireEvent.click(screen.getByRole('combobox', { name: 'X-ray type *' }))
     fireEvent.click(await screen.findByRole('option', { name: type }))
   }
   return { user, onSaved, invalidate }
@@ -117,15 +118,17 @@ describe('AddXraySheet — what the save tells about the charge', () => {
     expect(toast.success).not.toHaveBeenCalled()
   })
 
-  it('tells the person to choose a type when none was chosen', async () => {
-    answerWith({ charged: false, kind: 'skipped', reason: 'no_price' })
+  // Task 8.22-B (P2-205): the type is required, so this sheet can no longer save an X-ray with none (the
+  // old test saved one and read a "choose the type" warning, a sentence that is gone). What is pinned
+  // here is that nothing is sent without a type (`add-xray-sheet-type-required.test.tsx` has the rest).
+  it('saves nothing when no type was chosen: Save X-ray is off, so no X-ray is left unpriced', async () => {
     const { user } = await fillIn()
-    await save(user)
 
-    await waitFor(() => expect(toast.warning).toHaveBeenCalledTimes(1))
-    expect(vi.mocked(toast.warning).mock.calls[0][0]).toMatch(/choose the type/i)
-    // And it is the person's own to fix: the administrator is not blamed.
-    expect(vi.mocked(toast.warning).mock.calls[0][0]).not.toMatch(/administrator/i)
+    expect(screen.getByRole('button', { name: 'Save X-ray' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Save X-ray' }))
+
+    expect(api.post).not.toHaveBeenCalled()
+    expect(toast.warning).not.toHaveBeenCalled()
   })
 
   it('warns when the charge itself failed (the server answered charge: null)', async () => {
@@ -252,7 +255,7 @@ describe('AddXraySheet — the leave-page prompt (Task 8.13)', () => {
     renderWithRouter(<AddXraySheet open onOpenChange={onOpenChange} />)
 
     expect(await screen.findByLabelText('Captured on')).not.toHaveValue('')
-    await screen.findByRole('combobox', { name: 'X-ray type' })
+    await screen.findByRole('combobox', { name: 'X-ray type *' })
     expect(browserAsks()).toBe(false)
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }))

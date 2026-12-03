@@ -91,7 +91,10 @@ export function DoctorDashboardContent({
             <p className="text-3xl font-bold text-blue-900 dark:text-blue-100">
               {stats ? formatCompactNumber(stats.newPatients) : <NotAvailable />}
             </p>
-            <p className="text-xs font-medium text-blue-800 dark:text-blue-300">Registered today</p>
+            {/* The whole clinic's figure, while the three cards beside it are this doctor's own (P2-234). */}
+            <p className="text-xs font-medium text-blue-800 dark:text-blue-300">
+              Registered at the clinic today
+            </p>
           </div>
           <div className="flex flex-col items-end gap-2">
             <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-blue-700 text-white shadow-sm">

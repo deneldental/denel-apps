@@ -145,10 +145,17 @@ export function renderStatementHtml(input: StatementPdfInput): string {
 
   const clinicMeta = [clinicAddress, clinicPhone].filter(Boolean).map(esc).join(' &middot; ')
 
+  // The document's own name: Chromium names the PDF from its <title>, and a viewer without one shows
+  // "about:blank" in its title bar. Plain words, no ids (Task 8.22-E-5, P2-223).
+  const documentTitle = fromDate
+    ? `Statement &mdash; ${esc(patientName)}, ${esc(formatDate(fromDate))} to ${esc(formatDate(toDate))}`
+    : `Statement &mdash; ${esc(patientName)}, all activity to ${esc(formatDate(toDate))}`
+
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<title>${documentTitle}</title>
 <style>
   @page { size: A4; }
   * { box-sizing: border-box; }
@@ -204,6 +211,9 @@ export function renderStatementHtml(input: StatementPdfInput): string {
   .totals .row .num { font-variant-numeric: tabular-nums; }
   .totals .row.grand { border-top: 2px solid #0f172a; margin-top: 4px; font-weight: 700; font-size: 13px; color: #0f172a; }
   .note-text { font-size: 9.5px; color: #6b7280; margin: 8px 0 0; text-align: right; }
+  /* The block that shows the statement adding up stays whole: a page break never leaves "Opening balance" alone
+     at the foot of one page and the rest on the next. The older name is for a renderer that does not know the new one. */
+  .totals-block { break-inside: avoid; page-break-inside: avoid; }
   .footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #e5e7eb;
     font-size: 9px; color: #9ca3af; display: flex; justify-content: space-between; }
 </style>
@@ -261,17 +271,19 @@ export function renderStatementHtml(input: StatementPdfInput): string {
     </tbody>
   </table>
 
-  <div class="totals">
-    ${totalsRow('Opening balance', esc(formatGhs(opening)))}
-    ${totalsRow('Charges', signedTotal(totals.charges, '+'))}
-    ${totalsRow('Payments received', signedTotal(totals.received, '-'))}
-    ${totalsRow('Payments reversed', signedTotal(totals.reversed, '+'))}
-    ${totalsRow('Refunds', signedTotal(totals.refunds, '+'))}
-    ${totalsRow('Credit notes', signedTotal(totals.creditNotes, '-'))}
-    ${totals.adjustments !== 0 ? totalsRow('Credit adjusted by the clinic', adjusted(totals.adjustments)) : ''}
-    ${totalsRow('Closing balance', esc(formatGhs(totals.closing)), 'grand')}
-  </div>
-  <p class="note-text">The closing balance is where your account stood at the end of this period. What you owe today, and any credit you hold, are shown at the top of this page.</p>
+  <section class="totals-block">
+    <div class="totals">
+      ${totalsRow('Opening balance', esc(formatGhs(opening)))}
+      ${totalsRow('Charges', signedTotal(totals.charges, '+'))}
+      ${totalsRow('Payments received', signedTotal(totals.received, '-'))}
+      ${totalsRow('Payments reversed', signedTotal(totals.reversed, '+'))}
+      ${totalsRow('Refunds', signedTotal(totals.refunds, '+'))}
+      ${totalsRow('Credit notes', signedTotal(totals.creditNotes, '-'))}
+      ${totals.adjustments !== 0 ? totalsRow('Credit adjusted by the clinic', adjusted(totals.adjustments)) : ''}
+      ${totalsRow('Closing balance', esc(formatGhs(totals.closing)), 'grand')}
+    </div>
+    <p class="note-text">The closing balance is where your account stood at the end of this period. What you owe today, and any credit you hold, are shown at the top of this page.</p>
+  </section>
 
   <div class="footer">
     <span>Generated ${esc(formatDateTime(generatedAt))} by ${esc(generatedByName)}</span>

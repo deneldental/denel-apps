@@ -124,6 +124,19 @@ export async function checkInAppointment(id: string, body: CheckInRequest) {
   return api.post<CheckInData>(`/api/appointment-workflow/${id}/check-in`, body)
 }
 
+/**
+ * Mark a visit completed: the workflow's `complete` transition, the request Appointment Details sends for its
+ * "Mark completed" (Task 8.22-C-2). A completed visit cannot be reopened. `overrideReason` is an
+ * administrator's reason (3+ characters) for changing a visit from a previous day; the server refuses the
+ * change without it.
+ */
+export async function completeAppointment(id: string, overrideReason?: string) {
+  return api.patch<Record<string, unknown>>(`/api/appointment-workflow/${id}/transition`, {
+    action: 'complete',
+    ...(overrideReason ? { overrideReason } : {}),
+  })
+}
+
 export async function updateAppointment(
   id: string,
   data: Partial<typeof appointments.$inferInsert>,

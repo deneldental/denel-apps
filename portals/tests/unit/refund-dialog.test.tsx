@@ -33,6 +33,7 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }))
 
+import { toast } from 'sonner'
 import { RefundDialog } from '@/features/payments/components/refund-dialog'
 import { postRefund } from '@/lib/actions/credit-notes'
 import { getPatientCredit } from '@/lib/actions/payments-v2'
@@ -263,5 +264,68 @@ describe('the Refund dialog', () => {
     expect(await screen.findByText(/could not be read/i)).toBeInTheDocument()
     expect(screen.queryByText('Refund exceeds available credit')).not.toBeInTheDocument()
     expect(postButton()).toBeDisabled()
+  })
+})
+
+// Task 8.22-B (P2-206): a refund lowers the wallet, which the patient's ledger draws as its Wallet card (and
+// lists among its transactions). The dialog refreshed only the credit read behind it, so the ledger's cards
+// read the wallet from before the refund until the page was reloaded. It now tells the ledger and the rest
+// of the patient's money screens (`patientMoneyKeys`) as well.
+describe('after a refund is posted', () => {
+  // Task 8.22-E fix round 1 (M-3): the receptionist posts deposit refunds, and a journal-entry number is an
+  // accountant's reference. The toast keeps the payment number (the one she can find on the Payments page)
+  // and drops the entry, even though the server answers with both.
+  it('says the refund is done and names its payment number, with no journal-entry number', async () => {
+    const { onPosted } = mount()
+    await creditShown()
+
+    fireEvent.change(amountBox(), { target: { value: '40' } })
+    fireEvent.click(postButton())
+
+    await waitFor(() => expect(onPosted).toHaveBeenCalledTimes(1))
+    expect(toast.success).toHaveBeenCalledTimes(1)
+    expect(toast.success).toHaveBeenCalledWith('Refunded — payment PAY-0009')
+    expect(vi.mocked(toast.success).mock.calls[0][0]).not.toMatch(/JE/)
+  })
+
+  it('says only that it was refunded when the server sent no payment number', async () => {
+    vi.mocked(postRefund).mockResolvedValue({ success: true } as never)
+    const { onPosted } = mount()
+    await creditShown()
+
+    fireEvent.change(amountBox(), { target: { value: '40' } })
+    fireEvent.click(postButton())
+
+    await waitFor(() => expect(onPosted).toHaveBeenCalledTimes(1))
+    expect(toast.success).toHaveBeenCalledWith('Refunded')
+  })
+
+  it('the patient’s ledger, side pin and plan lists are told they are out of date, with the credit read', async () => {
+    const { queryClient, onPosted } = mount()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    await creditShown()
+
+    fireEvent.change(amountBox(), { target: { value: '40' } })
+    fireEvent.click(postButton())
+
+    await waitFor(() => expect(onPosted).toHaveBeenCalledTimes(1))
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.patients.credit('pat-1') })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.patients.balance('pat-1') })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.patients.summary('pat-1') })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.paymentPlans.all })
+  })
+
+  it('a refund the server refused refreshes only what it re-reads: the credit', async () => {
+    vi.mocked(postRefund).mockResolvedValue({ success: false, error: 'The bank said no' })
+    const { queryClient, onPosted } = mount()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    await creditShown()
+
+    fireEvent.change(amountBox(), { target: { value: '40' } })
+    fireEvent.click(postButton())
+
+    await waitFor(() => expect(postRefund).toHaveBeenCalledTimes(1))
+    expect(onPosted).not.toHaveBeenCalled()
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.patients.balance('pat-1') })
   })
 })

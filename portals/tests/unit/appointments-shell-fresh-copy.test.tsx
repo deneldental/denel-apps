@@ -13,7 +13,7 @@
  * shell with a new list of new objects, as a refetch hands one over.
  */
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/lib/actions/appointments', () => ({
   updateAppointment: vi.fn().mockResolvedValue({ success: true }),
@@ -44,6 +44,13 @@ vi.mock('sonner', () => ({
 vi.mock('@/features/appointments/components/appointment-action-dialogs', () => ({
   SendReminderDialog: () => null,
   NoPaymentCheckInDialog: () => null,
+  // The calendar-clock icon opens the card's Reschedule dialog now (P2-203); these tests reach the inline
+  // form through Edit, which is the one that still saves through the dialog's own Save Changes.
+  RescheduleAppointmentDialog: () => null,
+}))
+// The red cross asks a question first (P2-202), whose paid-notice reads what was paid for the visit.
+vi.mock('@/lib/actions/worklist', () => ({
+  getVisitPaidTotal: vi.fn().mockResolvedValue({ success: true, data: { paidTotal: 0 } }),
 }))
 vi.mock('@/features/payments/components/accept-payment-sheet', () => ({
   AcceptPaymentSheet: () => null,
@@ -77,6 +84,7 @@ vi.mock('@/features/appointments/components/appointment-calendar', () => ({
 
 import { AppointmentsShell } from '@/features/appointments/components/appointments-shell'
 import { updateAppointment } from '@/lib/actions/appointments'
+import { api } from '@/lib/api-client'
 import { renderWithRouter } from './_test-utils'
 
 beforeAll(() => {
@@ -90,6 +98,15 @@ beforeAll(() => {
     unobserve() {}
     disconnect() {}
   } as unknown as typeof ResizeObserver
+})
+// Edit's form reads the patient for its picker (the Reschedule icon used to open a form with no picker, and
+// these tests now reach the inline form through Edit): nothing here is about that read, but an unanswered one
+// is an unhandled rejection in the run.
+beforeEach(() => {
+  vi.mocked(api.get).mockResolvedValue({
+    success: true,
+    data: { id: 'pat-a1', name: 'Patient a1', phone: '0240000001' },
+  } as never)
 })
 afterEach(() => {
   vi.clearAllMocks()
@@ -242,7 +259,7 @@ describe('the dialog keeps the freshest copy of the open visit (m1)', () => {
   it('(a) the saved answer is shown even when a reload swapped the row while the save was on its way', async () => {
     const view = renderWithRouter(shell([row('a1')]))
     await open('a1')
-    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     fireEvent.change(await screen.findByLabelText('Time'), { target: { value: '16:30' } })
     let answer: (value: unknown) => void = () => undefined
     vi.mocked(updateAppointment).mockImplementation(
@@ -278,9 +295,11 @@ describe('the dialog keeps the freshest copy of the open visit (m1)', () => {
     await open('a1')
     // A reload replaces the row the dialog shows, before anyone presses Cancel.
     view.rerender(shell([row('a1', { confirmationResponse: 'yes' })]))
-    vi.mocked(updateAppointment).mockResolvedValue(answered({ status: 'cancelled' }) as never)
+    // The cross asks first (P2-202); the question cancels with the card's request, whose answer is the row.
+    vi.mocked(api.patch).mockResolvedValue(answered({ status: 'cancelled' }) as never)
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel appointment' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel Appointment' }))
     expect(await screen.findByText('cancelled')).toBeInTheDocument()
 
     // The page reloads: its list no longer holds a cancelled visit.
@@ -294,7 +313,7 @@ describe('the dialog keeps the freshest copy of the open visit (m1)', () => {
   it('a NEWER row from the list is never hidden by an older saved answer', async () => {
     const view = renderWithRouter(shell([row('a1')]))
     await open('a1')
-    fireEvent.click(screen.getByRole('button', { name: 'Reschedule' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     fireEvent.change(await screen.findByLabelText('Time'), { target: { value: '16:30' } })
     vi.mocked(updateAppointment).mockResolvedValue(
       answered({

@@ -32,3 +32,20 @@ export function visitNoteLine(input: {
 }): string {
   return `${input.label}: ${input.text} (${input.by}, ${clinicStamp(input.at)})`
 }
+
+/**
+ * Puts a line the server adds (a `visitNoteLine`) after what a visit's notes already say, on a line of its
+ * own (Task 8.22-G, G-1, P2-237). The notes are plain text with a `\n` between lines; the details box keeps
+ * the break when it prints them (`whitespace-pre-line`). Joined with a space, the booking note and the check-in
+ * line ran together: "Guide visit: doctor first Checked in without payment: ...".
+ *
+ * This is the one place a line is joined: the check-in (`lib/appointment-checkin.ts`) and the status
+ * transitions that take a note (no-show, cancel; `routes/appointment-workflow.ts`) both call it. Notes with
+ * nothing in them (null, empty, only spaces or breaks) start with the line, with no leading break; notes that
+ * end in spaces or a break lose that end first, so no blank line is left between the two. Notes already stored
+ * are never rewritten.
+ */
+export function appendVisitNote(existing: string | null | undefined, line: string): string {
+  const kept = existing?.trimEnd()
+  return kept ? `${kept}\n${line}` : line
+}

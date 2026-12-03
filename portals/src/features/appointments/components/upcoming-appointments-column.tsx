@@ -22,6 +22,7 @@ import {
   SendReminderDialog,
 } from '@/features/appointments/components/appointment-action-dialogs'
 import { BlockTimeSheet } from '@/features/appointments/components/block-time-sheet'
+import { CancelAppointmentDialog } from '@/features/appointments/components/cancel-appointment-dialog'
 import { CheckInFlow } from '@/features/appointments/components/check-in-flow'
 import {
   type WebsiteBooking,
@@ -50,7 +51,6 @@ import {
 import { Label } from '@/shared/components/ui/label'
 import { ScrollArea } from '@/shared/components/ui/scroll-area'
 import { Textarea } from '@/shared/components/ui/textarea'
-import { VisitPaidNotice } from '@/shared/components/visit-paid-notice'
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -195,7 +195,9 @@ export function UpcomingAppointmentsColumn({
     <div className={`flex flex-col rounded-2xl border bg-card ${className ?? ''}`}>
       {/* Header */}
       <div className="px-4 pt-4 pb-2 flex items-center justify-between gap-2 shrink-0">
-        <h3 className="text-base font-semibold truncate">Today's Appointments</h3>
+        {/* No `truncate`: beside the Walk-in and New buttons the title was cut to "Today's Appoi…" at
+            1440 px. It wraps instead, and a flex item never shrinks below its longest word (G-3a, P2-239). */}
+        <h3 className="text-base font-semibold">Today's Appointments</h3>
         <div className="flex items-center gap-1">
           {!isClinicalUser && activeTab === 'today' && (
             <>
@@ -380,7 +382,6 @@ function TodayTab({
   const [rescheduleAppt, setRescheduleAppt] = useState<AppointmentLike | null>(null)
   const [reminderAppt, setReminderAppt] = useState<AppointmentLike | null>(null)
   const [noShowNote, setNoShowNote] = useState('')
-  const [cancelNote, setCancelNote] = useState('')
   const [processing, setProcessing] = useState<string | null>(null)
 
   async function confirmNoShow() {
@@ -397,26 +398,6 @@ function TodayTab({
         onReload()
       } else {
         toast.error((res.error as string) || 'Failed to mark no-show')
-      }
-    } finally {
-      setProcessing(null)
-    }
-  }
-
-  async function confirmCancel() {
-    if (!cancelAppt) return
-    setProcessing(cancelAppt.id)
-    try {
-      const payload: { action: string; notes?: string } = { action: 'cancel' }
-      if (cancelNote.trim()) payload.notes = cancelNote.trim()
-      const res = await api.patch(`/api/appointment-workflow/${cancelAppt.id}/transition`, payload)
-      if (res.success) {
-        toast.success('Appointment cancelled')
-        setCancelAppt(null)
-        setCancelNote('')
-        onReload()
-      } else {
-        toast.error((res.error as string) || 'Failed to cancel')
       }
     } finally {
       setProcessing(null)
@@ -622,54 +603,20 @@ function TodayTab({
         </DialogContent>
       </Dialog>
 
-      {/* Cancel confirmation */}
-      <Dialog
+      {/* Cancel confirmation — the same question the red cross in Appointment Details asks. */}
+      <CancelAppointmentDialog
         open={!!cancelAppt}
         onOpenChange={(v) => {
-          if (!v) {
-            setCancelAppt(null)
-            setCancelNote('')
-          }
+          if (!v) setCancelAppt(null)
         }}
-      >
-        <DialogContent aria-describedby={undefined}>
-          <DialogHeader>
-            <DialogTitle>Cancel appointment</DialogTitle>
-            <DialogDescription>
-              Cancel {cancelAppt?.patient?.name ?? "this patient's"} appointment? The slot will be
-              freed.
-            </DialogDescription>
-          </DialogHeader>
-          {/* What was paid for the visit stays paid: said here, read as the dialog opens (the rows
-              carry no billing data). Nothing for someone who may not read payments. */}
-          {cancelAppt && <VisitPaidNotice appointmentId={cancelAppt.id} />}
-          <div className="space-y-2">
-            <Label htmlFor="cancel-note">Reason (optional)</Label>
-            <Textarea
-              id="cancel-note"
-              placeholder="e.g. patient called to reschedule…"
-              value={cancelNote}
-              onChange={(e) => setCancelNote(e.target.value)}
-              rows={3}
-            />
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setCancelAppt(null)
-                setCancelNote('')
-              }}
-            >
-              Keep
-            </Button>
-            <Button variant="destructive" onClick={confirmCancel} disabled={!!processing}>
-              {processing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-              Cancel Appointment
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        appointment={cancelAppt}
+        onCancelled={() => {
+          setCancelAppt(null)
+          onReload()
+        }}
+        // The card behind the question shows it is busy while the cancel is on its way.
+        onBusyChange={(busy) => setProcessing(busy && cancelAppt ? cancelAppt.id : null)}
+      />
     </>
   )
 }

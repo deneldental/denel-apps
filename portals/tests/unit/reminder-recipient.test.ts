@@ -8,7 +8,7 @@
  * the server would have texted it. `reminderRecipient` is the server's rule, for the dialog.
  */
 import { describe, expect, it } from 'vitest'
-import { reminderRecipient } from '@/shared/utils/reminder-recipient'
+import { reminderRecipient, reminderRecipientLabel } from '@/shared/utils/reminder-recipient'
 
 describe('reminderRecipient', () => {
   it('an adult is the patient, at their own number', () => {
@@ -124,5 +124,40 @@ describe('reminderRecipient', () => {
             JSON.stringify({ phone, isChild, guardianPhone })
           ).toBe(expected)
         }
+  })
+})
+
+// Task 8.22-E-3 (P2-221): the words both reminder questions use for the recipient.
+describe('reminderRecipientLabel', () => {
+  it('is the name alone for an adult, and for a child reached on their own number', () => {
+    expect(
+      reminderRecipientLabel(reminderRecipient({ name: 'Ama Mensah', phone: '0240000001' }))
+    ).toBe('Ama Mensah')
+    expect(
+      reminderRecipientLabel(
+        reminderRecipient({ name: 'Kojo Mensah', isChild: true, phone: '0240000009' })
+      )
+    ).toBe('Kojo Mensah')
+  })
+
+  it('names the guardian and whose text it is for a child reached through a guardian', () => {
+    expect(
+      reminderRecipientLabel(
+        reminderRecipient({
+          name: 'Kojo Mensimah',
+          isChild: true,
+          guardianName: 'Abena Mensimah',
+          guardianPhone: '0200000002',
+        })
+      )
+    ).toBe('Abena Mensimah (guardian of Kojo)')
+  })
+
+  it('says "Parent/Guardian" for a guardian with no stored name', () => {
+    expect(
+      reminderRecipientLabel(
+        reminderRecipient({ name: 'Kojo Mensimah', isChild: true, guardianPhone: '0200000002' })
+      )
+    ).toBe('Parent/Guardian (guardian of Kojo)')
   })
 })

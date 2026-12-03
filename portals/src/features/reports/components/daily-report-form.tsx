@@ -41,6 +41,7 @@ import { InventoryMultiSelect } from '@/shared/components/ui/inventory-multisele
 import { Label } from '@/shared/components/ui/label'
 import { ProductsMultiSelect } from '@/shared/components/ui/products-multiselect'
 import { Textarea } from '@/shared/components/ui/textarea'
+import { useExpenseCategoryLabel, usePaymentMethodLabel } from '@/shared/hooks/use-lookup-label'
 import { surfaceApiError } from '@/shared/lib/api-error'
 import { isSameLocalDay, localDateISO, parseLocalDate } from '@/shared/lib/dates'
 import { centsToInput, formatCurrency, inputToCents } from '@/shared/utils/currency'
@@ -164,6 +165,11 @@ export function DailyReportForm({
     enabled: canReadExpenses,
   })
   const expenses = expensesQuery.data ?? []
+  // An expense's category and method as the clinic names them (the lookups the expense forms read), never the
+  // stored slug ("Lab Work", "Mobile Money", not "Lab_work", "mobile_money"). Read only once there is an
+  // expense to name.
+  const categoryLabel = useExpenseCategoryLabel({ enabled: expenses.length > 0 })
+  const methodLabel = usePaymentMethodLabel({ enabled: expenses.length > 0 })
 
   const patientsQuery = useApiQuery<Patient[]>(queryKeys.patients.list(), () => getPatients())
   const patients = patientsQuery.data ?? []
@@ -287,11 +293,22 @@ export function DailyReportForm({
   // would hand every line over unchecked or, worse, drop them.
   // Until it has been done, the retail is not worked out (`cartWaitsForHandOver` below): a report must never
   // be made, and the draft emptied, before the lines the draft holds are in it.
+  // The draft is TODAY's (P2-215): a report for any other date takes none of it, so when the date leaves the
+  // cart's day the lines the hand-over put in are taken back out (what the person picked by hand stays), and
+  // moving back to the cart's day hands them over again.
   const [cartHandedOver, setCartHandedOver] = useState(false)
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the list first settles (`productsSettled`), not on every refetch of it: a refetch must not put the cart's quantities back over what the person has changed since
   useEffect(() => {
+    if (selectedDate !== todaySalesCart.date) {
+      if (preloadedProducts.length > 0) {
+        const handedOverIds = new Set(preloadedProducts.map((line) => line.id))
+        setSelectedProducts((prev) => prev.filter((line) => !handedOverIds.has(line.id)))
+        setPreloadedProducts([])
+      }
+      setCartHandedOver(false)
+      return
+    }
     if (!productsSettled) return
-    if (selectedDate !== todaySalesCart.date) return
     const handedOver = cartLinesForReport(todaySalesCart.items, products)
     if (handedOver.length > 0) {
       setPreloadedProducts(handedOver)
@@ -715,13 +732,15 @@ export function DailyReportForm({
           {dailyExpenses.map((expense) => (
             <Card key={expense.id}>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-semibold capitalize">
-                  {expense.category}
+                <CardTitle className="text-sm font-semibold">
+                  {categoryLabel(expense.category)}
                 </CardTitle>
               </CardHeader>
               <CardContent className="text-sm text-muted-foreground">
                 <div className="flex items-center justify-between">
-                  <span>{expense.paymentMethod || 'Expense'}</span>
+                  <span>
+                    {expense.paymentMethod ? methodLabel(expense.paymentMethod) : 'Expense'}
+                  </span>
                   <span className="font-semibold text-foreground">
                     {formatCurrency(expense.amount)}
                   </span>

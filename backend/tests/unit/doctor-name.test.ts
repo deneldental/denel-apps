@@ -5,6 +5,7 @@
  * (routes/doctors.ts), so a sender that read only `doctor.user.name` said "with your doctor" while the
  * appointment list, which normalises the two sources, named him. `doctorDisplayName` is the one rule.
  */
+import { withDoctorTitle as sharedRule } from '@denel/utils'
 import { describe, expect, it } from 'vitest'
 import { doctorDisplayName, withDoctorTitle } from '../../src/lib/doctor-name'
 
@@ -76,50 +77,48 @@ describe('doctorDisplayName', () => {
   })
 })
 
-// Task 8.9, fix round 1 (review Minor 4): three routes wrote their own "Dr." step with a case-sensitive
-// `startsWith('Dr. ') || startsWith('Dr ')`, so a login named "DR. kofi" was "Dr. DR. kofi" in the lists
-// and "DR. kofi" in the text and on the page. `withDoctorTitle` is the one rule, and `doctorDisplayName`
-// uses it.
+// Fix round 1 of Task 8.22-F (I-2): the rule itself (which names already carry a title, what "Drew" is, spaces, a
+// blank name) lives once, in `@denel/utils` (`packages/utils/src/doctor-title.test.ts` holds the table of names).
+// `withDoctorTitle` here is that function, re-exported under the name the server's files have always imported it
+// by; these tests prove the wiring and that `doctorDisplayName` uses it.
 describe('withDoctorTitle', () => {
-  it('a bare name gets "Dr. " in front', () => {
+  it('is the shared rule itself, not a copy of it', () => {
+    expect(sharedRule).toBeTypeOf('function')
+    expect(withDoctorTitle).toBe(sharedRule)
+  })
+
+  it('answers as the shared rule does: a plain name is titled, a titled one is left as it was typed', () => {
     expect(withDoctorTitle('Kofi Asante')).toBe('Dr. Kofi Asante')
-    expect(withDoctorTitle('Unknown')).toBe('Dr. Unknown')
-  })
-
-  it('a name that already carries the title is returned as it is, whatever the dot or the capitals', () => {
-    for (const name of [
-      'Dr. Kofi Asante',
-      'Dr Kofi Asante',
-      'DR. kofi asante',
-      'dr kofi',
-      'DR kofi',
-    ]) {
-      expect(withDoctorTitle(name), name).toBe(name)
-    }
-    // The title on its own is the title, not a name to be titled again.
-    expect(withDoctorTitle('Dr')).toBe('Dr')
-    expect(withDoctorTitle('Dr.')).toBe('Dr.')
-  })
-
-  it('a name that merely begins with those letters is a name (Drew, Draper, Drake)', () => {
-    expect(withDoctorTitle('Drew Mensah')).toBe('Dr. Drew Mensah')
-    expect(withDoctorTitle('Draper')).toBe('Dr. Draper')
-    expect(withDoctorTitle('drake owusu')).toBe('Dr. drake owusu')
-  })
-
-  it('an empty or blank name stays as it is: there is nobody to title', () => {
-    expect(withDoctorTitle('')).toBe('')
-    expect(withDoctorTitle('   ')).toBe('   ')
-  })
-
-  it('spaces round the name neither hide a title nor come along with the name', () => {
-    expect(withDoctorTitle(' Dr. Kofi Asante ')).toBe(' Dr. Kofi Asante ')
-    expect(withDoctorTitle('  Kofi Asante ')).toBe('Dr. Kofi Asante')
+    expect(withDoctorTitle('Mr Dan')).toBe('Mr Dan')
   })
 
   it('is the rule doctorDisplayName uses: the same answer for the same name', () => {
-    for (const name of ['Kofi Asante', 'Dr. Kofi Asante', 'DR. kofi', 'Drew Mensah', 'dr kofi']) {
+    for (const name of [
+      'Kofi Asante',
+      'Dr. Kofi Asante',
+      'DR. kofi',
+      'Drew Mensah',
+      'dr kofi',
+      'Mr Dan',
+      'Prof. Kofi',
+    ]) {
       expect(withDoctorTitle(name), name).toBe(doctorDisplayName({ user: { name } }))
     }
+  })
+})
+
+// Task 8.22-F (P2-235): "Mr Dan" was listed, printed and texted as "Dr. Mr Dan": the rule knew only the title
+// "Dr". A name that already starts with an honorific keeps it as it was typed, and is not titled again.
+describe('doctorDisplayName and the other honorifics', () => {
+  it('keeps the honorific of a login, a specialist’s login and a specialist', () => {
+    expect(doctorDisplayName({ user: { name: 'Mr Dan' } })).toBe('Mr Dan')
+    expect(doctorDisplayName({ user: null, specialist: { name: 'Mrs Ama', user: null } })).toBe(
+      'Mrs Ama'
+    )
+    expect(
+      doctorDisplayName({ user: null, specialist: { name: 'M.', user: { name: ' Prof. Kofi ' } } })
+    ).toBe('Prof. Kofi')
+    // A plain name is still titled, so the rule did not stop doing its job.
+    expect(doctorDisplayName({ user: { name: 'Dan' } })).toBe('Dr. Dan')
   })
 })

@@ -44,6 +44,8 @@ vi.mock('sonner', () => ({
 vi.mock('@/features/appointments/components/appointment-action-dialogs', () => ({
   SendReminderDialog: () => null,
   NoPaymentCheckInDialog: () => null,
+  // The dialog renders the card's Reschedule dialog now (P2-203); nothing here is about it.
+  RescheduleAppointmentDialog: () => null,
 }))
 // Stub that behaves like a plan payment that has just been posted: the real sheet
 // closes itself, then reports success.

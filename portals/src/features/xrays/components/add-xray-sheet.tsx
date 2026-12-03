@@ -23,6 +23,7 @@ import { apiErrorMessage } from '@/shared/lib/api-error'
 import { localDateISO, parseLocalDate } from '@/shared/lib/dates'
 import type { XrayCharge } from '../types'
 import { chargeRefreshKeys, xrayChargeMessage } from '../utils/charge-message'
+import { XrayTypeField } from './xray-type-field'
 
 interface AddXraySheetProps {
   open: boolean
@@ -31,7 +32,6 @@ interface AddXraySheetProps {
 }
 
 type Patient = { id: string; name: string; patientId: string | null }
-type XrayType = { id: string; name: string; displayName: string; active: boolean }
 /** `/api/doctors` rows carry the doctor's name in `user.name`; a row from elsewhere may carry it as `name`. */
 type Doctor = { id: string; user?: { name?: string | null } | null; name?: string | null }
 
@@ -64,13 +64,6 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
     isDirty,
     onClose: () => onOpenChange(false),
   })
-
-  const xrayTypesQuery = useApiQuery<XrayType[]>(
-    queryKeys.xrays.types(),
-    () => api.get<XrayType[]>('/api/xrays/types'),
-    { enabled: open, select: (rows) => rows.filter((t) => t.active) }
-  )
-  const xrayTypes = xrayTypesQuery.data ?? []
 
   const doctorsQuery = useApiQuery<Doctor[]>(
     queryKeys.doctors.list(),
@@ -135,6 +128,11 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
       toast.error('Select a patient')
       return
     }
+    // An X-ray with no type is charged nothing and cannot be priced afterwards: the type is required.
+    if (!typeId) {
+      toast.error('Select an X-ray type')
+      return
+    }
     if (!file) {
       toast.error('Choose an image file')
       return
@@ -170,7 +168,7 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
         const takenBy = chosenDoctor ? doctorName(chosenDoctor) : null
         const { charge } = await saveMutation.mutateAsync({
           patientId,
-          xrayTypeId: typeId || null,
+          xrayTypeId: typeId,
           imageUrl: up.url,
           origin: 'internal',
           // parseLocalDate avoids the UTC midnight off-by-one for users west of UTC
@@ -207,7 +205,7 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
         size="md"
         submitLabel="Save X-ray"
         submitting={isSubmitting}
-        submitDisabled={!patientId || !file}
+        submitDisabled={!patientId || !typeId || !file}
         onSubmit={handleSubmit}
       >
         <div className="grid gap-5">
@@ -250,28 +248,8 @@ export function AddXraySheet({ open, onOpenChange, onSaved }: AddXraySheetProps)
             )}
           </div>
 
-          {/* X-ray type */}
-          <div className="space-y-2">
-            <Label htmlFor="xray-type">X-ray type</Label>
-            <Select value={typeId} onValueChange={setTypeId}>
-              <SelectTrigger id="xray-type">
-                <SelectValue placeholder="Select a type" />
-              </SelectTrigger>
-              <SelectContent>
-                {xrayTypes.length === 0 ? (
-                  <SelectItem value="_none" disabled>
-                    No types configured
-                  </SelectItem>
-                ) : (
-                  xrayTypes.map((t) => (
-                    <SelectItem key={t.id} value={t.id}>
-                      {t.displayName}
-                    </SelectItem>
-                  ))
-                )}
-              </SelectContent>
-            </Select>
-          </div>
+          {/* X-ray type: required, because the type is what prices the X-ray */}
+          <XrayTypeField value={typeId} onValueChange={setTypeId} />
 
           {/* Doctor */}
           <div className="space-y-2">

@@ -30,6 +30,7 @@ import {
 import { Switch } from '@/shared/components/ui/switch'
 import { useKvSetting } from '@/shared/hooks/use-kv-setting'
 import { useLookup } from '@/shared/hooks/use-lookup'
+import { plainWords } from '@/shared/utils/plain-words'
 
 const KV_KEY = 'finance:petty_cash'
 
@@ -232,10 +233,12 @@ export function PettyCashPolicySection() {
             <div className="divide-y rounded-lg border">
               {categories.map((cat) => {
                 const isPetty = !!cat.isPettyCash
+                // The category as the clinic names it; one with no display name is in plain words, never the slug.
+                const categoryName = cat.displayName?.trim() || plainWords(cat.name)
                 return (
                   <div key={cat.id} className="flex items-center justify-between gap-4 px-4 py-3">
                     <div className="min-w-0">
-                      <p className="font-medium text-sm">{cat.displayName || cat.name}</p>
+                      <p className="font-medium text-sm">{categoryName}</p>
                       <p className="text-xs text-muted-foreground">
                         {isPetty
                           ? `Petty Cash · ${REF_LABELS[cat.pettyRefType ?? 'none']}`
@@ -271,7 +274,7 @@ export function PettyCashPolicySection() {
                             on ? (cat.pettyRefType ?? 'none') : 'none'
                           )
                         }
-                        aria-label={`Petty cash for ${cat.name}`}
+                        aria-label={`Petty cash for ${categoryName}`}
                       />
                     </div>
                   </div>

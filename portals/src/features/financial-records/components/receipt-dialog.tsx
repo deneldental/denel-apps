@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from '@/shared/components/ui/dialog'
 import { formatCurrency } from '@/shared/utils/currency'
+import { plainWords } from '@/shared/utils/plain-words'
 
 interface ReceiptDialogProps {
   open: boolean
@@ -64,7 +65,7 @@ export function ReceiptDialog({ open, onOpenChange, transaction }: ReceiptDialog
             </div>
             <div className="flex justify-between">
               <span className="text-sm font-medium">Category:</span>
-              <span className="text-sm capitalize">{transaction.category}</span>
+              <span className="text-sm">{plainWords(transaction.category)}</span>
             </div>
             {transaction.description && (
               <div className="flex justify-between">
@@ -79,7 +80,7 @@ export function ReceiptDialog({ open, onOpenChange, transaction }: ReceiptDialog
             )}
             <div className="flex justify-between">
               <span className="text-sm font-medium">Payment Method:</span>
-              <span className="text-sm capitalize">{transaction.paymentMethod || 'Cash'}</span>
+              <span className="text-sm">{plainWords(transaction.paymentMethod || 'Cash')}</span>
             </div>
           </div>
 
@@ -99,11 +100,6 @@ export function ReceiptDialog({ open, onOpenChange, transaction }: ReceiptDialog
           {/* Footer */}
           <div className="text-center text-xs text-muted-foreground pt-2">
             <p>Thank you for your business</p>
-            {transaction.type === 'income' && (
-              <p className="mt-1 font-bold text-foreground">
-                Please Note that Payments Made are Non-refundable.
-              </p>
-            )}
             <p className="mt-1">Transaction ID: {transaction.id.substring(0, 8)}</p>
           </div>
         </div>

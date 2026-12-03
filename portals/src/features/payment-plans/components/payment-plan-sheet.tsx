@@ -1,7 +1,9 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { Pencil, Plus } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { z } from 'zod'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import {
   computePlanTotals,
   makeEmptyLine,
@@ -105,6 +107,7 @@ export function PaymentPlanSheet({
     [isControlled, onOpenChange]
   )
   const { isSubmitting, submit } = useSubmitGuard()
+  const queryClient = useQueryClient()
   const [statusMessage, setStatusMessage] = useState<string | undefined>()
 
   const [additionalNotes, setAdditionalNotes] = useState('')
@@ -366,6 +369,9 @@ export function PaymentPlanSheet({
             return
           }
           toast.success('Payment plan created.')
+          // A new plan raises (or converts) the master invoice: what the patient owes, their plans and the
+          // plan lists all changed. Every caller gets it, not just the ledger tab (P2-206).
+          invalidatePatientMoney(queryClient, patientId)
         }
         setOpen(false)
         resetFields()

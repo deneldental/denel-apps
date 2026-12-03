@@ -3,6 +3,7 @@ import { toast } from 'sonner'
 import { IssueCreditNoteDialog } from '@/features/credit-notes/components/issue-credit-note-dialog'
 import { RefundDialog } from '@/features/payments/components/refund-dialog'
 import { ReversePaymentDialog } from '@/features/payments/components/reverse-payment-dialog'
+import { refundWaysSentence } from '@/features/payments/refund-ways'
 import { type LedgerInvoice, listInvoices, voidInvoice } from '@/lib/actions/invoices-v2'
 import { getPayments } from '@/lib/actions/payments'
 import { getPatientsWithCredit, type PatientWithCredit } from '@/lib/actions/payments-v2'
@@ -23,6 +24,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/shared/components/ui
 import { VoidDocumentDialog } from '@/shared/components/void-document-dialog'
 import { useAsyncResource } from '@/shared/hooks/use-async-resource'
 import { formatCurrency } from '@/shared/utils/currency'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
 
 // ── Shared row shapes ────────────────────────────────────────────────────────
 
@@ -38,27 +40,40 @@ type ReversiblePayment = {
   patient?: { id: string; name: string } | null
 }
 
+/**
+ * The tabs the page can draw, in order. The third is the administrator's (a credit note or a void writes down
+ * what a patient owes), so the sentence under the title and the tab strip both come from the tabs the role is
+ * shown: a page must not count three ways above two tabs (P2-222).
+ */
+const REFUND_TABS = [
+  { value: 'deposit-refunds', label: 'Deposit refunds', adminOnly: false },
+  { value: 'reversals', label: 'Payment reversals', adminOnly: false },
+  { value: 'credit-notes', label: 'Credit notes & voids', adminOnly: true },
+] as const
+
 export default function RefundsPage() {
   // Credit notes and invoice voids write down what a patient owes — admin-only.
   // Reversals stay open to reception (they undo a mis-keyed payment, and every
   // one is logged onto that day's report).
   const isAdmin = usePermissions()?.isAdmin ?? false
+  const tabs = REFUND_TABS.filter((t) => isAdmin || !t.adminOnly)
 
   return (
     <div className="p-6 space-y-4">
       <header>
         <h1 className="text-2xl font-semibold">Refunds &amp; Reversals</h1>
         <p className="text-sm text-muted-foreground mt-1">
-          Three ways to give money back or undo a charge. Pick the one that matches the situation —
-          each posts the correct accounting entry.
+          {refundWaysSentence(tabs.map((t) => t.label))}
         </p>
       </header>
 
       <Tabs defaultValue="deposit-refunds" className="w-full">
         <TabsList>
-          <TabsTrigger value="deposit-refunds">Deposit refunds</TabsTrigger>
-          <TabsTrigger value="reversals">Payment reversals</TabsTrigger>
-          {isAdmin && <TabsTrigger value="credit-notes">Credit notes &amp; voids</TabsTrigger>}
+          {tabs.map((t) => (
+            <TabsTrigger key={t.value} value={t.value}>
+              {t.label}
+            </TabsTrigger>
+          ))}
         </TabsList>
 
         <TabsContent value="deposit-refunds" className="mt-4">
@@ -66,7 +81,7 @@ export default function RefundsPage() {
         </TabsContent>
 
         <TabsContent value="reversals" className="mt-4">
-          <PaymentReversalsTab />
+          <PaymentReversalsTab isAdmin={isAdmin} />
         </TabsContent>
 
         {isAdmin && (
@@ -179,7 +194,7 @@ function DepositRefundsTab() {
 
 // ── Tab 2: Payment reversals (undo a posted payment) ─────────────────────────
 
-function PaymentReversalsTab() {
+function PaymentReversalsTab({ isAdmin }: { isAdmin: boolean }) {
   const fetchPosted = useCallback(async () => {
     const res = await getPayments()
     if (!res.success) return { success: false as const, error: res.error }
@@ -209,11 +224,13 @@ function PaymentReversalsTab() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
-        Posted patient payments. Reversing one posts a reversing journal entry, rolls back the
-        invoice balance(s) it settled, and flips the payment to <strong>reversed</strong>. A payment
-        made from the patient’s credit gives that credit back; any other payment also takes back the
-        credit it created. Use this when a payment was recorded in error — not to reduce what a
-        patient owes (issue a credit note for that).
+        Posted patient payments. Reversing one cancels it: if it paid an invoice, the invoice goes
+        back to what the patient still owes, and the payment is marked <strong>reversed</strong>. A
+        payment made from the patient’s credit gives that credit back; any other payment also takes
+        back the credit it created. Use this when a payment was recorded in error
+        {isAdmin
+          ? ' — not to reduce what a patient owes (use Credit notes & voids for that).'
+          : '.'}
       </p>
 
       <Input
@@ -274,6 +291,7 @@ function PaymentReversalsTab() {
           paymentId={target.id}
           paymentLabel={target.paymentNumber}
           amount={target.amount}
+          patientId={target.patient?.id}
           onReversed={() => {
             setTarget(null)
             refresh()
@@ -366,9 +384,7 @@ function CreditNotesTab() {
                 </TableCell>
                 <TableCell className="font-medium">{inv.patient?.name ?? 'Unknown'}</TableCell>
                 <TableCell>
-                  <Badge variant="outline" className="capitalize">
-                    {String(inv.status).replace('_', ' ')}
-                  </Badge>
+                  <Badge variant="outline">{invoiceStatusLabel(inv.status)}</Badge>
                 </TableCell>
                 <TableCell className="text-right font-mono">
                   {formatCurrency(Number(inv.balance))}

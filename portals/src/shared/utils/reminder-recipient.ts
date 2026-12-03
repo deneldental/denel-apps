@@ -27,6 +27,20 @@ export interface ReminderRecipient {
   aboutName: string | null
 }
 
+/**
+ * The recipient as a person reads it in a question before a text goes out: the name and, when the reader is
+ * a guardian, whom the text is about, "Abena Mensimah (guardian of Kojo)". One rule for the appointment
+ * reminder's question and the overdue reminder's (Task 8.22-E-3, P2-221), so neither can name the child
+ * where the guardian will read it.
+ */
+export function reminderRecipientLabel(
+  recipient: Pick<ReminderRecipient, 'name' | 'aboutName'>
+): string {
+  return recipient.aboutName
+    ? `${recipient.name} (guardian of ${recipient.aboutName})`
+    : recipient.name
+}
+
 export function reminderRecipient(
   patient: ReminderRecipientInput | null | undefined
 ): ReminderRecipient {

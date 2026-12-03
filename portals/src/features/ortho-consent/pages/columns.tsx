@@ -1,6 +1,7 @@
 import type { ColumnDef } from '@tanstack/react-table'
 import { format } from 'date-fns'
 import { Download, Eye, Trash2, Upload } from 'lucide-react'
+import { consentFormUploaded } from '@/features/ortho-consent/consent-form-uploaded'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -80,7 +81,11 @@ export const columns: ColumnDef<OrthoConsent>[] = [
     header: 'Uploaded At',
     cell: ({ row }) => {
       const uploadedAt = row.original.uploadedAt
-      if (!uploadedAt) return <span className="text-muted-foreground text-sm">-</span>
+      // A date only for a form that was uploaded: an Unsigned patient can carry a date of the row's own, and
+      // showing it looked like an upload that had not happened (P2-233).
+      if (!uploadedAt || !consentFormUploaded(row.original)) {
+        return <span className="text-muted-foreground text-sm">—</span>
+      }
       return <div className="text-sm">{format(new Date(uploadedAt), 'MMM dd, yyyy')}</div>
     },
   },

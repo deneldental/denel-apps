@@ -1,6 +1,7 @@
 import { CheckCircle2, Flag, Loader2, Paperclip, PiggyBank, Receipt } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { pettyTotalsWindow } from '@/features/petty-cash/lib/totals-window'
 import {
   confirmPettyTransaction,
   flagPettyTransaction,
@@ -32,6 +33,7 @@ import {
 } from '@/shared/components/ui/select'
 import { Textarea } from '@/shared/components/ui/textarea'
 import { cedisToCents, formatAmount } from '@/shared/utils/currency'
+import { plainWords } from '@/shared/utils/plain-words'
 
 const ghs = (n: number) => `GHS ${formatAmount(Number(n))}`
 const fmtDate = (s: string) => {
@@ -45,6 +47,10 @@ const fmtDate = (s: string) => {
     return s
   }
 }
+
+// A day typed into a From or To box, written the way `fmtDate` writes a date. A bare day read as a moment is
+// midnight UTC, which is the evening before west of Greenwich: noon keeps it on its own day in any time zone.
+const fmtDay = (isoDay: string) => fmtDate(`${isoDay}T12:00:00`)
 
 const STATUS_BADGE: Record<
   string,
@@ -217,7 +223,14 @@ export function PettyTransactionsTab() {
           value={loading ? '—' : String(totals.count)}
           icon={Receipt}
         />
-        <StatCard label="Total spent" value={loading ? '—' : ghs(totals.amount)} icon={Receipt} />
+        {/* Adds up the rows listed below, which the filters narrow; the box balance counts only what was spent
+            since its own start and leaves flagged rows out (P2-216), so the card says which window it counts
+            and whether flagged rows are in it. */}
+        <StatCard
+          label={`Total spent (${pettyTotalsWindow({ from, to, status }, fmtDay)})`}
+          value={loading ? '—' : ghs(totals.amount)}
+          icon={Receipt}
+        />
         <StatCard
           label="Pending"
           value={loading ? '—' : String(pending)}
@@ -284,7 +297,9 @@ export function PettyTransactionsTab() {
                 return (
                   <tr key={t.id} className="border-t align-top">
                     <td className="whitespace-nowrap px-3 py-2">{fmtDate(t.date)}</td>
-                    <td className="px-3 py-2">{t.categoryDisplay || t.category}</td>
+                    <td className="px-3 py-2">
+                      {t.categoryDisplay?.trim() || plainWords(t.category)}
+                    </td>
                     <td className="px-3 py-2">
                       <div>{t.pettyRefName || t.paidTo || '—'}</div>
                       {t.pettyRefContact && (

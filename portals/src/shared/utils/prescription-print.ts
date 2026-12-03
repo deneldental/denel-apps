@@ -65,8 +65,11 @@ function text(value: unknown): string {
   return ''
 }
 
-/** "5" is five days; text the doctor wrote ("until finished") is kept as written. */
-function durationText(duration: unknown): string | null {
+/**
+ * "5" is five days ("1" is one day); text the doctor wrote ("until finished") is kept as written; blank is no text.
+ * The paper prints it, and the case page's prescription card reads it through the same rule (Task 8.22-F, P2-231).
+ */
+export function durationText(duration: unknown): string | null {
   const days = text(duration)
   if (!days) return null
   if (!Number.isFinite(Number(days))) return days

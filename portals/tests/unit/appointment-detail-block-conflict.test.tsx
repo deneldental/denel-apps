@@ -41,6 +41,8 @@ vi.mock('sonner', () => ({
 vi.mock('@/features/appointments/components/appointment-action-dialogs', () => ({
   SendReminderDialog: () => null,
   NoPaymentCheckInDialog: () => null,
+  // The dialog renders the card's Reschedule dialog now (P2-203); nothing here is about it.
+  RescheduleAppointmentDialog: () => null,
 }))
 vi.mock('@/features/payments/components/accept-payment-sheet', () => ({
   AcceptPaymentSheet: () => null,

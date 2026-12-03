@@ -10,8 +10,10 @@
  * only ran when another visit was opened.
  *
  * The form is now seeded when the visit is opened and again when the form is LEFT (Save or Cancel), and not
- * while the same visit is being edited. What the dialog SHOWS still follows the list (the read-only lines of
- * the Reschedule form, the read view once the form is left).
+ * while the same visit is being edited. What the dialog SHOWS still follows the list (the read view once the
+ * form is left). Task 8.22-A (P2-203): the calendar-clock icon no longer turns the details into a second inline
+ * form; it opens the card's Reschedule dialog, handed the visit as it was when the icon was pressed, and the
+ * time typed there survives a reload the same way (the second block below).
  *
  * The shell and the dialog are real, as in `appointments-shell-fresh-copy.test.tsx`; the page's reload is the
  * test re-rendering the shell with a new list of new objects.
@@ -45,10 +47,18 @@ vi.mock('@/shared/hooks/use-permissions', () => ({
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }))
-vi.mock('@/features/appointments/components/appointment-action-dialogs', () => ({
-  SendReminderDialog: () => null,
-  NoPaymentCheckInDialog: () => null,
-}))
+// The real Reschedule dialog runs (the calendar-clock icon opens the card's own, P2-203); the two this file
+// does not touch are stand-ins.
+vi.mock(
+  '@/features/appointments/components/appointment-action-dialogs',
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import('@/features/appointments/components/appointment-action-dialogs')
+    >()),
+    SendReminderDialog: () => null,
+    NoPaymentCheckInDialog: () => null,
+  })
+)
 vi.mock('@/features/payments/components/accept-payment-sheet', () => ({
   AcceptPaymentSheet: () => null,
 }))
@@ -153,7 +163,6 @@ async function open(id: string) {
 }
 
 const notesBox = () => screen.findByPlaceholderText('Add notes...')
-const timeBox = () => screen.findByLabelText('Time')
 
 /** The page reloads its list: NEW objects, the visit's row changed in a field the form does not hold. */
 async function reload(
@@ -205,19 +214,26 @@ describe('an open Edit form keeps what was typed when the list hands over a new 
   })
 })
 
-describe('an open Reschedule form keeps the time that was moved (I1)', () => {
-  it('the Time typed survives a reload, while the read-only lines follow the new row', async () => {
+// The calendar-clock icon opens the card's "Reschedule appointment" dialog now (P2-203), not an inline form. The
+// dialog fills its boxes from the visit it is handed, so the details hand it the visit as it was when the icon
+// was pressed: a reload that brings a new object for the same visit must not wipe the time that was moved.
+describe('an open Reschedule dialog keeps the time that was moved (I1)', () => {
+  const newTimeBox = () => screen.findByLabelText('New time *')
+
+  it('the time typed survives a reload, while the details behind the dialog follow the new row', async () => {
     const view = renderWithRouter(shell([row('a1')]))
     await open('a1')
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }))
-    fireEvent.change(await timeBox(), { target: { value: '16:30' } })
+    fireEvent.change(await newTimeBox(), { target: { value: '16:30' } })
 
-    // Someone corrected the patient's name on the record: the Reschedule form shows it, read-only.
+    // Someone corrected the patient's name on the record: the details behind the dialog show it.
     await reload(view, [row('a1', { patient: { name: 'Patient a1 (corrected)' } })])
 
-    expect(await timeBox()).toHaveValue('16:30')
-    // The form is kept; what the dialog shows still follows the list.
+    expect(await newTimeBox()).toHaveValue('16:30')
     expect(screen.getByText('Patient a1 (corrected)')).toBeInTheDocument()
+    // And the old name is gone from the details behind it. (The dialog's own sentence still names the visit as
+    // it was when the clock was pressed, inside a longer sentence: "For Patient a1. Pick a new date ...", so it
+    // is not an exact match for this text.)
     expect(screen.queryByText('Patient a1')).not.toBeInTheDocument()
   })
 
@@ -225,10 +241,10 @@ describe('an open Reschedule form keeps the time that was moved (I1)', () => {
     const view = renderWithRouter(shell([row('a1')]))
     await open('a1')
     fireEvent.click(await screen.findByRole('button', { name: 'Reschedule' }))
-    fireEvent.change(await timeBox(), { target: { value: '16:30' } })
+    fireEvent.change(await newTimeBox(), { target: { value: '16:30' } })
     await reload(view, [row('a1', { confirmationResponse: 'yes' })])
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save new time' }))
 
     await waitFor(() => expect(updateAppointment).toHaveBeenCalledTimes(1))
     const sent = vi.mocked(updateAppointment).mock.calls[0][1] as { date: Date }
@@ -283,7 +299,12 @@ describe('leaving the form starts the next one from the latest copy (I1)', () =>
 
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
 
-    expect(await screen.findByText('Bring your X-rays')).toBeInTheDocument()
+    // The Notes box is a textarea (Task 8.22-G, G-1), and a textarea's text is its value, so it matches this
+    // text while the form is still open: wait for the form to be left, then read the Description.
+    await waitFor(() =>
+      expect(screen.queryByPlaceholderText('Add notes...')).not.toBeInTheDocument()
+    )
+    expect(screen.getByText('Bring your X-rays')).toBeInTheDocument()
     expect(screen.queryByText('No description provided.')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
     expect(await notesBox()).toHaveValue('Bring your X-rays')

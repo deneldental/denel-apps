@@ -14,7 +14,11 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { installRadixPolyfills } from './_service-lines-kit'
 import { renderWithRouter } from './_test-utils'
 
-vi.mock('@/shared/utils/prescription-print', () => ({ generatePrescriptionReceipt: vi.fn() }))
+// Only the print is a spy: the drug card on the sheet reads the paper's own `durationText` from the same module.
+vi.mock('@/shared/utils/prescription-print', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/shared/utils/prescription-print')>()),
+  generatePrescriptionReceipt: vi.fn(),
+}))
 vi.mock('@/lib/branding-context', () => ({ useBranding: vi.fn() }))
 vi.mock('@/lib/actions/drug-frequencies', () => ({
   getDrugFrequencies: vi.fn(async () => ({ success: true, data: [] })),

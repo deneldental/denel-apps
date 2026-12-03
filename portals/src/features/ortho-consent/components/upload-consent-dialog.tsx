@@ -1,8 +1,7 @@
 import { Loader2, Upload } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { uploadConsentForm } from '@/lib/actions/ortho-consent'
-import { api } from '@/lib/api-client'
+import { storeConsentScan, uploadConsentForm } from '@/lib/actions/ortho-consent'
 import { useApiMutation } from '@/lib/query'
 import { queryKeys } from '@/lib/query-keys'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
@@ -82,19 +81,16 @@ export function UploadConsentDialog({
 
     await submit(async () => {
       // Step 1: send the scan; the server checks it (a PDF of two pages) and stores it as it is, or
-      // between the clinic's own cover and pages where an operator configured them
+      // between the clinic's own cover and pages where an operator configured them. Without the stored
+      // file's address nothing is saved: a Signed row with an empty link opens nothing (P2-199).
       const processingToastId = toast.loading('Processing consent form...')
 
-      const formData = new FormData()
-      formData.append('file', file)
-      formData.append('patientName', patient.name)
-
-      const processResult = await api.post<{ url: string }>('/api/ortho-consent/process', formData)
+      const stored = await storeConsentScan(file, patient.name)
 
       toast.dismiss(processingToastId)
 
-      if (!processResult.success) {
-        surfaceApiError(processResult, 'Failed to process consent form')
+      if (!stored.success) {
+        surfaceApiError(stored, 'Failed to process consent form')
         return
       }
 
@@ -104,7 +100,7 @@ export function UploadConsentDialog({
       try {
         await uploadMutation.mutateAsync({
           patientId: patient.id,
-          consentFormUrl: processResult.data?.url ?? '',
+          consentFormUrl: stored.url,
           notes: notes || undefined,
         })
         toast.dismiss(savingToastId)

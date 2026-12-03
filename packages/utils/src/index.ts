@@ -45,6 +45,7 @@ export {
   formatDateTime,
   zonedStartOfDay,
 } from './date'
+export { withDoctorTitle } from './doctor-title'
 export { FIRST_NAME_FALLBACK, firstNameOf } from './first-name'
 export { type DefaultPatientChargeInput, defaultPatientCharge } from './lab-pricing'
 export { Money, type MoneyLike, type RoundingMode } from './money'

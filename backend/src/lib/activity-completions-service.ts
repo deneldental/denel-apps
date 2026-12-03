@@ -6,7 +6,7 @@
  * read; `getCompletedRefIds` lets the Pending list subtract what's already done.
  */
 
-import { and, count, desc, eq } from 'drizzle-orm'
+import { and, count, desc, eq, isNull } from 'drizzle-orm'
 import type { DB } from '../db'
 import { activityCompletions, user } from '../db/schema'
 
@@ -19,7 +19,16 @@ export const ACTIVITY_TYPES = [
 ] as const
 export type ActivityType = (typeof ACTIVITY_TYPES)[number]
 
-/** Mark an activity item done. Idempotent per (activityType, refId). */
+/**
+ * Mark an activity item done. Idempotent per (activityType, refId).
+ *
+ * The first writer of a row may not know what to call it: a recare plan completed through
+ * `PATCH /api/recare/:id` is logged by that route with no label, and the card's own call, which does know
+ * it ("Ama Mensah — Six-month check-up"), comes after. So a second call fills a label that is still empty
+ * and never replaces one that is stored (the UPDATE says `label is null` itself, so two callers cannot
+ * overwrite each other either). A blank label is no label. Who completed it, and when, stay the first
+ * writer's.
+ */
 export async function recordCompletion(
   db: DB,
   p: {
@@ -36,7 +45,18 @@ export async function recordCompletion(
         eq(activityCompletions.refId, p.refId)
       ),
     })
-    if (existing) return existing
+    if (existing) {
+      const label = p.label?.trim() ? p.label : null
+      if (existing.label == null && label) {
+        const [filled] = await db
+          .update(activityCompletions)
+          .set({ label })
+          .where(and(eq(activityCompletions.id, existing.id), isNull(activityCompletions.label)))
+          .returning()
+        return filled ?? existing
+      }
+      return existing
+    }
   }
   const [row] = await db
     .insert(activityCompletions)

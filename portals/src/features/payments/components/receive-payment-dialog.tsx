@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Plus, Trash2, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import {
   type ReceiptDataShape,
   ReceiptViewDialog,
@@ -25,7 +26,6 @@ import {
 } from '@/lib/actions/payments-v2'
 import { api } from '@/lib/api-client'
 import { useApiQuery } from '@/lib/query'
-import { queryKeys } from '@/lib/query-keys'
 import { ConfirmDiscardDialog } from '@/shared/components/confirm-discard-dialog'
 import { PaymentMethodSelect } from '@/shared/components/payment-method-select'
 import { Badge } from '@/shared/components/ui/badge'
@@ -326,6 +326,10 @@ export function ReceivePaymentDialog({
   const ledger = dataQuery.data?.ledger ?? UNKNOWN_LEDGER
   // null = not known (still loading, or the ledger could not be read): never treated as zero.
   const walletBalance = ledger.walletBalance
+  // Wallet credit is a way to pay only while there is some: a wallet that was READ and holds nothing does not
+  // offer it, since choosing it adds nothing (P2-219). An unread wallet keeps the option: the line under
+  // "Payment sources" says the credit could not be loaded.
+  const walletEmpty = walletBalance !== null && walletBalance <= 0
   const outstanding = ledger.outstanding
   const loading = dataQuery.isLoading
   const loadFailed = dataQuery.isError
@@ -496,7 +500,9 @@ export function ReceivePaymentDialog({
   const showReceiptThenFinish = useCallback(
     async (paymentId: string | null) => {
       const finalize = () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.patients.balance(patientId) })
+        // The ledger (Wallet and Outstanding cards, invoices), the side pin's plan cards and the plan
+        // lists: a payment on a plan or on its invoice moves all of them (P2-206).
+        invalidatePatientMoney(queryClient, patientId)
         onOpenChange(false)
         onPosted?.()
       }
@@ -848,6 +854,11 @@ export function ReceivePaymentDialog({
                       <PaymentMethodSelect
                         value={src.method}
                         onValueChange={(v) => updateSource(src.key, { method: v })}
+                        // A source already on the wallet keeps its option, so its box is never left blank
+                        // (the row says the wallet is short).
+                        excludeMethods={
+                          walletEmpty && src.method !== 'wallet' ? ['wallet'] : undefined
+                        }
                         className="h-9"
                       />
                       <Input

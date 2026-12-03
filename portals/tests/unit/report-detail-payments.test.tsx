@@ -13,6 +13,8 @@ vi.mock('@/lib/actions/expenses', () => ({ getExpenses: vi.fn() }))
 vi.mock('@/lib/actions/inventory', () => ({ getInventoryItems: vi.fn() }))
 vi.mock('@/lib/actions/products', () => ({ getProducts: vi.fn() }))
 vi.mock('@/lib/actions/reports', () => ({ getDailyPayments: vi.fn() }))
+// The page names a payment method and an expense category from the lookups (P2-214): stubbed like the rest.
+vi.mock('@/lib/api-client', () => ({ api: { get: vi.fn() } }))
 
 import { ReportDetailContent } from '@/features/reports/components/report-detail-content'
 import type { DailyReport } from '@/features/reports/pages/columns'
@@ -20,6 +22,7 @@ import { getExpenses } from '@/lib/actions/expenses'
 import { getInventoryItems } from '@/lib/actions/inventory'
 import { getProducts } from '@/lib/actions/products'
 import { type DailyPayments, getDailyPayments } from '@/lib/actions/reports'
+import { api } from '@/lib/api-client'
 import { formatCurrency } from '@/shared/utils/currency'
 import { renderWithRouter } from './_test-utils'
 
@@ -73,6 +76,7 @@ function answer(figures: DailyPayments | 'pending' | 'failed') {
 }
 
 beforeEach(() => {
+  vi.mocked(api.get).mockResolvedValue({ success: true, data: [] } as never)
   vi.mocked(getExpenses).mockResolvedValue({ success: true, data: [] } as never)
   vi.mocked(getInventoryItems).mockResolvedValue({ success: true, data: [] } as never)
   vi.mocked(getProducts).mockResolvedValue({ success: true, data: [] } as never)

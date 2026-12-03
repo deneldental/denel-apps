@@ -14,6 +14,7 @@ import { eq } from 'drizzle-orm'
 import { env } from '../config/env'
 import type { getDb } from '../db'
 import { clinicSettings } from '../db/schema'
+import { withDoctorTitle } from './doctor-name'
 import { logger } from './logger'
 
 export const SERVICE_ACCOUNT_CONFIG_KEY = 'integrations:google_service_account_config'
@@ -294,6 +295,14 @@ type SpecialistRow = {
   contactEmail: string | null
 }
 
+/** The name given to a doctor's own calendar when it is created: "Dr. Kofi Asante — Denel", and "Mr Dan — Denel"
+ *  for a name that already carries a title. It goes through the one "Dr." rule (`withDoctorTitle`), the same as
+ *  the lists and the texts; the old private `startsWith('dr')` rule titled "Mr Dan" twice and took "Drew" for a
+ *  title (Task 8.22-F fix round 1, M-9). A calendar that already exists is never renamed. */
+export function doctorCalendarName(specialistName: string): string {
+  return `${withDoctorTitle(specialistName.trim())} — Denel`
+}
+
 /** Resolve (or create) the dedicated Google calendar for a specialist.
  *  Returns the calendarId. On first call, creates a new calendar via the
  *  SA, shares it with the doctor's email if available, and persists the
@@ -312,9 +321,7 @@ export async function ensureDoctorCalendar(
   const { accessToken } = await getServiceAccountAccessToken(db)
 
   // 1. Create a new calendar owned by the SA.
-  const summary = specialist.name.toLowerCase().startsWith('dr')
-    ? `${specialist.name} — Denel`
-    : `Dr. ${specialist.name} — Denel`
+  const summary = doctorCalendarName(specialist.name)
   const createRes = await fetch(`${CALENDAR_BASE}/calendars`, {
     method: 'POST',
     headers: {

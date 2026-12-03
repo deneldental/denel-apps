@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Loader2, Plus, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import { OutstandingInvoicesNotice } from '@/features/payments/components/outstanding-invoices-notice'
 import {
   type PaymentSourceRow,
@@ -136,6 +137,17 @@ function visitInvoiceSmsWarning(
   const headline = invoiceHeadline(invoice, shownTotal)
   const state = invoice.status === 'paid' ? 'paid' : invoiceDueClause(invoice, paidNow)
   return `${headline}${state ? ` and ${state}` : ''}, but SMS failed: ${smsError}`
+}
+
+/**
+ * Whether the methods' total is wrong for the services, from `paymentSourcesBalance` (the services less the
+ * methods, in pesewas). ONE rule for the red words, the greyed button and the refusal in `handleSubmit`: a
+ * payment for services is recorded only when the methods add up to the total exactly, so any difference is
+ * wrong; Create invoice also takes a part payment (the rest stays due on the invoice), so there only going
+ * over is.
+ */
+function methodsDoNotAddUp(createMode: boolean, balance: number): boolean {
+  return createMode ? balance < 0 : balance !== 0
 }
 
 interface OneTimePaymentSheetProps {
@@ -552,11 +564,12 @@ export function OneTimePaymentSheet({
         onSuccess?.({ checkedIn: true })
         return
       }
-      // Money moved, or an invoice was raised, so what the patient's Ledger tab and the "already has
-      // unpaid invoices" notice show is out of date (the same key Receive Payment refreshes when it
-      // posts). A refusal and the "already checked in" answer returned above: they changed nothing. The
-      // patient is read here, before `resetForm()` clears the form.
-      queryClient.invalidateQueries({ queryKey: queryKeys.patients.balance(formData.patientId) })
+      // Money moved, or an invoice was raised, so what the patient's money screens show is out of date:
+      // the Ledger tab and the "already has unpaid invoices" notice, the side pin's Outstanding Balance and
+      // the plan lists (the same set Receive Payment refreshes when it posts). A refusal and the "already
+      // checked in" answer returned above: they changed nothing. The patient is read here, before
+      // `resetForm()` clears the form.
+      invalidatePatientMoney(queryClient, formData.patientId)
       if (result.smsError) {
         toast.warning(
           createdInvoice
@@ -626,10 +639,8 @@ export function OneTimePaymentSheet({
       }
 
       // A payment for services is recorded only when the methods add up to what the services come to
-      // (tax included) exactly: the server refuses any other total. Create invoice also takes a part
-      // payment (the rest stays due on the invoice), so there less is fine and more is not.
-      const off = paymentSourcesBalance(paymentSources, serviceTotal)
-      if (createMode ? off < 0 : off !== 0) {
+      // (tax included): the server refuses any other total (`methodsDoNotAddUp`).
+      if (methodsDoNotAddUp(createMode, paymentSourcesBalance(paymentSources, serviceTotal))) {
         toast.error(
           `Payment methods total ${formatCurrency(paymentSourcesTotalCents(paymentSources))} but services total ${formatCurrency(serviceTotal)}`
         )
@@ -653,7 +664,7 @@ export function OneTimePaymentSheet({
     createMode && balance > 0
       ? `${formatCurrency(balance)} will stay due on the invoice`
       : paymentSourcesBalanceLabel(balance)
-  const balanceIsProblem = createMode ? balance < 0 : balance !== 0
+  const balanceIsProblem = methodsDoNotAddUp(createMode, balance)
   const showBalance = paymentSources.length > 1 || (createMode && balance !== 0)
 
   return (
@@ -712,17 +723,18 @@ export function OneTimePaymentSheet({
                 </div>
               )}
 
-              {/* Before invoicing the same services twice: what the visit already paid at check-in. A
-                  figure that is not the viewer's to know (null) or not given says nothing, and is
-                  never shown as zero. */}
+              {/* Before invoicing the same services twice: what the visit already received at check-in
+                  (the word the day list uses: a plan installment is taken there too, and nothing is
+                  "paid" for until an invoice exists). A figure that is not the viewer's to know (null)
+                  or not given says nothing, and is never shown as zero. */}
               {createMode && typeof visitPaidTotal === 'number' && visitPaidTotal > 0 && (
                 <div
                   role="note"
                   className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200"
                 >
-                  {formatCurrency(visitPaidTotal)} was already paid for this visit at check-in. Add
-                  only the services that payment did not cover; otherwise the patient is charged for
-                  them twice.
+                  {formatCurrency(visitPaidTotal)} was already received for this visit at check-in.
+                  Add only the services that payment did not cover; otherwise the patient is charged
+                  for them twice.
                 </div>
               )}
 
@@ -910,10 +922,17 @@ export function OneTimePaymentSheet({
                   {!createMode && <ArrowLeft className="mr-2 h-4 w-4" />}
                   {createMode ? 'Cancel' : 'Back'}
                 </Button>
+                {/* Greyed while the methods do not add up to the services (`balanceIsProblem`, the rule
+                    the red words under the methods already use): the payment would only be refused. The
+                    refusal in `handleSubmit` stays as a second line of defence (G-2, P2-238): a browser
+                    does not submit a form whose submit button is greyed (Enter does nothing), so only a
+                    programmatic submit reaches it. */}
                 <Button
                   type="submit"
                   disabled={
-                    isSubmitting || lines.length === 0 || (payingNow && paymentSources.length === 0)
+                    isSubmitting ||
+                    lines.length === 0 ||
+                    (payingNow && (paymentSources.length === 0 || balanceIsProblem))
                   }
                 >
                   {isSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}

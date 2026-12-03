@@ -16,6 +16,11 @@ import { CalendarClock, Loader2, Send } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import {
+  isPastVisitReason,
+  PAST_VISIT_REASON_HINT,
+  PAST_VISIT_REASON_MESSAGE,
+} from '@/features/appointments/appointment-actions'
+import {
   type BlockTimeLike,
   DEFAULT_APPOINTMENT_MINUTES,
   findBlockTimeForAppointment,
@@ -42,7 +47,7 @@ import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { surfaceApiError } from '@/shared/lib/api-error'
 import { localDateISO } from '@/shared/lib/dates'
-import { reminderRecipient } from '@/shared/utils/reminder-recipient'
+import { reminderRecipient, reminderRecipientLabel } from '@/shared/utils/reminder-recipient'
 
 // ── Shared minimal appointment shape ─────────────────────────────────────────
 // All three dialogs accept whatever appointment shape the caller has; we read
@@ -169,8 +174,15 @@ interface RescheduleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   appointment: ActionAppointment | null
-  /** Fires after a successful reschedule so the calendar can refetch. */
-  onRescheduled?: () => void
+  /** Fires after a successful reschedule so the calendar can refetch, with the visit as the server answered it. */
+  onRescheduled?: (answer?: unknown) => void
+  /**
+   * The reason an administrator must give to change a visit from a previous day (what is typed in the
+   * details' "Reason for changing this past appointment" box). Leave it out everywhere else; given, a change
+   * without 3 characters of it is not sent, one with it carries it as the override reason, and the dialog says
+   * where that box is (it is behind this window).
+   */
+  overrideReason?: string
 }
 
 /** Build the local YYYY-MM-DD / HH:MM strings the date+time inputs expect. */
@@ -184,6 +196,7 @@ export function RescheduleAppointmentDialog({
   onOpenChange,
   appointment,
   onRescheduled,
+  overrideReason,
 }: RescheduleDialogProps) {
   const [date, setDate] = useState('')
   const [time, setTime] = useState('')
@@ -241,12 +254,18 @@ export function RescheduleAppointmentDialog({
       toast.error('Doctor is unavailable during this time')
       return
     }
+    // An administrator changing a visit from a previous day must say why; the server refuses it otherwise.
+    if (overrideReason !== undefined && !isPastVisitReason(overrideReason)) {
+      toast.error(PAST_VISIT_REASON_MESSAGE)
+      return
+    }
 
     await submit(async () => {
       const res = await updateAppointment(
         appointment.id,
         { date: next, status: 'rescheduled' },
-        sendSms
+        sendSms,
+        overrideReason === undefined ? undefined : overrideReason.trim()
       )
       if (res.success) {
         if (res.smsError) {
@@ -257,7 +276,7 @@ export function RescheduleAppointmentDialog({
           toast.success('Appointment rescheduled')
         }
         onOpenChange(false)
-        onRescheduled?.()
+        onRescheduled?.(res.data)
       } else {
         surfaceApiError(res, 'Failed to reschedule')
       }
@@ -320,6 +339,13 @@ export function RescheduleAppointmentDialog({
               Notify patient by SMS
             </Label>
           </div>
+          {/* The required reason of a past visit is typed on the details behind this window, not here.
+              Said only while it is still missing: once it is typed there is nothing left to ask for. */}
+          {overrideReason !== undefined && !isPastVisitReason(overrideReason) && (
+            <p role="note" className="text-xs text-muted-foreground">
+              {PAST_VISIT_REASON_HINT}
+            </p>
+          )}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isSubmitting}>
@@ -434,8 +460,7 @@ export function SendReminderDialog({
             <div className="flex justify-between gap-2">
               <span className="text-muted-foreground">To</span>
               <span className="font-medium">
-                {recipient.name}
-                {recipient.aboutName ? ` (guardian of ${recipient.aboutName})` : ''}
+                {reminderRecipientLabel(recipient)}
                 {phone ? ` · ${phone}` : ''}
               </span>
             </div>

@@ -16,6 +16,7 @@
  * its own tests. What is real here is the flow's decisions.
  */
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /** The props the stubbed payment sheets and dialogs are given, as the tests use them. */
@@ -100,7 +101,7 @@ vi.mock('@/features/appointments/components/appointment-action-dialogs', () => (
     ) : null,
 }))
 
-import { CheckInFlow } from '@/features/appointments/components/check-in-flow'
+import { CheckInFlow, type CheckInOutcome } from '@/features/appointments/components/check-in-flow'
 import { checkInAppointment } from '@/lib/actions/appointments'
 
 const mockCheckIn = vi.mocked(checkInAppointment)
@@ -285,5 +286,134 @@ describe('no payment, and walking away', () => {
 
     expect(onFinished).toHaveBeenCalledTimes(1)
     expect(onFinished).toHaveBeenCalledWith('checked_in')
+  })
+})
+
+/**
+ * Task 8.22-A (P2-200) — Check In opens again after ANY attempt has ended.
+ *
+ * When an attempt ended, `finish` stored `{ id, stage: null }` for the visit, and the stage is read from that
+ * record for as long as the same visit is shown. The caller clears the visit when the attempt ends, so the
+ * next press of Check In on the SAME card set the same visit again, found the stale record and opened
+ * nothing: no payment sheet until the page was reloaded. It followed the payment sheet's X, its Cancel,
+ * Close on any of the flow's sheets and the Payment plan route. An ended attempt is now forgotten, so the
+ * next press starts at the payment sheet.
+ */
+describe('Check In opens again after an attempt has ended (P2-200)', () => {
+  /**
+   * The caller, as the Today column is: a Check In button sets the visit, and the end of an attempt clears
+   * it (the flow's contract: "the caller closes and refreshes").
+   */
+  function Caller({ onFinished }: { onFinished: (outcome: CheckInOutcome) => void }) {
+    const [visit, setVisit] = useState<typeof APPT | null>(null)
+    return (
+      <>
+        <button type="button" onClick={() => setVisit(APPT)}>
+          press Check In
+        </button>
+        <CheckInFlow
+          appointment={visit}
+          onFinished={(outcome) => {
+            setVisit(null)
+            onFinished(outcome)
+          }}
+        />
+      </>
+    )
+  }
+
+  it('closing the payment sheet, then pressing Check In on the same visit again, opens the sheet again', async () => {
+    const onFinished = vi.fn()
+    render(<Caller onFinished={onFinished} />)
+    click('press Check In')
+    expect(screen.getByText('stub payment sheet')).toBeInTheDocument()
+
+    click('close sheet')
+    await waitFor(() => expect(onFinished).toHaveBeenCalledWith('cancelled'))
+    expect(screen.queryByText('stub payment sheet')).not.toBeInTheDocument()
+
+    click('press Check In')
+    expect(screen.getByText('stub payment sheet')).toBeInTheDocument()
+    // Nothing was asked of the server by walking away and coming back.
+    expect(mockCheckIn).not.toHaveBeenCalled()
+  })
+
+  it('the same when the caller clears the visit and sets it again on a bare re-render', async () => {
+    const { onFinished, rerender } = mount()
+    click('close sheet')
+    await waitFor(() => expect(onFinished).toHaveBeenCalledWith('cancelled'))
+
+    rerender(<CheckInFlow appointment={null} onFinished={onFinished} />)
+    expect(screen.queryByText('stub payment sheet')).not.toBeInTheDocument()
+    rerender(<CheckInFlow appointment={APPT} onFinished={onFinished} />)
+
+    expect(screen.getByText('stub payment sheet')).toBeInTheDocument()
+  })
+
+  it('backing out of the no-payment dialog does not leave the visit stuck either', async () => {
+    const onFinished = vi.fn()
+    render(<Caller onFinished={onFinished} />)
+    click('press Check In')
+    click('choose no payment')
+    click('close no-payment')
+    await waitFor(() => expect(onFinished).toHaveBeenCalledWith('cancelled'))
+    expect(screen.queryByText('stub no-payment dialog')).not.toBeInTheDocument()
+
+    click('press Check In')
+
+    expect(screen.getByText('stub payment sheet')).toBeInTheDocument()
+    expect(screen.queryByText('stub no-payment dialog')).not.toBeInTheDocument()
+  })
+
+  it('"Not now" on the failure notice starts the next press at the payment sheet, not at the notice', async () => {
+    mockCheckIn.mockResolvedValueOnce({ success: false, error: 'boom' } as never)
+    const onFinished = vi.fn()
+    render(<Caller onFinished={onFinished} />)
+    click('press Check In')
+    click('plan paid')
+    await screen.findByRole('heading', { name: /payment recorded.*check-in failed/i })
+
+    click(/^not now$/i)
+    expect(onFinished).toHaveBeenCalledWith('payment_only')
+    expect(screen.queryByRole('heading', { name: /check-in failed/i })).not.toBeInTheDocument()
+
+    click('press Check In')
+    expect(screen.getByText('stub payment sheet')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: /check-in failed/i })).not.toBeInTheDocument()
+  })
+
+  it('a failed check-in still shows the retry notice, and Check in again only checks in', async () => {
+    mockCheckIn.mockResolvedValueOnce({ success: false, error: 'boom' } as never)
+    const onFinished = vi.fn()
+    render(<Caller onFinished={onFinished} />)
+    click('press Check In')
+    click('plan paid')
+
+    // The notice stays (the attempt has not ended) and the payment sheet is not offered again.
+    expect(
+      await screen.findByRole('heading', { name: /payment recorded.*check-in failed/i })
+    ).toBeInTheDocument()
+    expect(onFinished).not.toHaveBeenCalled()
+    expect(screen.queryByText('stub payment sheet')).not.toBeInTheDocument()
+
+    mockCheckIn.mockResolvedValueOnce({ success: true, data: { alreadyCheckedIn: false } } as never)
+    click(/check in again/i)
+
+    await waitFor(() => expect(onFinished).toHaveBeenCalledWith('checked_in'))
+    expect(mockCheckIn).toHaveBeenCalledTimes(2)
+    for (const [, body] of mockCheckIn.mock.calls) {
+      expect(body).toEqual({ paymentRecordedElsewhere: true })
+    }
+  })
+
+  it('a different visit starts at the payment sheet, whatever the first one was doing', () => {
+    const { rerender } = render(<CheckInFlow appointment={APPT} onFinished={vi.fn()} />)
+    click('choose no payment')
+    expect(screen.getByText('stub no-payment dialog')).toBeInTheDocument()
+
+    rerender(<CheckInFlow appointment={{ ...APPT, id: 'appt-2' }} onFinished={vi.fn()} />)
+
+    expect(screen.getByText('stub payment sheet')).toBeInTheDocument()
+    expect(screen.queryByText('stub no-payment dialog')).not.toBeInTheDocument()
   })
 })

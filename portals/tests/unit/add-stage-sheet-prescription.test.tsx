@@ -33,8 +33,12 @@ vi.mock('@/lib/actions/services', () => ({
 vi.mock('@/shared/hooks/use-permissions', () => ({
   usePermissions: () => ({ isAdmin: true, isLoading: false }),
 }))
-// The print and the branding are for the last describe: the sheet hands the print each drug.
-vi.mock('@/shared/utils/prescription-print', () => ({ generatePrescriptionReceipt: vi.fn() }))
+// The print and the branding are for the last describe: the sheet hands the print each drug. Only the print is a
+// spy: the drug card reads the paper's own `durationText` from the same module.
+vi.mock('@/shared/utils/prescription-print', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/shared/utils/prescription-print')>()),
+  generatePrescriptionReceipt: vi.fn(),
+}))
 vi.mock('@/lib/branding-context', () => ({
   useBranding: () => ({ name: 'Denel Dental Clinic', phones: ['0302 000 000'], address: 'Accra' }),
 }))

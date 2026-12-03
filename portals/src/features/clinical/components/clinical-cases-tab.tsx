@@ -233,7 +233,8 @@ export function ClinicalCasesTab({ canEdit = true, canArchive = false }: Props) 
                 <TableHead>Patient</TableHead>
                 <TableHead>Treatment Plan</TableHead>
                 <TableHead className="w-[90px]">Status</TableHead>
-                <TableHead className="w-[130px]">Doctor</TableHead>
+                {/* Who CREATED the case: a case reception's confirm opened lists the receptionist (P2-234). */}
+                <TableHead className="w-[130px]">Created by</TableHead>
                 <TableHead className="w-[140px]">Created</TableHead>
                 <TableHead className="w-[40px]" />
               </TableRow>

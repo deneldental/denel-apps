@@ -24,6 +24,7 @@ import { verifyAdminPassword } from '../lib/archive'
 import { createAuditLog, recordDiffAudit } from '../lib/audit'
 import { logError, logger } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
+import { OUTSTANDING_INVOICE_STATUSES } from '../lib/outstanding-invoice-statuses'
 import { patientAppInvitationText } from '../lib/patient-app-invitation'
 import { AUTO_TAG_NAMES, applyPediatricTag } from '../lib/patient-auto-tag'
 import { contactPhoneOf } from '../lib/patient-contact'
@@ -470,8 +471,7 @@ patientsApp.get('/:patientId/summary', async (c) => {
     // step: the bio pane seeds from this value and is then kept live by the
     // Ledger tab, so a divergence would show as a number that jumps when the
     // user opens the tab.
-    const OUTSTANDING_STATUSES = ['issued', 'partially_paid', 'pending', 'partial', 'overdue']
-    const isOutstanding = (status: string) => OUTSTANDING_STATUSES.includes(status)
+    const isOutstanding = (status: string) => OUTSTANDING_INVOICE_STATUSES.includes(status)
     const remainingOf = (inv: { amount: number; paidAmount: number; balance: number | null }) =>
       inv.balance != null ? Number(inv.balance) : Number(inv.amount) - Number(inv.paidAmount)
     const outstandingBalance = patientInvoices
@@ -642,9 +642,9 @@ patientsApp.get('/:patientId/ledger', async (c) => {
     // Status list spans both the Phase-2 enum (issued / partially_paid) AND
     // the legacy values still present on older rows (pending / partial /
     // overdue). Voided + written-off + paid + draft are excluded — a draft
-    // invoice hasn't posted to AR yet so it shouldn't count as outstanding.
-    const OUTSTANDING_STATUSES = ['issued', 'partially_paid', 'pending', 'partial', 'overdue']
-    const isOutstanding = (status: string) => OUTSTANDING_STATUSES.includes(status)
+    // invoice hasn't posted to AR yet so it shouldn't count as outstanding. The list is
+    // `lib/outstanding-invoice-statuses.ts`, shared with the clinic ledger's Outstanding Invoices.
+    const isOutstanding = (status: string) => OUTSTANDING_INVOICE_STATUSES.includes(status)
     const remainingOf = (inv: { amount: number; paidAmount: number; balance: number | null }) =>
       inv.balance != null ? Number(inv.balance) : Number(inv.amount) - Number(inv.paidAmount)
     const outstandingBalance = patientInvoices

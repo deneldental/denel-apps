@@ -33,6 +33,8 @@ import { Skeleton } from '@/shared/components/ui/skeleton'
 import { VoidDocumentDialog } from '@/shared/components/void-document-dialog'
 import { formatAmount } from '@/shared/utils/currency'
 import { additionalUnitPriceOf } from '@/shared/utils/invoice-line-display'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
+import { receiptTotals } from '@/shared/utils/receipt-display'
 
 interface Props {
   open: boolean
@@ -267,6 +269,13 @@ export function InvoiceViewSheet({
 
 // ── Slip — shared by on-screen and print ────────────────────────────────────
 
+/** A figure of the invoice's header as a number, or null when the row does not carry one (an older server). */
+function headerFigure(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const figure = Number(value)
+  return Number.isFinite(figure) ? figure : null
+}
+
 interface SlipProps {
   invoice: InvoiceDraft
   lines: InvoiceLine[]
@@ -278,6 +287,23 @@ const InvoiceSlip = forwardRef<HTMLDivElement, SlipProps>(function InvoiceSlip(
   { invoice, lines, patientName, clinic },
   ref
 ) {
+  // Subtotal - Discount + Surcharge + Tax = Total, from the invoice's own header figures, worked out by the
+  // one helper the receipts use. It prints the header's own discount and surcharge when they make the total
+  // (an invoice with both shows both) and nets the difference when they do not or the row carries no surcharge.
+  // The rows are drawn only when there is something to break down; an invoice that never stored a subtotal
+  // ("figures unknown": `ownTotals` is false) shows its Total alone, which is always the invoice's own.
+  const totals = receiptTotals([
+    {
+      invoiceSubtotal: Number(invoice.subtotal),
+      invoiceTaxTotal: Number(invoice.taxTotal),
+      invoiceTotal: Number(invoice.total),
+      invoiceDiscountTotal: headerFigure(invoice.discountTotal),
+      invoiceSurchargeTotal: headerFigure(invoice.surchargeTotal),
+    },
+  ])
+  const showBreakdown =
+    totals.ownTotals && (totals.discount > 0 || totals.surcharge > 0 || totals.taxes > 0)
+
   return (
     <div
       ref={ref}
@@ -334,8 +360,8 @@ const InvoiceSlip = forwardRef<HTMLDivElement, SlipProps>(function InvoiceSlip(
             {invoice.invoiceNumber}
           </div>
           <div style={{ marginTop: '8px' }}>
-            <Badge variant="outline" className="text-[10px] capitalize">
-              {String(invoice.status).replace('_', ' ')}
+            <Badge variant="outline" className="text-[10px]">
+              {invoiceStatusLabel(String(invoice.status))}
             </Badge>
           </div>
         </div>
@@ -538,14 +564,14 @@ const InvoiceSlip = forwardRef<HTMLDivElement, SlipProps>(function InvoiceSlip(
       {/* ── Totals ──────────────────────────────────────────────────── */}
       <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
         <div style={{ width: '260px' }}>
-          {Number(invoice.discountTotal) > 0 && (
+          {showBreakdown && (
             <>
-              <TotalRow label="Subtotal" value={ghs(Number(invoice.subtotal))} />
-              <TotalRow
-                label="Discount"
-                value={`−${ghs(Number(invoice.discountTotal))}`}
-                color="#059669"
-              />
+              <TotalRow label="Subtotal" value={ghs(totals.subtotal)} />
+              {totals.discount > 0 && (
+                <TotalRow label="Discount" value={`−${ghs(totals.discount)}`} color="#059669" />
+              )}
+              {totals.surcharge > 0 && <TotalRow label="Surcharge" value={ghs(totals.surcharge)} />}
+              {totals.taxes > 0 && <TotalRow label="Tax" value={ghs(totals.taxes)} />}
             </>
           )}
           <TotalRow label="Total" value={ghs(Number(invoice.total))} bold />

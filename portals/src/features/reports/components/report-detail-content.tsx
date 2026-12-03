@@ -26,6 +26,7 @@ import {
   CardHeader,
   CardTitle,
 } from '@/shared/components/ui/card'
+import { useExpenseCategoryLabel, usePaymentMethodLabel } from '@/shared/hooks/use-lookup-label'
 import { formatCurrency } from '@/shared/utils/currency'
 
 type InventoryItem = typeof items.$inferSelect
@@ -102,6 +103,15 @@ export function ReportDetailContent({ report, onBack }: ReportDetailContentProps
   const inventoryUsed = (report.inventoryUsed as Array<{ id: string; quantity: number }>) || []
   const productsSold = (report.productsSold as Array<{ id: string; quantity: number }>) || []
   const balances = (report.balances as Array<{ method: string; amount: number }>) || []
+
+  // A category and a method as the clinic names them (the lookups the expense forms read), never the stored
+  // slug ("Lab Work", "Mobile Money", not "Lab_work", "Mobile_money"). Each is read only once there is
+  // something to name: the category lookup is answered to a role that can read expenses (a role that only
+  // reads reports has no expense rows here either), the method lookup also for the balances by method.
+  const categoryLabel = useExpenseCategoryLabel({ enabled: dailyExpenses.length > 0 })
+  const methodLabel = usePaymentMethodLabel({
+    enabled: dailyExpenses.length > 0 || balances.length > 0,
+  })
 
   return (
     <div className="flex flex-col gap-6 p-6">
@@ -276,13 +286,15 @@ export function ReportDetailContent({ report, onBack }: ReportDetailContentProps
                 {dailyExpenses.map((expense) => (
                   <Card key={expense.id} className="border">
                     <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-semibold capitalize">
-                        {expense.category}
+                      <CardTitle className="text-sm font-semibold">
+                        {categoryLabel(expense.category)}
                       </CardTitle>
                     </CardHeader>
                     <CardContent className="text-sm text-muted-foreground">
                       <div className="flex items-center justify-between">
-                        <span className="capitalize">{expense.paymentMethod || 'Expense'}</span>
+                        <span>
+                          {expense.paymentMethod ? methodLabel(expense.paymentMethod) : 'Expense'}
+                        </span>
                         <span className="font-semibold text-foreground">
                           {formatCurrency(expense.amount)}
                         </span>
@@ -312,7 +324,7 @@ export function ReportDetailContent({ report, onBack }: ReportDetailContentProps
                     key={index}
                     className="flex items-center justify-between p-3 border rounded-lg"
                   >
-                    <span className="font-medium capitalize">{balance.method}</span>
+                    <span className="font-medium">{methodLabel(balance.method)}</span>
                     <span className="text-lg font-semibold">{formatCurrency(balance.amount)}</span>
                   </div>
                 ))}

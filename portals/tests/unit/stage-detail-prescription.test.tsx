@@ -63,7 +63,9 @@ describe('a new prescription stage’s card', () => {
     const first = within(cardOf('Amoxicillin 500mg'))
     expect(first.getByText('500mg')).toBeInTheDocument()
     expect(first.getByText('TDS')).toBeInTheDocument()
-    expect(first.getByText('5')).toBeInTheDocument()
+    // The length of the course is in days, as the dialog and the printed paper say it (Task 8.22-F, P2-231).
+    expect(first.getByText('5 days')).toBeInTheDocument()
+    expect(first.queryByText('5')).toBeNull()
     expect(screen.getByText('Paracetamol 500mg')).toBeInTheDocument()
     expect(screen.queryByText('Drug 1')).toBeNull()
     expect(screen.getByText('After food')).toBeInTheDocument()
@@ -117,6 +119,62 @@ describe('a new prescription stage’s card', () => {
     const card = within(cardOf('Chlorhexidine rinse'))
     expect(card.getByText('Free text')).toBeInTheDocument()
     expect(card.queryByText(/qty/)).toBeNull()
+  })
+})
+
+// Task 8.22-F-5(b) (P2-231): the card showed Duration as the bare number the form saved ("5") while the dialog and
+// the printed paper said "5 days". It reads through the paper's own rule (`durationText`), so the three agree:
+// a number is days ("1 day" for one), words the doctor wrote are kept as written, and a blank is not drawn.
+describe('the Duration on a prescription card', () => {
+  const durationOf = (duration: unknown) => {
+    render(
+      <StageDataView
+        stage={stage({
+          medications: [{ medication: 'Amoxicillin 500mg', duration, quantity: 21 }],
+        })}
+      />
+    )
+    return within(cardOf('Amoxicillin 500mg'))
+  }
+
+  it('"5" reads "5 days"', () => {
+    const card = durationOf('5')
+    expect(card.getByText('Duration')).toBeInTheDocument()
+    expect(card.getByText('5 days')).toBeInTheDocument()
+  })
+
+  it('"1" reads "1 day", not "1 days"', () => {
+    const card = durationOf('1')
+    expect(card.getByText('1 day')).toBeInTheDocument()
+    expect(card.queryByText('1 days')).toBeNull()
+  })
+
+  it('a number saved as a number reads the same way', () => {
+    expect(durationOf(7).getByText('7 days')).toBeInTheDocument()
+  })
+
+  it('words the doctor wrote are shown as typed', () => {
+    const card = durationOf('2 weeks')
+    expect(card.getByText('2 weeks')).toBeInTheDocument()
+    expect(card.queryByText(/days/)).toBeNull()
+    expect(card.queryByText('2 weeks days')).toBeNull()
+  })
+
+  it('"until finished" is kept as written', () => {
+    expect(durationOf('until finished').getByText('until finished')).toBeInTheDocument()
+  })
+
+  it('a blank or missing duration draws no Duration line at all', () => {
+    expect(durationOf('   ').queryByText('Duration')).toBeNull()
+  })
+
+  it('the older one-drug shape reads in days too', () => {
+    render(
+      <StageDataView
+        stage={stage({ medication: 'Amoxicillin 500mg', dosage: '500mg', duration: '5' })}
+      />
+    )
+    expect(screen.getByText('5 days')).toBeInTheDocument()
   })
 })
 

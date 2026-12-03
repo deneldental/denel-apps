@@ -21,13 +21,22 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/shared/components/ui/dropdown-menu'
+import { useExpenseCategoryLabel, usePaymentMethodLabel } from '@/shared/hooks/use-lookup-label'
 import { formatCurrency } from '@/shared/utils/currency'
 
 export type Expense = typeof expenses.$inferSelect
 
-function ExpenseActions({ expense }: { expense: Expense }) {
+function ExpenseActions({
+  expense,
+  onViewDetails,
+}: {
+  expense: Expense
+  /** Opens the list's details sheet for this expense: what a click on the row does (P2-217). */
+  onViewDetails?: () => void
+}) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const categoryLabel = useExpenseCategoryLabel()
   const [showEditDialog, setShowEditDialog] = useState(false)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   // `DELETE /api/expenses/:id` needs expenses:delete, which the front desk does not hold: without it
@@ -55,7 +64,13 @@ function ExpenseActions({ expense }: { expense: Expense }) {
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem onClick={() => navigate(`/expenses/view/${expense.id}`)}>
+          {/* The details live in a slide-in sheet of the list: `/expenses/view/:id` only redirects back to
+              it, so the item used to do nothing. A table with no sheet to open still goes there. */}
+          <DropdownMenuItem
+            onClick={() =>
+              onViewDetails ? onViewDetails() : navigate(`/expenses/view/${expense.id}`)
+            }
+          >
             <Eye className="mr-2 h-4 w-4" />
             View Details
           </DropdownMenuItem>
@@ -91,11 +106,40 @@ function ExpenseActions({ expense }: { expense: Expense }) {
           onConfirm={handleDelete}
           title="Delete Expense"
           description="Are you sure you want to delete this expense? This action cannot be undone."
-          itemName={`${expense.category} - ${formatCurrency(expense.amount)}`}
+          itemName={`${categoryLabel(expense.category)} - ${formatCurrency(expense.amount)}`}
         />
       )}
     </>
   )
+}
+
+/** The category as the clinic names it (the Expense Categories lookup), with the daily-report lock beside it. */
+function ExpenseCategoryCell({ expense }: { expense: Expense }) {
+  const categoryLabel = useExpenseCategoryLabel()
+  // M5.6 — show a muted lock icon for expenses attached to a daily report.
+  // Visible to all roles; title-attribute doubles as accessible label.
+  const isLocked = Boolean(expense.dailyReportId)
+  return (
+    <div className="flex items-center gap-1.5">
+      <Badge variant="outline">{categoryLabel(expense.category)}</Badge>
+      {isLocked && (
+        <span
+          role="img"
+          aria-label="Locked — attached to a daily report"
+          title="Locked — attached to a daily report"
+          className="inline-flex"
+        >
+          <Lock className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+        </span>
+      )}
+    </div>
+  )
+}
+
+/** The payment method as the clinic names it (the Payment Methods lookup the pickers read). */
+function ExpenseMethodCell({ method }: { method: string | null }) {
+  const methodLabel = usePaymentMethodLabel()
+  return <div>{method ? methodLabel(method) : '-'}</div>
 }
 
 export const columns: ColumnDef<Expense>[] = [
@@ -110,29 +154,7 @@ export const columns: ColumnDef<Expense>[] = [
   {
     accessorKey: 'category',
     header: ({ column }) => <DataTableColumnHeader column={column} title="Category" />,
-    cell: ({ row }) => {
-      const category = row.getValue('category') as string
-      // M5.6 — show a muted lock icon for expenses attached to a daily report.
-      // Visible to all roles; title-attribute doubles as accessible label.
-      const isLocked = Boolean(row.original.dailyReportId)
-      return (
-        <div className="flex items-center gap-1.5">
-          <Badge variant="outline" className="capitalize">
-            {category}
-          </Badge>
-          {isLocked && (
-            <span
-              role="img"
-              aria-label="Locked — attached to a daily report"
-              title="Locked — attached to a daily report"
-              className="inline-flex"
-            >
-              <Lock className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-            </span>
-          )}
-        </div>
-      )
-    },
+    cell: ({ row }) => <ExpenseCategoryCell expense={row.original} />,
     filterFn: (row, id, value) => {
       return value.includes(row.getValue(id))
     },
@@ -165,10 +187,7 @@ export const columns: ColumnDef<Expense>[] = [
   {
     accessorKey: 'paymentMethod',
     header: ({ column }) => <DataTableColumnHeader column={column} title="Payment Method" />,
-    cell: ({ row }) => {
-      const method = row.getValue('paymentMethod') as string
-      return <div className="capitalize">{method ? method.replace('_', ' ') : '-'}</div>
-    },
+    cell: ({ row }) => <ExpenseMethodCell method={row.original.paymentMethod} />,
   },
   {
     accessorKey: 'attachmentUrl',
@@ -190,8 +209,17 @@ export const columns: ColumnDef<Expense>[] = [
   },
   {
     id: 'actions',
-    cell: ({ row }) => {
-      return <ExpenseActions expense={row.original} />
+    cell: ({ row, table }) => {
+      // The list hands the table the handler its row click runs (`meta.onRowClick`, `ExpensesClient`): the menu's
+      // View Details runs it for this row. A table with none (the week page) leaves the item to navigate.
+      const meta = table?.options.meta as { onRowClick?: (expense: Expense) => void } | undefined
+      const onRowClick = meta?.onRowClick
+      return (
+        <ExpenseActions
+          expense={row.original}
+          onViewDetails={onRowClick ? () => onRowClick(row.original) : undefined}
+        />
+      )
     },
   },
 ]

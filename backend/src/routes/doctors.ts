@@ -164,7 +164,9 @@ doctorsApp.get('/me', async (c) => {
           data: {
             id: viaSpecialist.id,
             specialty: viaSpecialist.specialty,
-            name: name && !/^Dr\.? /.test(name) ? `Dr. ${name}` : name,
+            // The one rule (`withDoctorTitle`): this line kept a case-sensitive copy of it that
+            // titled "DR. kofi" and "Mr Dan" a second time.
+            name: name ? withDoctorTitle(name) : name,
           },
         })
       }

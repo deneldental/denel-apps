@@ -2,8 +2,9 @@ import { ChevronDown, Loader2, Lock, LogOut, UserRound } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
+import { clearAlertedAppointments } from '@/features/appointments/alerted-appointments'
+import { lockStation } from '@/features/kiosk/lock-station'
 import { clearTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
-import { lockKiosk } from '@/lib/actions/kiosk'
 import { authClient } from '@/lib/auth-client'
 import { roleLabel } from '@/lib/modules'
 import { cn } from '@/lib/utils'
@@ -44,21 +45,12 @@ function initialsOf(name: string): string {
 export function UserMenu({ user, className }: { user: UserMenuUser | null; className?: string }) {
   const [isSigningOut, setIsSigningOut] = useState(false)
   // sessionStorage is synchronous, so this reads correctly on first render —
-  // no effect needed, and `handleLockStation` full-page-navigates away
+  // no effect needed, and `lockStation` full-page-navigates away
   // whenever it changes, so there's nothing to resync later.
   const [isKioskMode] = useState(() => sessionStorage.getItem('kiosk_mode') === 'true')
 
   const fullName = user?.name || 'User'
   const roleName = roleLabel(user?.roleId || user?.role)
-
-  const handleLockStation = async () => {
-    try {
-      await lockKiosk()
-    } catch {}
-    sessionStorage.removeItem('kiosk_mode')
-    sessionStorage.removeItem('kiosk_operator')
-    window.location.href = '/kiosk'
-  }
 
   // One word for it everywhere (UX-20): the menu item, the toasts, My profile and the HR Sessions tab
   // all say "sign out".
@@ -74,6 +66,8 @@ export function UserMenu({ user, className }: { user: UserMenuUser | null; class
             // The reload clears the page's memory but not today's sales draft, which is kept in this browser's
             // storage: remove it, so it is not the next person's.
             clearTodaySalesCart()
+            // Nor does it clear the bell alerts that rang in this tab (sessionStorage survives a reload).
+            clearAlertedAppointments()
             // Hard reload clears all client-side state/cache
             window.location.href = '/auth/login'
           },
@@ -156,7 +150,7 @@ export function UserMenu({ user, className }: { user: UserMenuUser | null; class
         {isKioskMode && (
           <>
             <DropdownMenuItem
-              onClick={handleLockStation}
+              onClick={lockStation}
               className="cursor-pointer text-sky-700 dark:text-sky-300 font-medium"
             >
               <Lock className="mr-2 h-4 w-4" />

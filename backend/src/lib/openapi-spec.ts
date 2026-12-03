@@ -1880,7 +1880,12 @@ export const openapiSpec = {
       get: {
         tags: ['Finance'],
         summary: 'Outstanding invoices',
-        responses: { '200': { description: 'Unpaid invoices with patient info' } },
+        responses: {
+          '200': {
+            description:
+              'Issued and part-paid invoices that still have a balance, with patient info (a draft, void or written-off invoice is not listed)',
+          },
+        },
       },
     },
     '/api/financials/records': {

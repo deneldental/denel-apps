@@ -20,8 +20,17 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
-import { actionsFor, isYesterday } from '@/features/appointments/appointment-actions'
-import { SendReminderDialog } from '@/features/appointments/components/appointment-action-dialogs'
+import { appointmentAccess } from '@/features/appointments/appointment-access'
+import {
+  canRecordConfirmation,
+  isPastVisitReason,
+  PAST_VISIT_REASON_MESSAGE,
+} from '@/features/appointments/appointment-actions'
+import {
+  RescheduleAppointmentDialog,
+  SendReminderDialog,
+} from '@/features/appointments/components/appointment-action-dialogs'
+import { CancelAppointmentDialog } from '@/features/appointments/components/cancel-appointment-dialog'
 import { CheckInFlow } from '@/features/appointments/components/check-in-flow'
 import { blocksDoctorTime } from '@/features/appointments/conflicts'
 import { updateAppointment } from '@/lib/actions/appointments'
@@ -136,7 +145,12 @@ export function AppointmentDetailDialog({
   const latestAppointment = useRef(appointmentProp)
   latestAppointment.current = appointmentProp
   const [isEditMode, setIsEditMode] = useState(false)
-  const [isRescheduleMode, setIsRescheduleMode] = useState(false)
+  // The red cross and the calendar-clock icon open the card menu's own dialogs (P2-202, P2-203): the question
+  // before a cancel, and "Reschedule appointment". The reschedule dialog is handed the visit as it was when
+  // the icon was pressed, not the live copy: it fills its boxes from the visit it is given, and a reload of
+  // the list hands this dialog a new object for the same visit, which would wipe what was typed.
+  const [showCancelDialog, setShowCancelDialog] = useState(false)
+  const [rescheduleTarget, setRescheduleTarget] = useState<Appointment | null>(null)
   const [isLoading, setIsLoading] = useState(false)
   const [showSendReminderConfirm, setShowSendReminderConfirm] = useState(false)
   const [showNoShowDialog, setShowNoShowDialog] = useState(false)
@@ -302,9 +316,10 @@ export function AppointmentDetailDialog({
   useEffect(() => {
     if (!open) {
       setIsEditMode(false)
-      setIsRescheduleMode(false)
       // A question left open when the visit closed must not be waiting for the next visit.
       setShowCompleteDialog(false)
+      setShowCancelDialog(false)
+      setRescheduleTarget(null)
     }
   }, [open])
 
@@ -313,23 +328,13 @@ export function AppointmentDetailDialog({
   const appointmentDate = new Date(appointment.date)
   const endTime = new Date(appointmentDate.getTime() + (appointment.durationMinutes || 30) * 60000)
 
-  // Past-appointment lock. Threshold: start-of-today. Admins can override but
-  // must enter a reason — handled by the global confirm dialog further down.
-  const startOfToday = new Date()
-  startOfToday.setHours(0, 0, 0, 0)
-  const isPast = appointmentDate < startOfToday
-  // For non-admins, isPast collapses straight into the existing readOnly path
-  // (Edit/Delete buttons in the header + the entire mutation footer disappear).
-  // A completed visit is history (it sits under Done and cannot be reopened): only an
-  // administrator edits it, so a non-admin gets the same read-only details at any date.
-  const lockedForRole =
-    readOnly || (isPast && !isAdmin) || (appointment.status === 'completed' && !isAdmin)
-  const adminCanOverridePast = isPast && isAdmin && !readOnly
-  // Decision D6: a non-admin may still close out YESTERDAY's visit (no-show, or
-  // completed if the patient was here) and nothing else; older is read-only.
-  const closeOutOnly = isPast && !isAdmin && !readOnly && isYesterday(appointmentDate)
-  // A no-show waits for the visit to start (P2-45): the date goes in, so the button is not offered early.
-  const actions = actionsFor(appointment.status, { closeOutOnly, startsAt: appointmentDate })
+  // The past-appointment lock (admins can override with a reason), yesterday's close-out for a non-admin
+  // (decision D6), the read-only path for a completed visit, and what the visit offers: one rule, shared
+  // with reception's Activity list, in `appointmentAccess`.
+  const { isPast, lockedForRole, adminCanOverridePast, closeOutOnly, actions } = appointmentAccess(
+    { status: appointment.status, date: appointmentDate },
+    { isAdmin, readOnly }
+  )
 
   const getStatusColor = (status: string) => {
     switch (status) {
@@ -386,9 +391,12 @@ export function AppointmentDetailDialog({
 
       const isRescheduled = formData.date !== originalDateStr || formData.time !== originalTimeStr
 
-      // If rescheduled, update status to 'rescheduled' (unless it's already cancelled or completed)
+      // A moved `scheduled` visit becomes 'rescheduled' ONLY when the person left Status alone. A status they
+      // chose is kept (Confirmed, "the patient confirmed the new time by phone"; Cancelled; Completed): the
+      // server stores what it is sent, and a real move clears the old answer and re-arms the reminders on its
+      // own. This line used to override the choice without a word (the review of Task 8.22-G, I-1).
       let status = formData.status
-      if (isRescheduled && appointment.status === 'scheduled') {
+      if (isRescheduled && appointment.status === 'scheduled' && formData.status === 'scheduled') {
         status = 'rescheduled'
       }
 
@@ -447,7 +455,6 @@ export function AppointmentDetailDialog({
         }
         showSaved(result.data)
         setIsEditMode(false)
-        setIsRescheduleMode(false)
         onUpdate?.()
       } else {
         toast.error(result.error || 'Failed to update appointment.')
@@ -485,40 +492,14 @@ export function AppointmentDetailDialog({
       })
     }
     setIsEditMode(false)
-    setIsRescheduleMode(false)
   }
 
-  const handleReschedule = () => {
-    // Enter edit mode scoped to reschedule (date/time + SMS toggle only)
-    setIsEditMode(true)
-    setIsRescheduleMode(true)
-  }
+  // The calendar-clock icon opens the same dialog as the card's "Reschedule" (P2-203): New date, New time,
+  // "Notify patient by SMS" ticked. The inline form below is Edit's own.
+  const handleReschedule = () => setRescheduleTarget(appointment)
 
-  const handleCancelAppointment = async () => {
-    if (!appointment) return
-
-    setIsLoading(true)
-    try {
-      const result = await updateAppointment(
-        appointment.id,
-        { status: 'cancelled' },
-        false,
-        adminCanOverridePast ? overrideReason.trim() : undefined
-      )
-
-      if (result.success) {
-        toast.success('Appointment cancelled successfully.')
-        showSaved(result.data)
-        onUpdate?.()
-      } else {
-        toast.error(result.error || 'Failed to cancel appointment.')
-      }
-    } catch {
-      toast.error('An error occurred while cancelling the appointment.')
-    } finally {
-      setIsLoading(false)
-    }
-  }
+  // The red cross asks first, as the card's "Cancel appointment" does (P2-202); the dialog sends the cancel.
+  const handleCancelAppointment = () => setShowCancelDialog(true)
 
   // Check in runs through the shared flow (check-in-flow.tsx): the payment sheet
   // is told this visit, a one-time payment is taken BY the check-in request, and a
@@ -538,8 +519,8 @@ export function AppointmentDetailDialog({
     // An admin changing a visit from a previous day must say why; the server
     // refuses it otherwise and keeps the reason in the audit trail.
     if (adminCanOverridePast) {
-      if (overrideReason.trim().length < 3) {
-        toast.error('Enter a reason for changing a past appointment first (3+ characters).')
+      if (!isPastVisitReason(overrideReason)) {
+        toast.error(PAST_VISIT_REASON_MESSAGE)
         return false
       }
       payload.overrideReason = overrideReason.trim()
@@ -890,7 +871,11 @@ export function AppointmentDetailDialog({
                 <FileText className="h-5 w-5 text-muted-foreground mt-0.5" />
                 <div className="flex-1 space-y-1">
                   <div className="text-xs text-muted-foreground">Description</div>
-                  <div className="text-sm">{appointment.notes || 'No description provided.'}</div>
+                  {/* The notes are lines joined by a break (the booking note, then a line the check-in adds):
+                      keep each on its own line instead of running them together (G-1, P2-237). */}
+                  <div className="text-sm whitespace-pre-line">
+                    {appointment.notes || 'No description provided.'}
+                  </div>
                 </div>
               </div>
             </div>
@@ -938,17 +923,11 @@ export function AppointmentDetailDialog({
                 <Users className="h-5 w-5 text-muted-foreground mt-0.5" />
                 <div className="flex-1">
                   <Label className="text-xs text-muted-foreground mb-1 block">Patient</Label>
-                  {isRescheduleMode ? (
-                    <div className="text-sm font-medium py-2">
-                      {appointment.patient?.name || 'Unknown Patient'}
-                    </div>
-                  ) : (
-                    <PatientPicker
-                      value={formData.patientId}
-                      onChange={(id) => setFormData({ ...formData, patientId: id })}
-                      placeholder="Select patient"
-                    />
-                  )}
+                  <PatientPicker
+                    value={formData.patientId}
+                    onChange={(id) => setFormData({ ...formData, patientId: id })}
+                    placeholder="Select patient"
+                  />
                 </div>
               </div>
 
@@ -957,28 +936,22 @@ export function AppointmentDetailDialog({
                 <Stethoscope className="h-5 w-5 text-muted-foreground mt-0.5" />
                 <div className="flex-1">
                   <Label className="text-xs text-muted-foreground mb-1 block">Doctor</Label>
-                  {isRescheduleMode ? (
-                    <div className="text-sm font-medium py-2">
-                      {appointment.doctor?.user?.name || 'Unknown Doctor'}
-                    </div>
-                  ) : (
-                    <Select
-                      value={formData.doctorId}
-                      onValueChange={(value) => setFormData({ ...formData, doctorId: value })}
-                      required
-                    >
-                      <SelectTrigger>
-                        <SelectValue placeholder="Select doctor" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {doctorsList.map((d) => (
-                          <SelectItem key={d.id} value={d.id}>
-                            {d.user?.name || 'Unknown Doctor'}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  )}
+                  <Select
+                    value={formData.doctorId}
+                    onValueChange={(value) => setFormData({ ...formData, doctorId: value })}
+                    required
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select doctor" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {doctorsList.map((d) => (
+                        <SelectItem key={d.id} value={d.id}>
+                          {d.user?.name || 'Unknown Doctor'}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
               </div>
 
@@ -987,26 +960,22 @@ export function AppointmentDetailDialog({
                 <Clock className="h-5 w-5 text-muted-foreground mt-0.5" />
                 <div className="flex-1">
                   <Label className="text-xs text-muted-foreground mb-1 block">Type</Label>
-                  {isRescheduleMode ? (
-                    <div className="text-sm font-medium py-2">{typeLabel(appointment.type)}</div>
-                  ) : (
-                    <Select
-                      value={formData.type}
-                      onValueChange={(value) => setFormData({ ...formData, type: value })}
-                      required
-                    >
-                      <SelectTrigger>
-                        <SelectValue placeholder="Select type" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {appointmentTypesList.map((type) => (
-                          <SelectItem key={type.id} value={type.name}>
-                            {type.displayName || type.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  )}
+                  <Select
+                    value={formData.type}
+                    onValueChange={(value) => setFormData({ ...formData, type: value })}
+                    required
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select type" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {appointmentTypesList.map((type) => (
+                        <SelectItem key={type.id} value={type.name}>
+                          {type.displayName || type.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
               </div>
 
@@ -1015,44 +984,45 @@ export function AppointmentDetailDialog({
                 <Clock className="h-5 w-5 text-muted-foreground mt-0.5" />
                 <div className="flex-1">
                   <Label className="text-xs text-muted-foreground mb-1 block">Status</Label>
-                  {isRescheduleMode ? (
-                    <div className="text-sm font-medium py-2 capitalize">
-                      {appointment.status || '—'}
-                    </div>
-                  ) : (
-                    <Select
-                      value={formData.status}
-                      onValueChange={(value) => setFormData({ ...formData, status: value })}
-                      required
-                    >
-                      <SelectTrigger>
-                        <SelectValue placeholder="Select status" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="scheduled">Scheduled</SelectItem>
-                        <SelectItem value="completed">Completed</SelectItem>
-                        <SelectItem value="cancelled">Cancelled</SelectItem>
-                        <SelectItem value="rescheduled">Rescheduled</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  )}
+                  <Select
+                    value={formData.status}
+                    onValueChange={(value) => setFormData({ ...formData, status: value })}
+                    required
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select status" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="scheduled">Scheduled</SelectItem>
+                      {/* A patient who confirms by phone is recorded here. Only a visit the patient has
+                          not reached yet can be confirmed: the server refuses it from every other status
+                          (G-5, P2-241). */}
+                      {canRecordConfirmation(appointment.status) && (
+                        <SelectItem value="confirmed">Confirmed</SelectItem>
+                      )}
+                      <SelectItem value="completed">Completed</SelectItem>
+                      <SelectItem value="cancelled">Cancelled</SelectItem>
+                      <SelectItem value="rescheduled">Rescheduled</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
               </div>
 
               {/* Notes */}
-              {!isRescheduleMode && (
-                <div className="flex items-start gap-3 py-2">
-                  <FileText className="h-5 w-5 text-muted-foreground mt-0.5" />
-                  <div className="flex-1">
-                    <Label className="text-xs text-muted-foreground mb-1 block">Notes</Label>
-                    <Input
-                      value={formData.notes}
-                      onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
-                      placeholder="Add notes..."
-                    />
-                  </div>
+              <div className="flex items-start gap-3 py-2">
+                <FileText className="h-5 w-5 text-muted-foreground mt-0.5" />
+                <div className="flex-1">
+                  <Label className="text-xs text-muted-foreground mb-1 block">Notes</Label>
+                  {/* A multi-line box: a one-line input drops the break between two notes from its value,
+                      so a visit that already held two lines saved them glued together (G-1, P2-237). */}
+                  <Textarea
+                    rows={3}
+                    value={formData.notes}
+                    onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
+                    placeholder="Add notes..."
+                  />
                 </div>
-              )}
+              </div>
 
               <div className="flex items-center space-x-2 py-2">
                 <Checkbox
@@ -1106,6 +1076,33 @@ export function AppointmentDetailDialog({
         onOpenChange={setShowSendReminderConfirm}
         appointment={appointment}
         onSent={() => onUpdate?.()}
+      />
+
+      {/* Reschedule and Cancel — the card menu's own dialogs (one component each), so the same action asks
+          the same question and texts the same people wherever it is pressed (P2-202, P2-203). An
+          administrator on a past visit gives the reason in the box above, which both send. Each shows what
+          the server answered at once, as Save Changes does. */}
+      <RescheduleAppointmentDialog
+        open={rescheduleTarget !== null}
+        onOpenChange={(next) => {
+          if (!next) setRescheduleTarget(null)
+        }}
+        appointment={rescheduleTarget}
+        overrideReason={adminCanOverridePast ? overrideReason : undefined}
+        onRescheduled={(answer) => {
+          showSaved(answer)
+          onUpdate?.()
+        }}
+      />
+      <CancelAppointmentDialog
+        open={showCancelDialog}
+        onOpenChange={setShowCancelDialog}
+        appointment={appointment}
+        overrideReason={adminCanOverridePast ? overrideReason : undefined}
+        onCancelled={(answer) => {
+          showSaved(answer)
+          onUpdate?.()
+        }}
       />
 
       {/* No-show Capture Dialog */}

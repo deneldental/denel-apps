@@ -14,6 +14,11 @@ import {
   formatReceiptDate,
   hasInvoiceTotals,
   methodStatusSuffix,
+  receiptBalance,
+  receiptNote,
+  receiptReference,
+  receiptService,
+  receiptTotals,
   reversalBanner,
 } from '@/shared/utils/receipt-display'
 
@@ -101,33 +106,6 @@ function truncateService(service: string, maxLength: number = 22): string {
   return `${service.slice(0, maxLength).trimEnd()}...`
 }
 
-function deriveService(receiptData: ReceiptDataShape): string {
-  const fromAllocs =
-    receiptData.allocations?.flatMap((a) => a.treatments ?? []).filter((s) => s.trim()) ?? []
-  if (fromAllocs.length > 0) return [...new Set(fromAllocs)].join(', ')
-  return receiptData.paymentFor || 'Service Payment'
-}
-
-function deriveReference(receiptData: ReceiptDataShape): string | null {
-  const invs = receiptData.invoiceNumbers ?? receiptData.allocations?.map((a) => a.invoiceNumber)
-  if (invs && invs.length > 0) return invs.join(', ')
-  if (receiptData.paymentNumbers && receiptData.paymentNumbers.length > 0)
-    return receiptData.paymentNumbers.join(', ')
-  return receiptData.paymentNumber ?? null
-}
-
-function deriveBalance(receiptData: ReceiptDataShape): number | null {
-  if (receiptData.balance != null) return receiptData.balance
-  if (receiptData.allocations && receiptData.allocations.length > 0) {
-    const balances = receiptData.allocations
-      .map((a) => a.remainingBalance)
-      .filter((b): b is number => b != null)
-    if (balances.length === 0) return null
-    return balances.reduce((s, b) => s + b, 0)
-  }
-  return null
-}
-
 // ── Component ────────────────────────────────────────────────────────────────
 
 export function ReceiptViewDialog({
@@ -199,9 +177,13 @@ const ReceiptSlip = forwardRef<HTMLDivElement, SlipProps>(function ReceiptSlip(
   { receiptData },
   ref
 ) {
-  const service = deriveService(receiptData)
-  const reference = deriveReference(receiptData)
-  const balance = deriveBalance(receiptData)
+  // What the Service, Notes, Balance and Reference rows say is decided in `receipt-display.ts`, once, for this
+  // slip and for the printed receipt (`receipt.ts`), so the two cannot differ.
+  const service = receiptService(receiptData)
+  const note = receiptNote(receiptData.notes, service)
+  const reference = receiptReference(receiptData)
+  const balance = receiptBalance(receiptData)
+  const totals = receiptTotals(receiptData.allocations)
   const methods: ReceiptMethod[] =
     receiptData.methods && receiptData.methods.length > 0
       ? receiptData.methods
@@ -346,10 +328,10 @@ const ReceiptSlip = forwardRef<HTMLDivElement, SlipProps>(function ReceiptSlip(
         ) : (
           <Row label="Service:" value={truncateService(service)} />
         )}
-        {receiptData.notes && (
+        {note && (
           <div style={{ display: 'flex', flexDirection: 'column', marginBottom: '8px' }}>
             <span style={{ fontWeight: 'bold' }}>Notes:</span>
-            <span style={{ textAlign: 'left', fontSize: '12px' }}>{receiptData.notes}</span>
+            <span style={{ textAlign: 'left', fontSize: '12px' }}>{note}</span>
           </div>
         )}
       </div>
@@ -363,26 +345,15 @@ const ReceiptSlip = forwardRef<HTMLDivElement, SlipProps>(function ReceiptSlip(
           margin: '20px 0',
         }}
       >
-        {/* Only a receipt of a real invoice has invoice totals; an itemised one-time payment does not. */}
+        {/* Only a receipt of a real invoice has invoice totals; an itemised one-time payment does not.
+            Subtotal - Discount + Surcharge + Taxes = Total, from the invoices' own figures. */}
         {hasInvoiceTotals(receiptData.allocations) && (
           <div style={{ marginBottom: '10px' }}>
-            {(() => {
-              const subtotal = receiptData.allocations!.reduce(
-                (acc, a) => acc + (a.invoiceSubtotal || 0),
-                0
-              )
-              const taxes = receiptData.allocations!.reduce(
-                (acc, a) => acc + (a.invoiceTaxTotal || 0),
-                0
-              )
-              return (
-                <>
-                  <Row label="Subtotal:" value={ghs(subtotal)} />
-                  <Row label="Taxes:" value={ghs(taxes)} />
-                  <Row label="Total:" value={ghs(subtotal + taxes)} />
-                </>
-              )
-            })()}
+            <Row label="Subtotal:" value={ghs(totals.subtotal)} />
+            {totals.discount > 0 && <Row label="Discount:" value={`-${ghs(totals.discount)}`} />}
+            {totals.surcharge > 0 && <Row label="Surcharge:" value={ghs(totals.surcharge)} />}
+            <Row label="Taxes:" value={ghs(totals.taxes)} />
+            <Row label="Total:" value={ghs(totals.total)} />
           </div>
         )}
         <BigRow label="PAID:" value={ghs(receiptData.amountPaid)} />
@@ -443,16 +414,6 @@ const ReceiptSlip = forwardRef<HTMLDivElement, SlipProps>(function ReceiptSlip(
       >
         <div style={{ textAlign: 'left' }}>
           <p style={{ margin: '5px 0' }}>Thank you!</p>
-          <div
-            style={{
-              marginTop: '10px',
-              fontWeight: 'bold',
-              fontSize: '11px',
-              color: '#000',
-            }}
-          >
-            Please Note that Payments Made are Non-refundable.
-          </div>
           <div style={{ marginTop: '15px' }}>
             <img
               src="https://api.qrserver.com/v1/create-qr-code/?size=100x100&data=https://deneldental.com/scan"

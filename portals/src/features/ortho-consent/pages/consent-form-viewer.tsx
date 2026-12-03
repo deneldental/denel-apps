@@ -3,6 +3,7 @@ import { ArrowLeft, Calendar, Download, FileText, Upload, User } from 'lucide-re
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { UploadConsentDialog } from '@/features/ortho-consent/components/upload-consent-dialog'
+import { consentFormUploaded } from '@/features/ortho-consent/consent-form-uploaded'
 import { useCan } from '@/lib/permissions-context'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import { Badge } from '@/shared/components/ui/badge'
@@ -135,7 +136,9 @@ export function ConsentFormViewer({
               {consentForm.status === 'signed' ? 'Signed' : 'Unsigned'}
             </Badge>
           </div>
-          {consentForm.uploadedAt && (
+          {/* Only a form that was uploaded has a date to say (P2-233): an Unsigned patient has none, whatever the
+              row holds, and the page below says "No Consent Form Uploaded". */}
+          {consentForm.uploadedAt && consentFormUploaded(consentForm) && (
             <CardDescription className="flex items-center gap-2 mt-2">
               <Calendar className="h-4 w-4" />
               Uploaded on {format(new Date(consentForm.uploadedAt), "MMMM dd, yyyy 'at' HH:mm")}

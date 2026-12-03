@@ -14,6 +14,7 @@ import {
   type AppointmentActions,
   actionsFor,
   canCheckIn,
+  canRecordConfirmation,
   isYesterday,
 } from '@/features/appointments/appointment-actions'
 
@@ -181,5 +182,53 @@ describe('actionsFor — a no-show waits for the visit to start (P2-45)', () => 
     'no_show',
   ])('the start changes nothing for a visit that is %s', (status) => {
     expect(actionsFor(status, { startsAt: later })).toEqual(actionsFor(status))
+  })
+})
+
+// Task 8.22-G (G-5, P2-241): Edit's Status list offers "Confirmed" so reception can record a phone
+// confirmation. Only a visit the patient has not reached yet can be confirmed: the server's status machine
+// (backend/src/lib/appointment-status.ts) allows scheduled / rescheduled / booked / unconfirmed -> confirmed
+// and nothing from checked in, in the chair, completed, cancelled or no-show.
+describe('canRecordConfirmation', () => {
+  it.each(['scheduled', 'confirmed', 'rescheduled', 'booked', 'unconfirmed'])('%s → yes', (s) => {
+    expect(canRecordConfirmation(s)).toBe(true)
+  })
+
+  it.each([
+    'checked_in',
+    'in_chair',
+    'completed',
+    'cancelled',
+    'no_show',
+    'no-show',
+    'banana',
+    '',
+  ])('%j → no', (s) => {
+    expect(canRecordConfirmation(s)).toBe(false)
+  })
+
+  it('a visit with no status yet is treated as scheduled (the calendar does the same)', () => {
+    expect(canRecordConfirmation(undefined)).toBe(true)
+    expect(canRecordConfirmation(null)).toBe(true)
+  })
+
+  it('is on offer for exactly the visits that can be checked in (the same "not arrived yet" set)', () => {
+    for (const s of [
+      'scheduled',
+      'confirmed',
+      'rescheduled',
+      'booked',
+      'unconfirmed',
+      'checked_in',
+      'in_chair',
+      'completed',
+      'cancelled',
+      'no_show',
+      'no-show',
+      'banana',
+      '',
+    ]) {
+      expect(canRecordConfirmation(s), s).toBe(canCheckIn(s))
+    }
   })
 })

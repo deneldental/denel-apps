@@ -32,6 +32,8 @@ interface AppointmentCalendarProps {
   appointments: Appointment[]
   unavailability: Unavailability[]
   onDateClick?: (date: Date) => void
+  /** Pressing a day opens the New Appointment sheet (default), or, for a role that cannot book, only shows it. */
+  canBook?: boolean
   onAppointmentClick?: (appointment: Appointment) => void
   onUnavailabilityClick?: (unavailability: Unavailability) => void
   onDateChange?: (date: Date) => void
@@ -42,6 +44,7 @@ export function AppointmentCalendar({
   appointments,
   unavailability,
   onDateClick,
+  canBook = true,
   onAppointmentClick,
   onUnavailabilityClick,
   onDateChange,
@@ -135,6 +138,7 @@ export function AppointmentCalendar({
             date={date}
             events={events}
             onDateClick={onDateClick}
+            canBook={canBook}
             onEventClick={handleEventClick}
             appointmentTypesLookup={appointmentTypesLookup}
           />

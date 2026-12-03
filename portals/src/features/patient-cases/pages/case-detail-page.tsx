@@ -27,7 +27,7 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ClinicalTreatmentPlanSheet } from '@/features/clinical/components/clinical-treatment-plan-sheet'
@@ -108,11 +108,14 @@ function formatVisitDate(key: string): string {
 // option (disabled) plus `Undo`, so the prompt reads as spent but a mis-click is
 // still correctable.
 //
-// "Yes" is durable: it writes status='completed'. "No" is not — the item stays
-// 'pending', which is also the untouched default, so the answer can't be told
-// apart from "never asked" in the data. `answeredNo` therefore carries it for
-// the session only; a reload puts the question back, which is honest — the work
-// still isn't done.
+// "Yes" is durable: it writes status='completed', and `Undo` puts the item back
+// to the status it had before the Yes (a Scheduled item returns to Scheduled).
+// "No" is not an answer the data can hold: it changes nothing and sends nothing,
+// so the item keeps whatever status it had (it used to send 'pending', which
+// silently took a Scheduled item back to Pending) and the answer can't be told
+// apart from "never asked". `answeredNo` therefore carries it for the session
+// only; a reload puts the question back, which is honest — the work still isn't
+// done.
 
 function PlanItemCompletionCard({
   planItem,
@@ -226,6 +229,9 @@ export default function CaseDetailPage() {
   const { promptOverride, overrideDialog } = useTreatmentGateOverride()
   // Plan items explicitly answered "No" this session — see PlanItemCompletionCard.
   const [answeredNoIds, setAnsweredNoIds] = useState<Set<string>>(new Set())
+  // The status each item had before a "Yes" completed it, so `Undo` puts that back. Session only, like the "No":
+  // after a reload the answer is no longer known, and Undo reopens the item as Pending, the one thing it can know.
+  const statusBeforeYes = useRef(new Map<string, string>())
 
   // Calendar State
   const [calendarOpen, setCalendarOpen] = useState(true)
@@ -369,20 +375,28 @@ export default function CaseDetailPage() {
     answer: 'yes' | 'no',
     override?: OverridePayload
   ) {
-    const status = answer === 'yes' ? 'completed' : 'pending'
+    if (answer === 'no') {
+      // "No" is the doctor's answer to a question, not a change to the plan: nothing is sent and the item keeps
+      // its status (a Scheduled item stays Scheduled). The card remembers it until the page is reloaded.
+      setAnsweredNoIds((prev) => new Set(prev).add(planItemId))
+      return
+    }
+
+    const before = caseData?.planItems?.find((pi) => pi.id === planItemId)?.status
     setSavingPlanItemId(planItemId)
     const res = await api.patch(`/api/treatment-plans/items/${planItemId}`, {
-      status,
+      status: 'completed',
       ...(override ?? {}),
     })
     if (res.success) {
+      // Remembered for `Undo`: the status the item had, not always 'pending'.
+      if (before && before !== 'completed') statusBeforeYes.current.set(planItemId, before)
       setAnsweredNoIds((prev) => {
         const next = new Set(prev)
-        if (answer === 'no') next.add(planItemId)
-        else next.delete(planItemId)
+        next.delete(planItemId)
         return next
       })
-      toast.success(answer === 'yes' ? 'Marked as completed' : 'Marked as not completed')
+      toast.success('Marked as completed')
       await refreshVisitDetails()
     } else {
       // Marking an item completed IS treatment delivery, so this can come back
@@ -396,8 +410,12 @@ export default function CaseDetailPage() {
     setSavingPlanItemId(null)
   }
 
-  /** Re-opens the prompt. Clearing a "No" is local-only — the item is already 'pending'. */
-  async function handlePlanItemUndo(planItemId: string) {
+  /**
+   * Re-opens the prompt. Undo after a "No" has nothing to undo — nothing was sent, so the question just comes
+   * back. Undo after a "Yes" puts the item back to the status it had before the answer ("Reopened"); a Scheduled
+   * item is Scheduled again, and goes through the payment gate like any move to Scheduled.
+   */
+  async function handlePlanItemUndo(planItemId: string, override?: OverridePayload) {
     setAnsweredNoIds((prev) => {
       const next = new Set(prev)
       next.delete(planItemId)
@@ -407,13 +425,20 @@ export default function CaseDetailPage() {
     const item = caseData?.planItems?.find((pi) => pi.id === planItemId)
     if (item?.status !== 'completed') return
 
+    const restore = statusBeforeYes.current.get(planItemId) ?? 'pending'
     setSavingPlanItemId(planItemId)
-    const res = await api.patch(`/api/treatment-plans/items/${planItemId}`, { status: 'pending' })
+    const res = await api.patch(`/api/treatment-plans/items/${planItemId}`, {
+      status: restore,
+      ...(override ?? {}),
+    })
     if (res.success) {
+      statusBeforeYes.current.delete(planItemId)
       toast.success('Reopened')
       await refreshVisitDetails()
     } else {
-      surfaceApiError(res, 'Failed to update')
+      const offered =
+        !override && promptOverride(res, (payload) => handlePlanItemUndo(planItemId, payload))
+      if (!offered) surfaceApiError(res, 'Failed to update')
     }
     setSavingPlanItemId(null)
   }

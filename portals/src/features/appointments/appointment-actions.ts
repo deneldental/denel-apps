@@ -9,6 +9,30 @@
  * shown buttons the server will refuse.
  */
 
+/**
+ * What an administrator is told when they change a visit from a previous day without saying why: the server
+ * refuses it (`OVERRIDE_REASON_REQUIRED`, 3 characters or more) and keeps the reason in the audit trail. Every
+ * screen that sends such a change checks first and says this.
+ */
+export const PAST_VISIT_REASON_MESSAGE =
+  'Enter a reason for changing a past appointment first (3+ characters).'
+
+/**
+ * What an administrator reads in the cancel question and in the Reschedule dialog when the visit is from a
+ * previous day and the required reason is not typed yet (review M-5, re-review M-ii): both windows have their
+ * own optional note, but the REQUIRED reason is typed in the box on Appointment Details, which sits behind them
+ * and cannot be reached while either is open. The box is named by its own label, as the person finds it there.
+ * Once the reason is typed (`isPastVisitReason`) the windows say nothing: it would tell someone to type what
+ * they have already typed.
+ */
+export const PAST_VISIT_REASON_HINT =
+  'A reason is required to change a past visit. Close this window and type it in the "Reason for changing this past appointment" box on Appointment Details.'
+
+/** Is what was typed enough to change a visit from a previous day? */
+export function isPastVisitReason(reason: string | undefined): boolean {
+  return (reason ?? '').trim().length >= 3
+}
+
 /** The patient has not arrived yet. Includes the two legacy statuses older data carries. */
 const PRE_ARRIVAL_STATUSES: ReadonlySet<string> = new Set([
   'scheduled',
@@ -27,6 +51,17 @@ export function canCheckIn(status: string | null | undefined): boolean {
   return PRE_ARRIVAL_STATUSES.has(normalise(status))
 }
 
+/**
+ * May Edit's Status list offer "Confirmed" (a patient who confirmed by phone, Task 8.22-G, P2-241)? Only
+ * for a visit the patient has not reached yet: the status machine (backend/src/lib/appointment-status.ts)
+ * allows scheduled, rescheduled, booked and unconfirmed -> confirmed, keeps confirmed as it is, and
+ * refuses it from checked in, in the chair, completed, cancelled and no-show. The same "not arrived yet"
+ * set as `canCheckIn`; the server is the authority, this only decides what to OFFER.
+ */
+export function canRecordConfirmation(status: string | null | undefined): boolean {
+  return PRE_ARRIVAL_STATUSES.has(normalise(status))
+}
+
 export interface AppointmentActions {
   checkIn: boolean
   reschedule: boolean
@@ -37,7 +72,7 @@ export interface AppointmentActions {
   complete: boolean
 }
 
-const NO_ACTIONS: AppointmentActions = {
+export const NO_ACTIONS: AppointmentActions = {
   checkIn: false,
   reschedule: false,
   sendReminder: false,

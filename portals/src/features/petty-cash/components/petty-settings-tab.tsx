@@ -12,6 +12,7 @@ import {
 } from '@/shared/components/ui/select'
 import { Switch } from '@/shared/components/ui/switch'
 import { useLookup } from '@/shared/hooks/use-lookup'
+import { plainWords } from '@/shared/utils/plain-words'
 
 const REF_LABELS: Record<PettyRefType, string> = {
   none: 'No reference',
@@ -84,10 +85,12 @@ export function PettySettingsTab() {
         <div className="divide-y rounded-lg border">
           {categories.map((cat) => {
             const isPetty = !!cat.isPettyCash
+            // The category as the clinic names it; one with no display name is in plain words, never the slug.
+            const categoryName = cat.displayName?.trim() || plainWords(cat.name)
             return (
               <div key={cat.id} className="flex items-center justify-between gap-4 px-4 py-3">
                 <div className="min-w-0">
-                  <p className="font-medium">{cat.displayName || cat.name}</p>
+                  <p className="font-medium">{categoryName}</p>
                   <p className="text-xs text-muted-foreground">
                     {isPetty
                       ? `Petty · ${REF_LABELS[cat.pettyRefType ?? 'none']}`
@@ -117,7 +120,7 @@ export function PettySettingsTab() {
                     onCheckedChange={(on) =>
                       save(cat, on, on ? (cat.pettyRefType ?? 'none') : 'none')
                     }
-                    aria-label={`Petty cash for ${cat.name}`}
+                    aria-label={`Petty cash for ${categoryName}`}
                   />
                 </div>
               </div>

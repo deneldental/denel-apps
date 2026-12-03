@@ -369,4 +369,18 @@ describe('Check In runs the shared flow for that visit', () => {
 
     await waitFor(() => expect(onReload).toHaveBeenCalled())
   })
+
+  // Review M-1: the check-in flow forgets an attempt when it ends, so it relies on its caller to clear the visit
+  // it was given (the column does, with `setCheckInAppt(null)`); a caller that kept it set would see the payment
+  // sheet open again straight after a successful check-in, and a second payment could be taken. `onReload` is a
+  // mock here, so the list still holds the visit (and its Check In): it is the column that closes the flow.
+  it('after a successful one-time check-in no payment sheet is open', async () => {
+    const { onReload } = mount([visit('Ama Mensah', 'scheduled', laterToday())])
+    await userEvent.click(screen.getByText('Check In'))
+    await userEvent.click(await screen.findByText('stub: payment taken and checked in'))
+    await waitFor(() => expect(onReload).toHaveBeenCalled())
+
+    expect(sheet.props?.open).toBe(false)
+    expect(screen.queryByText('stub: payment taken and checked in')).not.toBeInTheDocument()
+  })
 })

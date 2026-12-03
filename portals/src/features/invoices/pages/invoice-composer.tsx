@@ -6,6 +6,7 @@ import { toast } from 'sonner'
 import { ViewAuditHistoryLink } from '@/features/audit-logs/components/view-audit-history-link'
 import { IssueCreditNoteDialog } from '@/features/credit-notes/components/issue-credit-note-dialog'
 import { applicableCredit, appliedCreditMessage } from '@/features/invoices/lib/apply-credit-text'
+import { invalidatePatientMoney } from '@/features/patients/lib/patient-money-keys'
 import { ReceivePaymentDialog } from '@/features/payments/components/receive-payment-dialog'
 import { type Account, listAccounts } from '@/lib/actions/accounting'
 import { type CreditNote, listCreditNotes } from '@/lib/actions/credit-notes'
@@ -50,6 +51,7 @@ import {
 import { VoidDocumentDialog } from '@/shared/components/void-document-dialog'
 import { formatCurrency, parseCurrency } from '@/shared/utils/currency'
 import { additionalUnitPriceOf } from '@/shared/utils/invoice-line-display'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
 
 type LineForm = {
   description: string
@@ -242,14 +244,16 @@ export default function InvoiceComposerPage() {
     setApplyingCredit(false)
     if (!res.success) return toast.error(res.error ?? 'Failed to apply credit')
     toast.success(appliedCreditMessage(res.data?.totalApplied ?? 0, res.data?.applied.length ?? 0))
-    // The click changed more than this invoice: the patient's ledger (wallet card, outstanding
-    // invoices, transactions) — the key Receive Payment refreshes when it posts — and the payment
-    // lists and plans (the credit came out of payments; a plan's invoice may be the one paid down).
+    // The click changed more than this invoice: everything that draws the patient's money (the ledger's
+    // wallet card, outstanding invoices and transactions, the side pin's Outstanding Balance and the plan
+    // lists: the set Receive Payment refreshes when it posts) and the payment lists (the credit came out of
+    // payments). A plan's invoice may be the one paid down, so the plans are told even with no patient.
     if (patientId) {
-      queryClient.invalidateQueries({ queryKey: queryKeys.patients.balance(patientId) })
+      invalidatePatientMoney(queryClient, patientId)
+    } else {
+      queryClient.invalidateQueries({ queryKey: queryKeys.paymentPlans.all })
     }
     queryClient.invalidateQueries({ queryKey: queryKeys.payments.all })
-    queryClient.invalidateQueries({ queryKey: queryKeys.paymentPlans.all })
     // And the header (balance, status) and the available credit of this page.
     await refreshInvoice()
   }
@@ -286,7 +290,7 @@ export default function InvoiceComposerPage() {
           <h1 className="text-2xl font-semibold">Invoice {invoice.invoiceNumber}</h1>
           <div className="text-sm text-muted-foreground mt-1">
             <Badge variant={isDraft ? 'outline' : 'default'} className="mr-2">
-              {invoice.status}
+              {invoiceStatusLabel(invoice.status)}
             </Badge>
             {invoice.currency} · {invoice.issueDate ?? 'no issue date'}
             {invoice.journalEntryId ? ` · posted` : ''}

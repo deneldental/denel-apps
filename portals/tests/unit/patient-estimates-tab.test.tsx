@@ -7,9 +7,13 @@
  * buttons were gated on `clinical:manage` / `patients:manage`, permissions that
  * have nothing to do with estimates; and "Generate Invoice" reached an endpoint that
  * invented a checked-in visit. It now reads `/api/estimates/patient/:id`, gates on
- * `estimates:create` / `estimates:update`, and reports a failed load as a failure.
+ * `estimates:create`, and reports a failed load as a failure.
+ *
+ * Task 8.22-F fix round 1 (I-1): the tab's "Send to reception" button (gated on `estimates:update`) is gone with the
+ * call it made. A draft is on reception's list the moment it exists, so the button had nothing to send and, once the
+ * first fix made it wait for a field the list never sends, could never be drawn. Its tests went with it.
  */
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -18,7 +22,6 @@ const perms = vi.hoisted(() => ({ held: new Set<string>(), admin: false }))
 vi.mock('@/lib/api-client', () => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() },
 }))
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 vi.mock('@/shared/hooks/use-permissions', () => ({
   usePermissions: () => ({
     permissions: {},
@@ -40,7 +43,6 @@ vi.mock('@/features/activity/components/create-estimate-sheet', () => ({
     open ? <div data-testid="create-estimate-sheet" /> : null,
 }))
 
-import { toast } from 'sonner'
 import { PatientEstimatesTab } from '@/features/patient-cases/components/patient-estimates-tab'
 import { api } from '@/lib/api-client'
 
@@ -78,7 +80,7 @@ describe('PatientEstimatesTab — what a doctor sees', () => {
       '/api/patients/': () => PATIENT,
       '/api/estimates/patient/p-1': () => ({ success: true, data: [row()] }),
     })
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
 
     expect(await screen.findByText('INV-0042')).toBeInTheDocument()
     expect(screen.getByText('Crown on 36')).toBeInTheDocument()
@@ -96,7 +98,7 @@ describe('PatientEstimatesTab — what a doctor sees', () => {
         data: [row({ id: 'a', invoiceNumber: 'INV-A' }), row({ id: 'b', invoiceNumber: 'INV-B' })],
       }),
     })
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
     expect(await screen.findByText('INV-A')).toBeInTheDocument()
     expect(screen.getByText('INV-B')).toBeInTheDocument()
   })
@@ -107,7 +109,7 @@ describe('PatientEstimatesTab — what a doctor sees', () => {
       '/api/patients/': () => PATIENT,
       '/api/estimates/patient/p-1': () => ({ success: false, error: 'Unauthorized' }),
     })
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
 
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent(/could not load estimates/i)
@@ -126,7 +128,7 @@ describe('PatientEstimatesTab — what a doctor sees', () => {
           : { success: true, data: [row()] },
     })
     const user = userEvent.setup()
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
 
     await user.click(await screen.findByRole('button', { name: /retry/i }))
     expect(await screen.findByText('INV-0042')).toBeInTheDocument()
@@ -147,7 +149,7 @@ describe('PatientEstimatesTab — what a doctor sees', () => {
         ],
       }),
     })
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
 
     expect(await screen.findByText('Estimate INV-0099')).toBeInTheDocument()
     expect(screen.getByText('Estimate INV-0100')).toBeInTheDocument()
@@ -170,7 +172,7 @@ describe('PatientEstimatesTab — what a doctor sees', () => {
         ],
       }),
     })
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
 
     expect(await screen.findByText('Estimate INV-0099')).toBeInTheDocument()
     expect(screen.getByText('Anxious patient, offer sedation')).toBeInTheDocument()
@@ -184,7 +186,7 @@ describe('PatientEstimatesTab — what a doctor sees', () => {
       '/api/patients/': () => PATIENT,
       '/api/estimates/patient/p-1': () => ({ success: true, data: [] }),
     })
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
     expect(await screen.findByText(/no pending estimates/i)).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
@@ -200,7 +202,7 @@ describe('PatientEstimatesTab — gated on the estimate permissions', () => {
   it('offers "Create Estimate" to a doctor, who holds estimates:create and no clinical:manage', async () => {
     perms.held = new Set(['estimates:read', 'estimates:create'])
     loaded()
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
     await screen.findByText('INV-0042')
     expect(screen.getByRole('button', { name: /create estimate/i })).toBeInTheDocument()
   })
@@ -208,7 +210,7 @@ describe('PatientEstimatesTab — gated on the estimate permissions', () => {
   it('hides "Create Estimate" from someone without estimates:create, whatever else they hold', async () => {
     perms.held = new Set(['estimates:read', 'clinical:manage', 'patients:manage'])
     loaded()
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
     await screen.findByText('INV-0042')
     expect(screen.queryByRole('button', { name: /create estimate/i })).not.toBeInTheDocument()
   })
@@ -217,82 +219,18 @@ describe('PatientEstimatesTab — gated on the estimate permissions', () => {
     perms.held = new Set(['estimates:read', 'estimates:create'])
     loaded()
     const user = userEvent.setup()
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
     await user.click(await screen.findByRole('button', { name: /create estimate/i }))
     expect(screen.getByTestId('create-estimate-sheet')).toBeInTheDocument()
   })
 
-  it('offers "Send to reception" on a draft to someone with estimates:update', async () => {
-    perms.held = new Set(['estimates:read', 'estimates:update'])
+  it('offers no "Send to reception" to anyone: a draft is on reception’s list already, so there is nothing to send', async () => {
+    // Everything allowed, on a draft: the button that used to need estimates:update is not there.
+    perms.admin = true
     loaded()
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
-    await screen.findByText('INV-0042')
-    expect(screen.getByRole('button', { name: /send to reception/i })).toBeInTheDocument()
-  })
-
-  it('does not offer it without estimates:update, on a non-draft, or on a read-only screen', async () => {
-    perms.held = new Set(['estimates:read'])
-    loaded()
-    const { unmount } = render(<PatientEstimatesTab patientId="p-1" canEdit />)
+    render(<PatientEstimatesTab patientId="p-1" />)
     await screen.findByText('INV-0042')
     expect(screen.queryByRole('button', { name: /send to reception/i })).not.toBeInTheDocument()
-    unmount()
-
-    perms.held = new Set(['estimates:read', 'estimates:update'])
-    route({
-      '/api/patients/': () => PATIENT,
-      '/api/estimates/patient/p-1': () => ({ success: true, data: [row({ status: 'issued' })] }),
-    })
-    const second = render(<PatientEstimatesTab patientId="p-1" canEdit />)
-    await screen.findByText('INV-0042')
-    expect(screen.queryByRole('button', { name: /send to reception/i })).not.toBeInTheDocument()
-    second.unmount()
-
-    loaded()
-    render(<PatientEstimatesTab patientId="p-1" canEdit={false} />)
-    await screen.findByText('INV-0042')
-    expect(screen.queryByRole('button', { name: /send to reception/i })).not.toBeInTheDocument()
-  })
-})
-
-describe('PatientEstimatesTab — sending to reception', () => {
-  const draftLoaded = () => {
-    perms.held = new Set(['estimates:read', 'estimates:update'])
-    route({
-      '/api/patients/': () => PATIENT,
-      '/api/estimates/patient/p-1': () => ({ success: true, data: [row()] }),
-    })
-  }
-
-  it('posts to the send endpoint, tells the user, and reloads the list', async () => {
-    draftLoaded()
-    vi.mocked(api.post).mockResolvedValue({ success: true, data: { appointmentId: null } })
-    const user = userEvent.setup()
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
-
-    await user.click(await screen.findByRole('button', { name: /send to reception/i }))
-
-    await waitFor(() =>
-      expect(api.post).toHaveBeenCalledWith('/api/invoices/est-1/send-to-reception', {})
-    )
-    await waitFor(() => expect(toast.success).toHaveBeenCalled())
-    // "Generate Invoice" claimed to make an invoice; nothing is generated.
-    expect(String(vi.mocked(toast.success).mock.calls[0][0])).not.toMatch(/invoice generated/i)
-    const listCalls = vi
-      .mocked(api.get)
-      .mock.calls.filter(([u]) => String(u).startsWith('/api/estimates/patient/p-1'))
-    expect(listCalls.length).toBeGreaterThanOrEqual(2)
-  })
-
-  it('shows the server’s reason when sending fails, and does not claim success', async () => {
-    draftLoaded()
-    vi.mocked(api.post).mockResolvedValue({ success: false, error: 'Invoice is not a draft' })
-    const user = userEvent.setup()
-    render(<PatientEstimatesTab patientId="p-1" canEdit />)
-
-    await user.click(await screen.findByRole('button', { name: /send to reception/i }))
-
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Invoice is not a draft'))
-    expect(toast.success).not.toHaveBeenCalled()
+    expect(api.post).not.toHaveBeenCalled()
   })
 })

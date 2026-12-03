@@ -1,6 +1,7 @@
 import { format } from 'date-fns'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { hasAlerted, markRaised, markReviewed } from '@/features/appointments/alerted-appointments'
 import { getAppointmentAlertConfig } from '@/lib/actions/settings'
 import { api } from '@/lib/api-client'
 import { useApiQuery } from '@/lib/query'
@@ -22,10 +23,10 @@ type AlertAppointment = {
 const POLL_MS = 60_000
 const CONFIG_REFRESH_MS = 5 * 60_000
 
-// Session-scoped set of `${id}@${isoDate}` keys we've already toasted so we
-// don't repeat in the same session. Including the date means a reschedule of
-// the same appointment row produces a fresh alert when its new time approaches.
-const alerted = new Set<string>()
+// The `${id}@${isoDate}` keys: what this page has toasted is kept in memory (a visit is raised once per page), and
+// what the person REVIEWED is kept for the life of the browser tab (`alerted-appointments.ts`): a reload does not
+// ring a reviewed alert again, and brings back one nobody pressed Reviewed on. Including the date means a
+// reschedule of the same appointment row produces a fresh alert when its new time approaches.
 
 export function AppointmentAlertMonitor() {
   const audioRef = useRef<HTMLAudioElement | null>(null)
@@ -96,8 +97,8 @@ export function AppointmentAlertMonitor() {
 
     for (const appt of list) {
       const key = `${appt.id}@${new Date(appt.date).toISOString()}`
-      if (alerted.has(key)) continue
-      alerted.add(key)
+      if (hasAlerted(key)) continue
+      markRaised(key)
 
       const time = format(new Date(appt.date), 'h:mm a')
       const doctor = appt.doctorName ? withDoctorTitle(appt.doctorName) : 'doctor'
@@ -113,6 +114,9 @@ export function AppointmentAlertMonitor() {
       const ack = () => {
         if (acknowledged) return
         acknowledged = true
+        // Only now is the alert remembered for the tab: a reload while the toast was still on screen, with
+        // Reviewed not pressed, must bring it back (P2-201, review I-2).
+        markReviewed(key)
         pendingCountRef.current = Math.max(0, pendingCountRef.current - 1)
         if (pendingCountRef.current === 0) stopRinging()
       }

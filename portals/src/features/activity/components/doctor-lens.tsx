@@ -15,8 +15,10 @@ import { updateAppointment } from '@/lib/actions/appointments'
 import { getDoctorWorklist, routeVisit, type WorklistVisit } from '@/lib/actions/worklist'
 import { useApiQuery } from '@/lib/query'
 import { Button } from '@/shared/components/ui/button'
+import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
 import { useAppointmentTypeLabel } from '@/shared/utils/appointment-type-label'
 import { CancelVisitDialog } from './cancel-visit-dialog'
+import { ConfirmActionDialog } from './confirm-action-dialog'
 import { CreateEstimateSheet } from './create-estimate-sheet'
 import { CreateTreatmentPlanSheet } from './create-treatment-plan-sheet'
 import { EstimateBadge, fmtTime, StatusBadge } from './shared'
@@ -34,6 +36,9 @@ export function DoctorLens({ date }: { date: string }) {
   const [viewEstimateFor, setViewEstimateFor] = useState<WorklistVisit | null>(null)
   const [createPlanFor, setCreatePlanFor] = useState<WorklistVisit | null>(null)
   const [cancelVisitFor, setCancelVisitFor] = useState<WorklistVisit | null>(null)
+  // "Skip" asks first (P2-227): the visit the question is about.
+  const [skipFor, setSkipFor] = useState<WorklistVisit | null>(null)
+  const { isSubmitting: isSkipping, submit: submitSkip } = useSubmitGuard()
   // The plan opens in place (decision D4). It used to link to /clinical/treatment-plans/:id,
   // a route nothing registers, which landed outside the app shell on a bare 404.
   const [viewPlanFor, setViewPlanFor] = useState<WorklistVisit | null>(null)
@@ -57,6 +62,17 @@ export function DoctorLens({ date }: { date: string }) {
     }
     toast.success('Estimate skipped — reception will bill directly.')
     void worklistQuery.refetch()
+  }
+
+  /** The question's "Skip": the request and the toast are `skipEstimate`'s, as they always were. */
+  async function confirmSkip() {
+    const v = skipFor
+    if (!v) return
+    // One request however many times the answer is clicked; the question closes when it has answered.
+    await submitSkip(async () => {
+      await skipEstimate(v)
+      setSkipFor(null)
+    })
   }
 
   const awaiting = active.filter((v) => v.estimateStatus === 'awaiting_estimate').length
@@ -129,7 +145,7 @@ export function DoctorLens({ date }: { date: string }) {
                       </Link>
                       {/* A standalone estimate is not a visit: its status is the word "none" (P2-166). */}
                       {v.type !== 'estimate' && <StatusBadge status={v.status} />}
-                      <EstimateBadge visit={v} />
+                      <EstimateBadge visit={v} doctorView />
                       {v.hasPendingNote && !isDone && (
                         <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                           Note pending
@@ -208,7 +224,7 @@ export function DoctorLens({ date }: { date: string }) {
                               size="sm"
                               className="text-muted-foreground"
                               title="Skip the estimate — reception bills directly"
-                              onClick={() => skipEstimate(v)}
+                              onClick={() => setSkipFor(v)}
                             >
                               Skip
                             </Button>
@@ -273,6 +289,21 @@ export function DoctorLens({ date }: { date: string }) {
           onPlanUpdated={() => void worklistQuery.refetch()}
         />
       )}
+
+      {/* Skip asks first (P2-227): the visit goes to reception-direct, and only reception can send it back
+          ("Send to doctor for an estimate", a button on the row of a patient who has arrived: Skip is also offered
+          for a booked visit, so the question says "Once the patient has arrived"), so there is no undo on this
+          screen to offer. */}
+      <ConfirmActionDialog
+        open={!!skipFor}
+        onOpenChange={(open) => !open && setSkipFor(null)}
+        title="Skip the estimate for this visit?"
+        description="Reception will bill this visit directly. Once the patient has arrived, reception can send it back to you if you change your mind."
+        keepLabel="Keep"
+        confirmLabel="Skip"
+        busy={isSkipping}
+        onConfirm={() => void confirmSkip()}
+      />
 
       {cancelVisitFor && (
         <CancelVisitDialog

@@ -245,10 +245,6 @@ export function ReceiptViewDialog({ open, onOpenChange, receiptData }: ReceiptVi
                         <div class="footer">
                             <div class="footer-left">
                                 <p>Thank you!</p>
-                                <p style="margin: 8px 0 0 0; font-weight: bold; font-size: 11px; color: #000;">
-                                    Please Note that Payments Made are Non-refundable.
-                                </p>
-                                
                                 <div class="qr-code">
                                     <img 
                                       src="https://api.qrserver.com/v1/create-qr-code/?size=100x100&data=https://deneldental.com/scan" 
@@ -456,16 +452,6 @@ export function ReceiptViewDialog({ open, onOpenChange, receiptData }: ReceiptVi
             >
               <div style={{ textAlign: 'left' }}>
                 <p style={{ margin: '5px 0' }}>Thank you!</p>
-                <p
-                  style={{
-                    margin: '8px 0 0 0',
-                    fontWeight: 'bold',
-                    fontSize: '11px',
-                    color: '#000',
-                  }}
-                >
-                  Please Note that Payments Made are Non-refundable.
-                </p>
 
                 <div style={{ marginTop: '10px' }}>
                   <img

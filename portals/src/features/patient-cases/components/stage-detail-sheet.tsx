@@ -7,6 +7,7 @@ import { useToothNotation } from '@/features/clinical/use-clinical-preferences'
 import { Badge } from '@/shared/components/ui/badge'
 import type { LookupSelection } from '@/shared/components/ui/lookup-multiselect'
 import { formatAmount } from '@/shared/utils/currency'
+import { durationText } from '@/shared/utils/prescription-print'
 import { stageLabel } from '../stage-labels'
 import type { CaseStage } from './case-detail-sheet'
 
@@ -479,7 +480,9 @@ function PrescriptionDetail({ data }: { data: Record<string, unknown> }) {
             </div>
             <Field label="Dosage" value={drug.dosage} />
             <Field label="Frequency" value={drug.frequency} />
-            <Field label="Duration" value={drug.duration} />
+            {/* "5 days", as the dialog and the printed paper say it (the paper's own rule): the card showed the
+                bare "5" the form saves. */}
+            <Field label="Duration" value={durationText(drug.duration)} />
             {drug.notes ? <Field label="Notes" value={drug.notes} /> : null}
           </div>
         )

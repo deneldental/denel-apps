@@ -55,7 +55,7 @@ export function MedicalRecordsSubTabs({ patientId, patientName, canEdit = false 
           canEdit={canEdit}
         />
       )}
-      {activeTab === 'estimates' && <PatientEstimatesTab patientId={patientId} canEdit={canEdit} />}
+      {activeTab === 'estimates' && <PatientEstimatesTab patientId={patientId} />}
     </div>
   )
 }

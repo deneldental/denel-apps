@@ -254,10 +254,6 @@ export function generateReceipt(receiptData: ReceiptData, autoPrint: boolean = t
           <div class="footer">
             <div class="footer-left">
               <p>Thank you!</p>
-              <p style="margin: 8px 0 0 0; font-weight: bold; font-size: 11px; color: #000;">
-                Please Note that Payments Made are Non-refundable.
-              </p>
-              
               <div class="qr-code">
                 <img 
                   src="https://api.qrserver.com/v1/create-qr-code/?size=100x100&data=https://deneldental.com/scan" 

@@ -14,6 +14,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/shared/components/ui/tooltip'
+import { useExpenseCategoryLabel, usePaymentMethodLabel } from '@/shared/hooks/use-lookup-label'
 import { usePermissions } from '@/shared/hooks/use-permissions'
 import { formatCurrency } from '@/shared/utils/currency'
 import { EditExpenseSheet } from './edit-expense-sheet'
@@ -41,6 +42,9 @@ export function ExpenseDetailContent({ expense, onDeleted, onEdited }: ExpenseDe
   const [showEditDialog, setShowEditDialog] = useState(false)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const { isAdmin } = usePermissions()
+  // The category and the method as the clinic names them (the lookups the expense forms read), never the stored slug.
+  const categoryLabel = useExpenseCategoryLabel()
+  const methodLabel = usePaymentMethodLabel()
   // `DELETE /api/expenses/:id` needs expenses:delete, which the front desk does not hold (it can log,
   // view and edit, not delete): without it the red Delete is not offered, here as in the row menu.
   const canDelete = useCan('expenses', 'delete')
@@ -73,9 +77,7 @@ export function ExpenseDetailContent({ expense, onDeleted, onEdited }: ExpenseDe
             <div>
               <p className="text-sm font-medium text-muted-foreground">Category</p>
               <div className="mt-1">
-                <Badge variant="outline" className="capitalize">
-                  {expense.category}
-                </Badge>
+                <Badge variant="outline">{categoryLabel(expense.category)}</Badge>
               </div>
             </div>
             <div>
@@ -132,7 +134,7 @@ export function ExpenseDetailContent({ expense, onDeleted, onEdited }: ExpenseDe
           {expense.paymentMethod && (
             <div>
               <p className="text-sm font-medium text-muted-foreground">Payment Method</p>
-              <p className="mt-1 capitalize">{expense.paymentMethod.replace('_', ' ')}</p>
+              <p className="mt-1">{methodLabel(expense.paymentMethod)}</p>
             </div>
           )}
           {expense.description && (
@@ -235,7 +237,7 @@ export function ExpenseDetailContent({ expense, onDeleted, onEdited }: ExpenseDe
           onConfirm={handleDelete}
           title="Delete Expense"
           description="Are you sure you want to delete this expense? This action cannot be undone."
-          itemName={`${expense.category} - ${formattedAmount}`}
+          itemName={`${categoryLabel(expense.category)} - ${formattedAmount}`}
         />
       )}
     </div>

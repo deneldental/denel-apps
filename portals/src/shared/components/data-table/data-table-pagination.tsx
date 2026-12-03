@@ -1,5 +1,6 @@
 import type { Table } from '@tanstack/react-table'
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react'
+import { useRef } from 'react'
 
 import { Button } from '@/shared/components/ui/button'
 import {
@@ -14,7 +15,20 @@ interface DataTablePaginationProps<TData> {
   table: Table<TData>
 }
 
+const PAGE_SIZE_OPTIONS = [10, 20, 30, 40, 50]
+
 export function DataTablePagination<TData>({ table }: DataTablePaginationProps<TData>) {
+  const pageSize = table.getState().pagination.pageSize
+  // The size the table started on, kept for the life of this footer.
+  const startSize = useRef(pageSize)
+  // A table can start on a size the usual list lacks (Patient Records starts on 25), and a Radix Select whose
+  // value matches none of its items draws an empty box (G-3b, P2-239): list the table's own size too, once,
+  // in order. The size it STARTED on stays listed after another is chosen, so a person can go back to it
+  // (the review of G-3b, M-5).
+  const pageSizes = Array.from(new Set([...PAGE_SIZE_OPTIONS, startSize.current, pageSize])).sort(
+    (a, b) => a - b
+  )
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-2">
       <div className="min-w-0 shrink text-sm text-muted-foreground">
@@ -25,18 +39,18 @@ export function DataTablePagination<TData>({ table }: DataTablePaginationProps<T
         <div className="flex items-center gap-2">
           <p className="whitespace-nowrap text-sm font-medium">Rows per page</p>
           <Select
-            value={`${table.getState().pagination.pageSize}`}
+            value={`${pageSize}`}
             onValueChange={(value) => {
               table.setPageSize(Number(value))
             }}
           >
             <SelectTrigger className="h-8 w-[70px]">
-              <SelectValue placeholder={table.getState().pagination.pageSize} />
+              <SelectValue placeholder={pageSize} />
             </SelectTrigger>
             <SelectContent side="top">
-              {[10, 20, 30, 40, 50].map((pageSize) => (
-                <SelectItem key={pageSize} value={`${pageSize}`}>
-                  {pageSize}
+              {pageSizes.map((size) => (
+                <SelectItem key={size} value={`${size}`}>
+                  {size}
                 </SelectItem>
               ))}
             </SelectContent>

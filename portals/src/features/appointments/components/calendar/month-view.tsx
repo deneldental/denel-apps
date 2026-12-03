@@ -42,6 +42,12 @@ interface MonthViewProps {
   events: CalendarEvent[]
   onEventClick?: (event: CalendarEvent) => void
   onDateClick?: (date: Date) => void
+  /**
+   * Pressing a day opens the New Appointment sheet (true, the default) or only shows that day in the panel
+   * beside the calendar (false: a role that cannot book). The day cell's accessible name says which (G-4,
+   * P2-240).
+   */
+  canBook?: boolean
   appointmentTypesLookup: Map<string, { colour?: string }>
 }
 
@@ -52,6 +58,7 @@ export function MonthView({
   events,
   onEventClick,
   onDateClick,
+  canBook = true,
   appointmentTypesLookup,
 }: MonthViewProps) {
   const { accentColor } = useBranding()
@@ -112,7 +119,8 @@ export function MonthView({
                 // instead of a hardcoded blue, so the highlight tracks branding.
                 style={isToday(day) ? { backgroundColor: `${accentColor}1a` } : undefined}
               >
-                {/* Top click strip — opens AddAppointmentSheet pre-filled with this date */}
+                {/* Top click strip — opens AddAppointmentSheet pre-filled with this date, or, for a
+                    role that cannot book, only shows the day (named for what it does) */}
                 <button
                   type="button"
                   onClick={() => onDateClick?.(day)}
@@ -120,7 +128,7 @@ export function MonthView({
                     'flex justify-between items-center px-2 h-8 cursor-pointer hover:bg-muted/40 transition-colors',
                     !onDateClick && 'cursor-default hover:bg-transparent'
                   )}
-                  aria-label={`Add appointment on ${format(day, 'MMM d, yyyy')}`}
+                  aria-label={`${canBook ? 'Add appointment on' : 'Show'} ${format(day, 'MMM d, yyyy')}`}
                   disabled={!onDateClick}
                 >
                   <span

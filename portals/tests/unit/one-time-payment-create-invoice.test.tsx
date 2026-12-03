@@ -15,8 +15,9 @@
  *  • Two quick clicks make one request. `POST /api/payments` with services is NOT safe against a
  *    double submit on the server (two requests would raise two invoices), so the sheet's submit guard
  *    is the protection, on every submit path.
- *  • A warning before invoicing again what was already paid at check-in, silent when the figure is
- *    not the viewer's to know (`null`, a doctor) and never shown as zero.
+ *  • A warning before invoicing again what was already received at check-in (the word reception's day
+ *    list uses: Task 8.22-E fix round 1, M-2), silent when the figure is not the viewer's to know
+ *    (`null`, a doctor) and never shown as zero.
  *
  * The sheet and the editor are real. Only the network, the payment-method lookup and the receipt are
  * stubbed.
@@ -45,6 +46,7 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }))
 
+import { patientMoneyKeys } from '@/features/patients/lib/patient-money-keys'
 import { OneTimePaymentSheet } from '@/features/payments/components/one-time-payment-sheet'
 import { checkInAppointment } from '@/lib/actions/appointments'
 import { getPatient, getPatientLedger } from '@/lib/actions/patients'
@@ -728,6 +730,80 @@ describe('the patient’s ledger is refreshed once money moved or an invoice was
     expect(refreshes()).toBe(1)
   })
 
+  // Fix round 2 (I-3, P2-206): the ledger is one of the three places the patient's money is drawn (the side
+  // pin's Outstanding Balance and the plan lists are the others, `patientMoneyKeys`). A one-time payment, a
+  // Create invoice and a payment taken by the check-in request moved or raised it, so all three are told.
+  describe('the side pin’s summary and the plan lists too (the whole set of the patient’s money)', () => {
+    /** Every key that was told it is out of date, as text. */
+    function watchMoney(queryClient: QueryClient) {
+      const spy = vi.spyOn(queryClient, 'invalidateQueries')
+      return () => spy.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey))
+    }
+    const moneyKeys = patientMoneyKeys('pat-1').map((key) => JSON.stringify(key))
+
+    it('after a Create invoice that took a payment', async () => {
+      const { queryClient, onSuccess } = mount()
+      const told = watchMoney(queryClient)
+      await startWithScaling()
+      await create()
+
+      await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(told()).toEqual(expect.arrayContaining(moneyKeys))
+    })
+
+    it('after a Create invoice left to collect later', async () => {
+      vi.mocked(createVisitInvoice).mockResolvedValue(
+        invoiceAnswer({ status: 'issued', paymentIds: [] })
+      )
+      const { queryClient, onSuccess } = mount()
+      const told = watchMoney(queryClient)
+      await startWithScaling()
+      fireEvent.click(takePaymentBox())
+      await create()
+
+      await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(told()).toEqual(expect.arrayContaining(moneyKeys))
+    })
+
+    it('after an ordinary one-time payment', async () => {
+      const { queryClient, onSuccess } = mount({ invoiceForVisitId: undefined })
+      const told = watchMoney(queryClient)
+      await recordPayment()
+
+      await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(told()).toEqual(expect.arrayContaining(moneyKeys))
+    })
+
+    it('after a payment taken by the check-in request', async () => {
+      vi.mocked(checkInAppointment).mockResolvedValue({
+        success: true,
+        data: { alreadyCheckedIn: false, payment: { id: 'pay-3' }, appointment: {} },
+      } as never)
+      const { queryClient, onSuccess } = mount({
+        invoiceForVisitId: undefined,
+        appointmentId: 'appt-1',
+      })
+      const told = watchMoney(queryClient)
+      await recordPayment()
+
+      await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+      expect(told()).toEqual(expect.arrayContaining(moneyKeys))
+    })
+
+    it('not after a payment the server refused', async () => {
+      vi.mocked(createPayment).mockResolvedValue({
+        success: false,
+        error: 'No such method',
+      } as never)
+      const { queryClient } = mount({ invoiceForVisitId: undefined })
+      const told = watchMoney(queryClient)
+      await recordPayment()
+
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('No such method'))
+      for (const key of moneyKeys) expect(told()).not.toContain(key)
+    })
+  })
+
   it.each([
     [
       'a refusal',
@@ -848,32 +924,38 @@ describe('two quick clicks make one request', () => {
   })
 })
 
-describe('what was already paid for the visit', () => {
-  it('warns before invoicing again what was paid at check-in', async () => {
+describe('what was already received for the visit', () => {
+  it('warns before invoicing again what was received at check-in', async () => {
     mount({ visitPaidTotal: 10000 })
 
     expect(
-      await screen.findByText(new RegExp(`${formatCurrency(10000)} was already paid`, 'i'))
+      await screen.findByText(
+        new RegExp(`${formatCurrency(10000)} was already received for this visit at check-in`, 'i')
+      )
     ).toBeInTheDocument()
     expect(screen.getByText(/charged for them twice/i)).toBeInTheDocument()
+    // The day list says "received at check-in": money taken at check-in is not "paid" for anything until
+    // an invoice exists (a plan installment is taken there too), so the warning uses the same word.
+    expect(screen.queryByText(/already paid/i)).not.toBeInTheDocument()
   })
 
   it.each([
-    ['nothing was paid', 0],
+    ['nothing was received', 0],
     ['the figure is not the viewer’s to know (null)', null],
     ['no figure was given', undefined],
-  ])('says nothing when %s: never a warning that reads as "GH₵0.00 paid"', async (_what, visitPaidTotal) => {
+  ])('says nothing when %s: never a warning that reads as "GH₵0.00 received"', async (_what, visitPaidTotal) => {
     mount({ visitPaidTotal })
     await screen.findByRole('heading', { name: 'Create invoice' })
 
+    expect(screen.queryByText(/already received/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/already paid/i)).not.toBeInTheDocument()
-    expect(screen.queryByText(/paid at check-in/i)).not.toBeInTheDocument()
   })
 
-  it('is a Create invoice thing: an ordinary payment is not told what a visit paid', async () => {
+  it('is a Create invoice thing: an ordinary payment is not told what a visit received', async () => {
     mount({ invoiceForVisitId: undefined, visitPaidTotal: 10000 })
     await screen.findByText('One-time Payment')
 
+    expect(screen.queryByText(/already received/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/already paid/i)).not.toBeInTheDocument()
   })
 

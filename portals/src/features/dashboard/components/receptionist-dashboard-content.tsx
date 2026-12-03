@@ -229,7 +229,12 @@ export function ReceptionistDashboardContent({
                   <NotAvailable />
                 )}
               </p>
-              <p className="text-xs font-medium text-purple-800 dark:text-purple-300">Today</p>
+              {/* The two numbers in order: who has arrived (checked in, in the chair or completed), then how
+                  many are booked (every visit of the day but a cancelled one and a no-show), from
+                  `appointment-day-statuses` in @denel/utils (G-3c, P2-239). */}
+              <p className="text-xs font-medium text-purple-800 dark:text-purple-300">
+                arrived / booked
+              </p>
             </div>
             <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-700 text-white shadow-sm shrink-0">
               <CalendarCheck className="h-5 w-5" />

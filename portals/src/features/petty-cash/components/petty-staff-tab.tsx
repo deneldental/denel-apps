@@ -7,6 +7,7 @@ import {
   getPettyCashStaff,
   removePettyCashStaff,
 } from '@/lib/actions/petty-cash'
+import { useCan } from '@/lib/permissions-context'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { Button } from '@/shared/components/ui/button'
 import {
@@ -29,6 +30,9 @@ export function PettyStaffTab() {
   const { data: rows = [], isLoading: loading } = useApiQuery(PETTY_STAFF_KEY, () =>
     getPettyCashStaff()
   )
+  // The routes read the list with expenses:read but add and remove with expenses:update (the front desk holds
+  // it): a button the server would refuse is not drawn (P2-218, as on the Service Providers tab).
+  const canManage = useCan('expenses', 'update')
   const [addOpen, setAddOpen] = useState(false)
 
   // Gated on `addOpen` — no point fetching the "who's left to add" list until
@@ -79,9 +83,11 @@ export function PettyStaffTab() {
             Staff who can be selected when logging an errand petty expense.
           </p>
         </div>
-        <Button onClick={openAdd}>
-          <UserPlus className="mr-2 h-4 w-4" /> Add staff
-        </Button>
+        {canManage && (
+          <Button onClick={openAdd}>
+            <UserPlus className="mr-2 h-4 w-4" /> Add staff
+          </Button>
+        )}
       </div>
 
       {loading ? (
@@ -100,15 +106,17 @@ export function PettyStaffTab() {
                   {[r.staffCode, r.position, r.phone].filter(Boolean).join(' · ') || '—'}
                 </p>
               </div>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="text-destructive"
-                onClick={() => remove(r.id)}
-                aria-label="Remove"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
+              {canManage && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="text-destructive"
+                  onClick={() => remove(r.id)}
+                  aria-label="Remove"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+              )}
             </div>
           ))}
         </div>

@@ -45,6 +45,7 @@ import {
   TableRow,
 } from '@/shared/components/ui/table'
 import { formatCurrencyCompact } from '@/shared/utils/currency'
+import { invoiceStatusLabel } from '@/shared/utils/invoice-status-label'
 
 interface ArchivedTabProps {
   patientId: string
@@ -305,9 +306,9 @@ export function ArchivedTab({ patientId, isAdmin, onRefresh }: ArchivedTabProps)
                   <TableCell>
                     <Badge
                       variant="outline"
-                      className="text-[10px] h-4 px-1.5 capitalize text-muted-foreground"
+                      className="text-[10px] h-4 px-1.5 text-muted-foreground"
                     >
-                      {row.status.replace('_', ' ')}
+                      {invoiceStatusLabel(row.status)}
                     </Badge>
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground whitespace-nowrap">

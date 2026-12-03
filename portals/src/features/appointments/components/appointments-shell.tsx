@@ -198,6 +198,7 @@ export function AppointmentsShell({
             }>
           }
           onDateClick={handleDateClick}
+          canBook={!isClinicalUser}
           onAppointmentClick={
             handleAppointmentClick as (a: {
               id: string

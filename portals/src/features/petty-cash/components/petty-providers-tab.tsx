@@ -8,6 +8,7 @@ import {
   type ServiceProvider,
   updateServiceProvider,
 } from '@/lib/actions/petty-cash'
+import { useCan } from '@/lib/permissions-context'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { Button } from '@/shared/components/ui/button'
 import { DeleteConfirmationDialog } from '@/shared/components/ui/delete-confirmation-dialog'
@@ -31,6 +32,9 @@ export function PettyProvidersTab() {
   const { data: providers = [], isLoading: loading } = useApiQuery(PETTY_PROVIDERS_KEY, () =>
     getServiceProviders()
   )
+  // The routes read the list with expenses:read but add, edit and remove with expenses:update (the front desk
+  // holds it): a button the server would refuse is not drawn (P2-218).
+  const canManage = useCan('expenses', 'update')
   const [editing, setEditing] = useState<ServiceProvider | null>(null)
   const [formOpen, setFormOpen] = useState(false)
   const [name, setName] = useState('')
@@ -101,9 +105,11 @@ export function PettyProvidersTab() {
             People/vendors paid for maintenance & repairs — reused in the errand/maintenance picker.
           </p>
         </div>
-        <Button onClick={openNew}>
-          <Plus className="mr-2 h-4 w-4" /> Add provider
-        </Button>
+        {canManage && (
+          <Button onClick={openNew}>
+            <Plus className="mr-2 h-4 w-4" /> Add provider
+          </Button>
+        )}
       </div>
 
       {loading ? (
@@ -120,20 +126,22 @@ export function PettyProvidersTab() {
                 <p className="font-medium">{p.name}</p>
                 <p className="text-xs text-muted-foreground">{p.contact || 'No contact'}</p>
               </div>
-              <div className="flex items-center gap-1">
-                <Button variant="ghost" size="icon" onClick={() => openEdit(p)} aria-label="Edit">
-                  <Pencil className="h-3.5 w-3.5" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="text-destructive"
-                  onClick={() => setDeleteId(p.id)}
-                  aria-label="Delete"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </Button>
-              </div>
+              {canManage && (
+                <div className="flex items-center gap-1">
+                  <Button variant="ghost" size="icon" onClick={() => openEdit(p)} aria-label="Edit">
+                    <Pencil className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="text-destructive"
+                    onClick={() => setDeleteId(p.id)}
+                    aria-label="Delete"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              )}
             </div>
           ))}
         </div>

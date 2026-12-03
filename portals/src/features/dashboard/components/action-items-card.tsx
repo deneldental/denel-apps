@@ -4,6 +4,7 @@ import { Bell, BellRing, Cake, CheckCircle2, Loader2, Phone, Send } from 'lucide
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
+import { completionLabel } from '@/features/dashboard/completion-label'
 import { CompletedActivitiesList } from '@/features/dashboard/components/completed-activities-list'
 import type {
   ActionItemsData,
@@ -40,6 +41,7 @@ import { Textarea } from '@/shared/components/ui/textarea'
 import { useClinicSmsName } from '@/shared/hooks/use-clinic-sms-name'
 import { useConfirm } from '@/shared/hooks/use-confirm'
 import { formatCurrency } from '@/shared/utils/currency'
+import { reminderRecipient, reminderRecipientLabel } from '@/shared/utils/reminder-recipient'
 import type { AppointmentRow } from '../types'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -91,6 +93,17 @@ const cooldownStatusKey = (phones: string[]) =>
 
 function getOverdueAmount(p: OverduePaymentPlan): number {
   return typeof p.overdueAmount === 'number' ? p.overdueAmount : 0
+}
+
+/**
+ * The number a payment reminder for this plan is texted at, and so the number its 24-hour cooldown is looked up
+ * under: `reminderRecipient`'s rule (a child's guardian when the guardian has a number, else the patient's own,
+ * each with the spaces round it taken off), the same one the question names the reader by. The cooldown read
+ * answers under the number as the server trims it, so a number kept with its spaces would never be found
+ * (Task 8.22-E fix round 1, M-4).
+ */
+function getPhone(p: OverduePaymentPlan): string {
+  return reminderRecipient(p.patient).phone ?? ''
 }
 
 /**
@@ -204,15 +217,7 @@ export function ActionItemsCard({
   // §3.3 — Pending (live) vs Completed (activity_completions log) view.
   const [view, setView] = useState<'pending' | 'completed'>('pending')
 
-  const phones = useMemo(
-    () =>
-      overduePayments
-        .map((p) =>
-          p.patient.isChild && p.patient.guardianPhone ? p.patient.guardianPhone : p.patient.phone
-        )
-        .filter((ph): ph is string => !!ph),
-    [overduePayments]
-  )
+  const phones = useMemo(() => overduePayments.map(getPhone).filter(Boolean), [overduePayments])
 
   const cooldownQuery = useApiQuery(
     cooldownStatusKey(phones),
@@ -226,12 +231,6 @@ export function ActionItemsCard({
   // optimistically so the cooldown reflects the send immediately.
   const lastSentMap = { ...(cooldownQuery.data?.lastSentMap ?? {}), ...optimisticSent }
   const cooldownHours = cooldownQuery.data?.cooldownHours ?? 24
-
-  function getPhone(p: OverduePaymentPlan): string {
-    return p.patient.isChild && p.patient.guardianPhone
-      ? p.patient.guardianPhone
-      : (p.patient.phone ?? '')
-  }
 
   function getCooldown(p: OverduePaymentPlan): { cooling: boolean; hoursAgo?: number } {
     const phone = getPhone(p)
@@ -383,8 +382,16 @@ export function ActionItemsCard({
       notes: contactDialog.notes.trim() || null,
     })
     if (res.success) {
-      // §3.3 — log to the shared activity_completions so the Completed tab is consistent.
-      void completeActivity({ activityType: 'recare', refId: contactDialog.recall.id })
+      // §3.3 — log to the shared activity_completions so the Completed tab is consistent. The label is what
+      // the Completed tab reads back: who it was for and what it was (P2-225).
+      void completeActivity({
+        activityType: 'recare',
+        refId: contactDialog.recall.id,
+        label: completionLabel(
+          contactDialog.recall.patient?.name,
+          contactDialog.recall.recallReason ?? 'Recare follow-up'
+        ),
+      })
       toast.success('Marked as contacted')
       setContactDialog(null)
       await onReload()
@@ -394,11 +401,18 @@ export function ActionItemsCard({
     }
   }
 
-  async function completeReminder(id: string) {
-    const res = await api.patch(`/api/patient-reminders/${id}`, { status: 'completed' })
+  async function completeReminder(item: ActivityItem) {
+    const reminder = item.reminder
+    if (!reminder) return
+    const res = await api.patch(`/api/patient-reminders/${reminder.id}`, { status: 'completed' })
     if (res.success) {
-      // §3.3 — log to the shared activity_completions so the Completed tab is consistent.
-      void completeActivity({ activityType: 'patient_reminder', refId: id })
+      // §3.3 — log to the shared activity_completions so the Completed tab is consistent. The label names
+      // who it was for (the patient, or the doctor for a specialist's reminder) and what it was (P2-225).
+      void completeActivity({
+        activityType: 'patient_reminder',
+        refId: reminder.id,
+        label: completionLabel(item.patientName, reminder.title),
+      })
       toast.success('Reminder completed')
       await onReload()
     }
@@ -458,10 +472,15 @@ export function ActionItemsCard({
     }
   }
 
-  async function handleDone(planId: string) {
-    // §3.3 — log the overdue item as completed to the shared activity_completions.
-    void completeActivity({ activityType: 'overdue', refId: planId })
-    setDoneIds((prev) => new Set([...prev, planId]))
+  async function handleDone(plan: OverduePaymentPlan) {
+    // §3.3 — log the overdue item as completed to the shared activity_completions, with the patient it was
+    // for (P2-225).
+    void completeActivity({
+      activityType: 'overdue',
+      refId: plan.id,
+      label: completionLabel(plan.patient.name, 'Overdue payment'),
+    })
+    setDoneIds((prev) => new Set([...prev, plan.id]))
     await onReload()
   }
 
@@ -500,7 +519,7 @@ export function ActionItemsCard({
             size="sm"
             variant="ghost"
             className="h-7 text-xs shrink-0"
-            onClick={() => completeReminder(item.reminder!.id)}
+            onClick={() => completeReminder(item)}
           >
             <CheckCircle2 className="h-3.5 w-3.5 mr-1" />
             Done
@@ -546,7 +565,7 @@ export function ActionItemsCard({
               size="sm"
               variant="ghost"
               className="h-7 text-xs shrink-0 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
-              onClick={() => handleDone(p.id)}
+              onClick={() => handleDone(p)}
             >
               <CheckCircle2 className="h-3.5 w-3.5 mr-1" />
               Done
@@ -825,8 +844,12 @@ export function ActionItemsCard({
             <DialogTitle>Send payment reminder?</DialogTitle>
             <DialogDescription>
               The following SMS will be sent to{' '}
+              {/* Who reads it: a child's reminder goes to the guardian (the text greets the guardian),
+                  so the question names the guardian, as the appointment reminder's does. */}
               <span className="font-medium text-foreground">
-                {confirmReminder?.plan.patient.name}
+                {confirmReminder
+                  ? reminderRecipientLabel(reminderRecipient(confirmReminder.plan.patient))
+                  : ''}
               </span>
               . You won&apos;t be able to resend for 24 hours.
             </DialogDescription>

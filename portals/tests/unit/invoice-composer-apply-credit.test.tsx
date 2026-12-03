@@ -51,6 +51,7 @@ vi.mock('sonner', () => ({
 
 import { toast } from 'sonner'
 import InvoiceComposerPage from '@/features/invoices/pages/invoice-composer'
+import { patientMoneyKeys } from '@/features/patients/lib/patient-money-keys'
 import { applyInvoiceCredit, getInvoice, listInvoiceLines } from '@/lib/actions/invoices-v2'
 import { getPatientCredit } from '@/lib/actions/payments-v2'
 import { queryKeys } from '@/lib/query-keys'
@@ -163,6 +164,23 @@ describe('the invoice composer Apply credit button', () => {
     expect(keys).toContain(JSON.stringify(queryKeys.patients.balance('pat-1')))
     expect(keys).toContain(JSON.stringify(queryKeys.payments.all))
     expect(keys).toContain(JSON.stringify(queryKeys.paymentPlans.all))
+  })
+
+  // Fix round 2 (I-3, P2-206): the click pays an invoice down from the wallet, so the side pin's Outstanding
+  // Balance (the patient's summary) is out of date too, with the ledger and the plan lists: the whole set of
+  // the patient's money (`patientMoneyKeys`), each told once.
+  it('also tells the side pin’s summary of that patient, and tells every key once', async () => {
+    const { queryClient } = mount()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+
+    fireEvent.click(await applyButton())
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1))
+    const keys = invalidate.mock.calls.map((call) => JSON.stringify(call[0]?.queryKey))
+    expect(keys).toContain(JSON.stringify(queryKeys.patients.summary('pat-1')))
+    for (const money of patientMoneyKeys('pat-1')) {
+      expect(keys.filter((k) => k === JSON.stringify(money))).toHaveLength(1)
+    }
   })
 
   it('shows the sentence of the server as it is when nothing could be applied, and refreshes nothing', async () => {
