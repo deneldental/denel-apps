@@ -80,8 +80,11 @@ export const columns: ColumnDef<OrthoConsent>[] = [
         </Badge>
       )
     },
+    // The whole word, never a substring: "unsigned" contains "signed", so the old test kept the Signed rows when
+    // Unsigned was chosen.
     filterFn: (row, id, value) => {
-      return value.includes(row.getValue(id))
+      const status = row.getValue(id)
+      return Array.isArray(value) ? value.includes(status) : value === status
     },
   },
   {
