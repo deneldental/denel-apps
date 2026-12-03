@@ -164,8 +164,9 @@ export function DoctorDashboardContent({
           emptyText="No upcoming appointments"
         />
 
-        {/* Recent Medical Records */}
-        <Card>
+        {/* Recent Medical Records. `min-w-0`: the card is a grid item, and a long Examination line would otherwise
+            stretch its column and make the page scroll sideways (Task 8.22). */}
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <Stethoscope className="h-5 w-5" />
@@ -188,10 +189,10 @@ export function DoctorDashboardContent({
                         ? `/patients/${record.patient.id}/cases/${record.caseId}`
                         : `/patients/${record.patient.id}`
                     }
-                    className="flex items-center justify-between p-3 rounded-lg border hover:bg-muted/50 transition-colors"
+                    className="flex items-center justify-between gap-3 p-3 rounded-lg border hover:bg-muted/50 transition-colors"
                   >
-                    <div className="flex items-center gap-3">
-                      <Avatar className="h-10 w-10">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <Avatar className="h-10 w-10 shrink-0">
                         {record.patient?.profileImage ? (
                           <AvatarImage src={record.patient.profileImage} />
                         ) : (
@@ -207,7 +208,7 @@ export function DoctorDashboardContent({
                         </p>
                       </div>
                     </div>
-                    <div className="text-right">
+                    <div className="shrink-0 text-right">
                       <p className="text-sm text-muted-foreground">
                         {formatDistanceToNow(new Date(record.createdAt), { addSuffix: true })}
                       </p>
