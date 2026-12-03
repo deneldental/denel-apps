@@ -74,8 +74,8 @@ line says what they do, so you know why a screen is waiting. Sections 13 and 14 
 ### Steps
 
 1. Sign in. The first page is the **Overview**, headed "Welcome back" and your first name. It has four cards:
-   - **New patients/day**: patients registered today. It counts everyone registered at the clinic, not only
-     your patients.
+   - **New patients/day**: patients registered today. Its small line reads "Registered at the clinic
+     today": it counts everyone registered at the clinic, not only your patients.
    - **Notes to write**: "Waiting for a note", the visits of yours that still need a note.
    - **Booked Appointments**: "Total booked today".
    - **Checked in**: "Checked-in today". A patient who has been seated in the chair counts here too.
@@ -86,6 +86,15 @@ line says what they do, so you know why a screen is waiting. Sections 13 and 14 
    still to come or under way today, the patient in the chair included. **Recent Medical Records** ("The
    stages you saved most recently") lists the last stages you saved, with the patient, the stage, the time
    and the case number. Press a row to open the patient or the case.
+
+   Under the patient's name each row names the stage and, after a dot, what it holds. For an **Examination**
+   stage the line says:
+   - for a **Dental Chart**, the conditions marked on it, each named once and with no tooth number, for
+     example "Caries / Decay, Filled" (with more than three, the first three and then "+2 more");
+   - for **Gen. Findings**, the examination type, a dash and your notes (or the type alone, or the notes
+     alone), else a count such as "2 images";
+   - "Examination" alone, when the stage holds none of these.
+
 3. Open the menu button (top left) and choose **Activity**. This is the day's list: "The day's visits — your
    clinical queue." Each visit is a row: the patient's name (press it to open the patient), the badges beside
    it, and below it the time, the visit type and the phone number. The buttons are on the right.
@@ -103,10 +112,15 @@ line says what they do, so you know why a screen is waiting. Sections 13 and 14 
 | **Needs estimate** | The patient is here and your estimate is awaited. |
 | **Estimate ready** | You have sent your estimate to reception (section 5). |
 | **Invoiced** | Reception has confirmed your estimate and the invoice is made, but nothing is paid yet. The treatment plan already exists (section 6). |
-| **Partially Paid** | Part of the bill is paid and part is still owed. |
-| **Paid** | Reception has confirmed the estimate and taken the payment (section 6). |
+| **Partially paid** | Part of the bill is paid and part is still owed. |
+| **Estimate paid** | Reception has confirmed your estimate and taken the payment (section 6). It is the word for a visit that went through you: booked doctor-first, or one you made an estimate for. |
+| **Invoice paid** | The visit never had an estimate. Reception billed it directly and that invoice is paid. |
 | **Note pending** | You have not saved anything for this visit yet. It goes when you save your first stage (section 2). |
 | **Completed** | Reception has completed the visit. It moves to **Done**. |
+
+**Estimate paid** and **Invoice paid** name only the invoice the row covers: your estimate, or the visit's
+own invoice. They say nothing about any other invoice of the patient, such as an X-ray charge raised on its
+own: reception collects those (chapter 2). Reception's own list says plain **Paid**.
 
 5. The arrows beside the date box show another day, and **Refresh** reloads the list. The buttons on a row
    are **Create estimate**, **Skip**, **View estimate**, **Create treatment plan** or **View Treatment Plan**
@@ -178,7 +192,8 @@ checked in.
    Once the case has stages, **New case** starts a second case. Use it then only for a separate course of
    care.
 
-5. Press **Add stage**. The list offers ten kinds of stage.
+5. Press **Add stage**. The list offers nine kinds of stage. There is no stage for a treatment plan: the plan
+   comes from the estimate (section 6).
 
    ![The kinds of stage](screenshots/ch03-07-add-stage-types.png)
 
@@ -195,7 +210,6 @@ checked in.
 | **Social History** | smoking, alcohol and similar, from the list |
 | **Examination** | **Gen. Findings** (an examination type, images and notes; the button is **Save findings**) or **Dental Chart** (section 3) |
 | **Diagnosis** | ICD-10 codes, searched by code or title |
-| **Treatment Plan** | planned treatments. This chapter does not use it: the plan comes from the estimate (section 6) |
 | **Prescription** | section 7 |
 | **Review** | a visit note, tied to a plan item if you wish (section 8) |
 
@@ -237,7 +251,6 @@ checked in.
   exception: see section 7).
 - Do not remove a prescription stage to take a prescription back: the stock it took is not put back. Tell the
   person who looks after the stock.
-- Do not add a **Treatment Plan** stage: the plan already comes from the estimate (section 6).
 
 ---
 
@@ -298,9 +311,9 @@ checked in.
 > **When:** after an X-ray is taken, to put the image on the patient's record.
 >
 > **The rule:** an X-ray is charged to the patient **when it is saved**, at the price of the X-ray service
-> linked to its type (chapter 1, section 21), so **choose the type every time**: with no type, nothing is
-> charged. The screen tells you what was charged. **Sharing** makes a link and a six-digit code, which you
-> copy and give to the recipient yourself.
+> linked to its type (chapter 1, section 21), so the **X-ray type** is required: the sheet will not save
+> without one. The screen tells you what was charged. **Sharing** makes a link and a six-digit code, which
+> you copy and give to the recipient yourself.
 
 ### Steps
 
@@ -308,9 +321,12 @@ checked in.
    the filters **Patient**, **From**, **To** and **Type**.
 2. Press **Add new X-ray**. Fill in the sheet:
    - **Patient**: type a name and press the patient.
-   - **X-ray type**: choose it every time, for example **Periapical X-ray** or **Panoramic (OPG)**. The price
-     comes from the type, and with no type nothing is charged. Only **Patient** and **Image** are marked as
-     required, so the sheet lets you save without a type.
+   - **X-ray type**: required, with a star beside its name like **Patient** and **Image**. Choose it every
+     time, for example **Periapical X-ray** or **Panoramic (OPG)**. The line under the box says "The price
+     comes from the type." If the clinic has no X-ray type yet, the list says "No types configured" and the
+     line under the box says "No X-ray types yet. Ask an administrator to add them in Settings → Imaging →
+     X-ray Types." If the types cannot be read, the line under the box says "Could not load the X-ray
+     types." and has a **Try again** button.
    - **Taken by**: the doctors' names are listed; choose the doctor who took it.
    - **Captured on**: today's date.
    - **Image**: drop a PNG or JPG on the box, or press it to browse.
@@ -318,16 +334,15 @@ checked in.
 
    ![The Add X-ray sheet](screenshots/ch03-15-xray-add-sheet.png)
 
-3. Press **Save X-ray**. The screen says what was charged: "X-ray saved. Charged GH₵40.00 on invoice
-   INV-2026-00017." The new X-ray is at the top of the list and **X-rays today** has gone up.
+3. Press **Save X-ray**. It stays dim until **Patient**, **X-ray type** and **Image** are all filled in. The
+   screen says what was charged: "X-ray saved. Charged GH₵40.00 on invoice INV-2026-00017." The new X-ray is
+   at the top of the list and **X-rays today** has gone up.
 
    ![The X-ray saved and charged](screenshots/ch03-16-xray-saved-charged.png)
 
-4. If nothing can be charged, the X-ray is still saved but the message is yellow. There are two causes:
-   - The type has no priced service: "X-ray saved. Nothing was charged: this X-ray type has no price yet. An
-     administrator must price it in Services (an X-ray service linked to this type)."
-   - No type was chosen: "X-ray saved. Nothing was charged: no X-ray type was chosen, so there is no price to
-     use. Choose the type when you save an X-ray."
+4. If nothing can be charged, the X-ray is still saved but the message is yellow, and it says why. The usual
+   cause is that the type has no priced service: "X-ray saved. Nothing was charged: this X-ray type has no
+   price yet. An administrator must price it in Services (an X-ray service linked to this type)."
 
    ![An X-ray saved with nothing charged: the type has no price](screenshots/ch03-17-xray-saved-nothing-charged.png)
 
@@ -359,8 +374,6 @@ The charge is an ordinary invoice, issued to the patient and unpaid until recept
 
 - If the message says "this X-ray type has no price yet", the patient has not been charged. Tell the
   administrator to link a service to that X-ray type (chapter 1, section 21).
-- If the message says "no X-ray type was chosen", the **X-ray type** box was left empty. The X-ray page cannot
-  add a type afterwards, so tell reception and the administrator the same day.
 - Do not look for the X-ray among the services of an estimate: it is charged when it is saved, and the
   estimate's list does not offer it.
 - Give the link and the code only to the person named in **Recipient name**, and revoke the share when it is
@@ -423,8 +436,14 @@ The charge is an ordinary invoice, issued to the patient and unpaid until recept
 8. **Create treatment plan** is grey. Hover over it and it says: "Reception must confirm the estimate before a
    treatment plan can be created." Section 6 follows from here.
 9. **Skip** is for a visit that needs no estimate. Its hint reads "Skip the estimate — reception bills
-   directly." It acts at once and asks nothing. Reception's row then offers **Create invoice**, and a small
-   stethoscope button (hover: Send to doctor for an estimate) brings the visit back to you.
+   directly." It asks first: "Skip the estimate for this visit?" The box says "Reception will bill this
+   visit directly. If you change your mind, reception can send it back to you once the patient has arrived,
+   as long as nothing has been billed yet." Press **Skip** to go ahead; the screen says "Estimate skipped — reception will bill directly."
+   Press **Keep** and nothing is sent; the Escape key and a press outside the box do the same. Reception's
+   row then offers **Create invoice**, and, once the patient has arrived, a small stethoscope button (hover:
+   Send to doctor for an estimate) brings the visit back to you, as long as nothing has been billed yet.
+
+   ![The question before an estimate is skipped](screenshots/ch03-41-skip-estimate-question.png)
 
 Reception now sees the visit as **Estimate ready** and **Unpaid estimate**, presses **Confirm & pay**, reads
 your note and takes the payment.
@@ -437,8 +456,9 @@ your note and takes the payment.
 
 ### Mistakes to avoid
 
-- Press **Skip** only when no estimate is needed. It takes effect at once, and only reception can send the
-  visit back to you.
+- Press **Skip** only when no estimate is needed. It asks first (press **Keep** to go back). After you press
+  **Skip**, only reception can send the visit back to you, and only once the patient has arrived and while
+  nothing has been billed.
 - Check a large surcharge before you create the estimate: the screen says it "can't be undone once the
   estimate is sent to reception".
 - Keep the note to what reception needs to know. Reception reads it when taking the payment.
@@ -459,10 +479,10 @@ your note and takes the payment.
 
 1. Until reception confirms the estimate, the row says **Estimate ready** and **Create treatment plan** is
    grey (section 5).
-2. When reception has confirmed the estimate and taken the payment, the row says **Paid** and the button now
-   reads **View Treatment Plan**. Until the payment is complete the row may say **Invoiced** (nothing paid
-   yet) or **Partially Paid**. On an **Invoiced** row **View Treatment Plan** is already there, because the
-   plan is made when reception confirms the estimate.
+2. When reception has confirmed the estimate and taken the payment, the row says **Estimate paid** and the
+   button now reads **View Treatment Plan**. Until the payment is complete the row may say **Invoiced**
+   (nothing paid yet) or **Partially paid**. On an **Invoiced** row **View Treatment Plan** is already
+   there, because the plan is made when reception confirms the estimate.
 
    ![The paid visit, with View Treatment Plan](screenshots/ch03-24-paid-view-treatment-plan.png)
 
@@ -525,14 +545,15 @@ your note and takes the payment.
    - **Notes for prescriber / Instructions (Optional)**: for this drug.
 
    Press **+ Add Prescription** for another drug. **General notes** is for the whole prescription.
-4. If the quantity is more than the stock, the screen warns: "Only 15 in stock — saving takes it to −5."
-   Check the quantity before you press **Save stage**.
+4. If the quantity is more than the stock, the screen warns. For example, with 5 in stock and a quantity of 10:
+   "Only 5 in stock — saving takes it to −5." Check the quantity before you press **Save stage**.
 
    ![The warning when the quantity is more than the stock](screenshots/ch03-27-prescription-stock-warning.png)
 
 5. Press **Save stage**. The screen says "Stage added", and the case shows a card for the prescription: the
-   drug with "Inventory · qty 10", the dosage, frequency, duration and notes, and the general notes. The
-   stock in the **Catalog** goes down by the quantity, once, when the prescription is first saved.
+   drug with "Inventory · qty 10", the dosage, frequency, duration ("5 days", or "1 day") and notes, and the
+   general notes. The stock in the **Catalog** goes down by the quantity, once, when the prescription is
+   first saved.
 
    ![The prescription on the case](screenshots/ch03-28-prescription-on-case.png)
 
@@ -565,8 +586,13 @@ your note and takes the payment.
 - Do not leave **Quantity to dispense** empty on a free-text drug: the screen says "Enter the quantity to
   dispense for (the drug)" and saves nothing.
 - Do not remove a prescription stage to undo it: "Stock already taken for it is not put back."
-- Editing a saved prescription changes what is printed, not the Catalog's stock. If the quantity was wrong,
-  tell the person who looks after the stock (chapter 1, section 22).
+- Editing a saved prescription changes what is printed, not the Catalog's stock. The **Edit stage** sheet
+  says so under **Quantity to dispense**, for a medicine from the Catalog: "Changing the quantity here does
+  not change the stock." If the quantity was wrong, tell the person who looks after the stock (chapter 1,
+  section 22).
+
+  ![The Edit stage sheet, with the note under Quantity to dispense](screenshots/ch03-40-edit-stage-stock-note.png)
+
 - If no window opens when you press **Print**, your browser has blocked it. Allow pop-ups for the clinic
   portal.
 
@@ -599,16 +625,22 @@ your note and takes the payment.
    ![The question under the plan item](screenshots/ch03-32-item-completed-question.png)
 
 5. Press **Yes** when the treatment is done: "Marked as completed". The item is **completed** in the plan.
-6. **No** says "Marked as not completed" and leaves the item **pending** (a **Scheduled** item goes back to
-   **Pending**). The No is not kept: when you reload the page, the question is asked again.
-7. After **Yes** or **No** the control shows **Undo**. After **Yes**, **Undo** says "Reopened" and sets the
-   item back to **pending**. After **No**, **Undo** just brings the question back.
+6. **No** sends nothing and shows no message. The item keeps the status it has (a **Scheduled** item stays
+   **Scheduled**), and the question greys out, showing **No** and **Undo**. The No is not kept: when you
+   reload the page, the question is asked again.
+
+   ![The question under the plan item after No, greyed, with Undo](screenshots/ch03-43-item-no-undo.png)
+
+7. After **Yes** or **No** the control shows **Undo**. After **Yes**, **Undo** says "Reopened" and puts the
+   item back to the status it had before the **Yes** (a **Scheduled** item is **Scheduled** again). If you
+   have reloaded the page since the **Yes**, nothing is remembered and **Undo** reopens the item as
+   **pending**. After **No**, **Undo** just brings the question back.
 8. When you no longer need the case, press **Close case** (top right). It closes at once. A closed case can be
    read but not changed (there is no **Add stage**, **Edit** or **Delete**), and **Reopen case** brings it
    back.
 
-When the patient leaves, reception completes the visit from Scheduling and collects anything still owed, such
-as the X-ray charge. The visit then moves to **Done** on your list (section 1).
+When the patient leaves, reception completes the visit and collects anything still owed, such as the X-ray
+charge. The visit then moves to **Done** on your list (section 1).
 
 ### Check that it worked
 
@@ -620,7 +652,7 @@ as the X-ray charge. The visit then moves to **Done** on your list (section 1).
 
 - Tie the review to the plan item. Without a **Related Plan Item** the question does not appear.
 - Do not press **Yes** before the treatment is done. If you press it by mistake, press **Undo**: the item goes
-  back to **pending**, whatever it was before.
+  back to what it was before the **Yes** (to **pending** if you have reloaded the page since).
 - Do not close a case that still has treatment to come: a closed case takes no new stage until you press
   **Reopen case**.
 
@@ -640,7 +672,8 @@ as the X-ray charge. The visit then moves to **Done** on your list (section 1).
 1. Choose **Medical Records**. The page says "Manage patient cases, treatment plans, and prescriptions." Its
    tabs are **Cases**, **Estimates & Plans** and **Prescriptions**.
 2. **Cases** lists the cases: **Case #**, **Patient**, **Treatment Plan** (the plan's name, or "No plan"),
-   **Status**, **Doctor** and **Created**. The filter shows the **Open** cases, and you can type a case
+   **Status**, **Created by** and **Created**. **Created by** is the person who made the case: a case that
+   comes from your own estimate lists you. The filter shows the **Open** cases, and you can type a case
    number or a patient's name in the search box. Press a row to open the case.
 
    ![The Cases tab of Medical Records](screenshots/ch03-33-medical-records-cases.png)
@@ -653,12 +686,27 @@ as the X-ray charge. The visit then moves to **Done** on your list (section 1).
 4. **Prescriptions** has a row for each case that has a prescription: patient, case, the drugs, how many, who
    prescribed them and when. Press a row to open it (section 7).
 5. On a patient's record, the **Medical Records** tab has **Estimates & Plans**, **Cases** and
-   **Prescriptions** for that patient. Its **Estimates & Plans** list shows your estimates and also the
-   patient's other invoices, such as the consultation fee and the X-ray charges, which are not estimates.
+   **Prescriptions** for that patient (its **Cases** list has the **Created by** column too). Its
+   **Estimates & Plans** list has the columns **Date**, **Invoice #**, **Description**, **Status** and
+   **Amount**. It shows your estimates and also the patient's other invoices, and each row is named for what
+   it is:
+   - "Estimate INV-…" is an estimate that reception has not confirmed yet. Its status reads **Not yet
+     confirmed**. An estimate is on reception's list the moment you create it, so there is nothing to send
+     and the list has no "Send to reception" button. If the visit is cancelled afterwards, the estimate
+     stays here and is on nobody's list: tell reception.
+   - "Invoice INV-…" is an invoice that has been issued, part paid or paid: the consultation fee paid at
+     check-in, a visit billed directly, and your own estimate once reception has confirmed it.
+   - "X-ray charge: (the name)" is the charge made when an X-ray was saved (section 4).
+   - An invoice with words of its own keeps them, and your note shows under the row.
+
+   Apart from **Not yet confirmed**, the status uses the clinic's invoice words: **Issued**, **Partially
+   paid**, **Paid**, **Void** and **Written off**.
+
+   ![The patient's Estimates & Plans list](screenshots/ch03-42-estimates-and-plans-list.png)
 
 ### Check that it worked
 
-- Today's case for the practice patient is at the top of **Cases**, with its plan named beside it.
+- Today's case for the practice patient is near the top of **Cases**, with its plan named beside it.
 - The prescription is in **Prescriptions**, with your name.
 
 ### Mistakes to avoid
@@ -777,8 +825,13 @@ as the X-ray charge. The visit then moves to **Done** on your list (section 1).
 
 4. **Ortho Consent** (menu). The page says "The clinic's consent form is not set up yet. Upload each patient's
    signed form below." The list shows **Patient ID**, **Patient Name**, **Status**, **Uploaded At** and
-   **Actions**. The eye opens the patient's consent page, which says "No Consent Form Uploaded" when nothing
-   has been uploaded. You can look; upload is not offered to you.
+   **Actions**. The **Status** is **Unsigned**, **Signed** or **Signed, no scan**: the last, in amber, means the
+   form was marked signed but no scan is stored, so tell reception, who can upload it. **Uploaded At** shows a
+   date only for a **Signed** form whose scan is stored; every other row shows "—". A **Signed** row whose scan
+   is stored also has a **Download PDF** icon next to the eye. The eye opens the patient's consent page. Its
+   "Uploaded on" line, with the date, is there only for a stored scan; an unsigned form says "No Consent Form
+   Uploaded", and a **Signed, no scan** row says "No scan is stored". You can look; upload is not offered to
+   you.
 
    ![Ortho Consent](screenshots/ch03-39-ortho-consent-list.png)
 
