@@ -3,7 +3,12 @@ import { ArrowLeft, Calendar, Download, FileText, Upload, User } from 'lucide-re
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { UploadConsentDialog } from '@/features/ortho-consent/components/upload-consent-dialog'
-import { consentFormUploaded } from '@/features/ortho-consent/consent-form-uploaded'
+import {
+  consentFormUploaded,
+  consentStatusBadgeClass,
+  consentStatusLabel,
+  signedWithoutScan,
+} from '@/features/ortho-consent/consent-form-uploaded'
 import { useCan } from '@/lib/permissions-context'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import { Badge } from '@/shared/components/ui/badge'
@@ -130,10 +135,14 @@ export function ConsentFormViewer({
               Consent Form Status
             </CardTitle>
             <Badge
-              variant={consentForm.status === 'signed' ? 'default' : 'secondary'}
-              className={consentForm.status === 'signed' ? 'bg-green-500' : ''}
+              variant={
+                consentForm.status === 'signed' && !signedWithoutScan(consentForm)
+                  ? 'default'
+                  : 'secondary'
+              }
+              className={consentStatusBadgeClass(consentForm)}
             >
-              {consentForm.status === 'signed' ? 'Signed' : 'Unsigned'}
+              {consentStatusLabel(consentForm)}
             </Badge>
           </div>
           {/* Only a form that was uploaded has a date to say (P2-233): an Unsigned patient has none, whatever the
@@ -165,12 +174,26 @@ export function ConsentFormViewer({
             ) : (
               <div className="rounded-lg border border-dashed p-8 text-center w-full">
                 <FileText className="h-12 w-12 mx-auto mb-4 text-muted-foreground" />
-                <h3 className="text-lg font-semibold mb-2">No Consent Form Uploaded</h3>
+                {/* A Signed row with no scan (an older upload stored none) says so, not "No Consent Form Uploaded"
+                    beside the word Signed (P2-287). */}
+                <h3 className="text-lg font-semibold mb-2">
+                  {signedWithoutScan(consentForm)
+                    ? 'No scan is stored'
+                    : 'No Consent Form Uploaded'}
+                </h3>
                 {/* No download is named: the app no longer ships a template to fetch, and the page
                     numbers were the old form's. The instruction is given only where the button is. */}
                 <p className="text-sm text-muted-foreground mb-4">
-                  This patient has not submitted their ortho consent form yet.
-                  {canUpload ? ' Have the signed form scanned and upload it here.' : ''}
+                  {signedWithoutScan(consentForm)
+                    ? 'This form is marked signed, but no scan was stored for it.'
+                    : 'This patient has not submitted their ortho consent form yet.'}
+                  {canUpload
+                    ? signedWithoutScan(consentForm)
+                      ? ' Have the signed paper scanned and upload it here.'
+                      : ' Have the signed form scanned and upload it here.'
+                    : signedWithoutScan(consentForm)
+                      ? ' Ask reception to upload the scan.'
+                      : ''}
                 </p>
                 {canUpload && (
                   <div className="flex gap-2 justify-center">
@@ -182,7 +205,8 @@ export function ConsentFormViewer({
                 )}
               </div>
             )}
-            {consentForm.status === 'signed' && canUpload && (
+            {/* Replace Form is for a stored scan; with none, the block above has the one upload button. */}
+            {consentFormUploaded(consentForm) && canUpload && (
               <Button variant="outline" onClick={handleUpload} className="gap-2">
                 <Upload className="h-4 w-4" />
                 Replace Form

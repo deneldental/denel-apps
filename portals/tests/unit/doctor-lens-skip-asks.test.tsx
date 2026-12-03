@@ -46,10 +46,12 @@ beforeAll(installRadixPolyfills)
 afterEach(() => vi.resetAllMocks())
 
 const TITLE = 'Skip the estimate for this visit?'
-// The second sentence is true only from check-in on: reception's "Send to doctor for an estimate" button sits on a
-// row of a patient who has arrived, and the doctor's Skip is also offered for a booked visit (fix round 1, M-5).
+// The second sentence is true only from check-in on and only until reception has billed the visit: reception's
+// "Send to doctor for an estimate" button sits on the row of a patient who has arrived and has no invoice yet, and the
+// doctor's Skip is also offered for a booked visit (fix round 1, M-5; the owner asked for the billing limit to be said,
+// 2026-12-03, P2-286).
 const BODY =
-  'Reception will bill this visit directly. Once the patient has arrived, reception can send it back to you if you change your mind.'
+  'Reception will bill this visit directly. If you change your mind, reception can send it back to you once the patient has arrived, as long as nothing has been billed yet.'
 
 /** A checked-in visit that is waiting for the doctor's estimate: it offers Create estimate and Skip. */
 function waiting(name: string): WorklistVisit {

@@ -153,10 +153,12 @@ describe('the patient’s page', () => {
     expect(screen.queryByText(/Uploaded on/)).not.toBeInTheDocument()
   })
 
-  it('a Signed row with no link says there is no form, and draws no date', () => {
+  it('a Signed row with no link says no scan is stored, and draws no date', () => {
     open({ ...SIGNED, consentFormUrl: '' })
 
-    expect(screen.getByText('No Consent Form Uploaded')).toBeInTheDocument()
+    // The owner's decision of 2026-12-03 (P2-287): not "No Consent Form Uploaded" beside the word Signed; the words
+    // are pinned in ortho-consent-signed-without-scan.test.tsx.
+    expect(screen.getByText('No scan is stored')).toBeInTheDocument()
     expect(screen.queryByText(/Uploaded on/)).not.toBeInTheDocument()
   })
 })

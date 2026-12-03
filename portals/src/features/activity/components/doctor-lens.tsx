@@ -291,14 +291,14 @@ export function DoctorLens({ date }: { date: string }) {
       )}
 
       {/* Skip asks first (P2-227): the visit goes to reception-direct, and only reception can send it back
-          ("Send to doctor for an estimate", a button on the row of a patient who has arrived: Skip is also offered
-          for a booked visit, so the question says "Once the patient has arrived"), so there is no undo on this
-          screen to offer. */}
+          ("Send to doctor for an estimate", a button on the row of a patient who has arrived and has no invoice yet:
+          Skip is also offered for a booked visit, so the question says "once the patient has arrived, as long as
+          nothing has been billed yet", P2-286), so there is no undo on this screen to offer. */}
       <ConfirmActionDialog
         open={!!skipFor}
         onOpenChange={(open) => !open && setSkipFor(null)}
         title="Skip the estimate for this visit?"
-        description="Reception will bill this visit directly. Once the patient has arrived, reception can send it back to you if you change your mind."
+        description="Reception will bill this visit directly. If you change your mind, reception can send it back to you once the patient has arrived, as long as nothing has been billed yet."
         keepLabel="Keep"
         confirmLabel="Skip"
         busy={isSkipping}

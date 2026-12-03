@@ -1,7 +1,12 @@
 import type { ColumnDef } from '@tanstack/react-table'
 import { format } from 'date-fns'
 import { Download, Eye, Trash2, Upload } from 'lucide-react'
-import { consentFormUploaded } from '@/features/ortho-consent/consent-form-uploaded'
+import {
+  consentFormUploaded,
+  consentStatusBadgeClass,
+  consentStatusLabel,
+  signedWithoutScan,
+} from '@/features/ortho-consent/consent-form-uploaded'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -63,12 +68,15 @@ export const columns: ColumnDef<OrthoConsent>[] = [
     header: 'Status',
     cell: ({ row }) => {
       const status = row.original.status
+      // Three kinds: Signed with a scan (green), Signed with no scan (amber: an older upload stored none) and Unsigned.
       return (
         <Badge
-          variant={status === 'signed' ? 'default' : 'secondary'}
-          className={status === 'signed' ? 'bg-green-500' : ''}
+          variant={
+            status === 'signed' && !signedWithoutScan(row.original) ? 'default' : 'secondary'
+          }
+          className={consentStatusBadgeClass(row.original)}
         >
-          {status === 'signed' ? 'Signed' : 'Unsigned'}
+          {consentStatusLabel(row.original)}
         </Badge>
       )
     },
