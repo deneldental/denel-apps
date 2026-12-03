@@ -1532,7 +1532,9 @@ books the follow-up or reminds the patient, so you do both.
 
    The Scheduled Reminders page (section 20) describes the whole list as "recare due, patient
    reminders, birthdays, unconfirmed appointments, overdue payments", so you may also meet recare and
-   birthday rows.
+   birthday rows. A **Recare** row has a call icon and the button **Contacted**: press it after you have
+   reached the patient and note how in the box (the message says **Marked as contacted**). A birthday row
+   has only the call icon.
 6. **Send SMS** on an Unconfirmed row texts the patient the confirmation link **at once, with no
    preview**; for a child the text goes to the guardian. The screen says **Confirmation SMS sent** and
    the row now shows **Sent** with the time, here "Sent 13:19", beside the button. This is a real text.
@@ -1655,7 +1657,10 @@ books the follow-up or reminds the patient, so you do both.
 2. The sheet **Block Doctor Time** says "Prevent appointments from being scheduled during this
    period." Choose the **Doctor** and the **Date**. Then either tick **All day** (8:00 AM — 8:00 PM)
    or set the **Start time** and the **End time**. In **Reason (optional)** write why, for example
-   *Vacation*, *Training* or *Surgery*. Press **Block Time**.
+   *Vacation*, *Training* or *Surgery*. If visits are already booked in that window, the sheet lists them in
+   red ("This block time overlaps 1 appointment:") and says "Blocking won't cancel these — they stay on the
+   calendar. It only stops new bookings in this window." **Block Time** stays grey until you tick **Block
+   anyway — I'll move these appointments myself**. Then press **Block Time**.
 
    ![Block Doctor Time, filled in](screenshots/ch02-86-block-time-sheet.png)
 
@@ -1693,8 +1698,9 @@ books the follow-up or reminds the patient, so you do both.
 ### Mistakes to avoid
 
 - A block is for **one doctor**: the sheet takes one doctor at a time.
-- The screen does not say what happens to a visit that is already booked in that time. Look at that
-  day on the calendar first, and move or cancel such a visit yourself (section 7).
+- Blocking a time does not cancel a visit that is already booked in it: the sheet lists such visits and
+  makes you tick **Block anyway — I'll move these appointments myself**. Then move or cancel those visits
+  yourself (section 7).
 - Write a reason a colleague can understand: it shows in the booking sheet whenever someone is
   refused.
 - **Remove Block** cannot be undone, and **Send** on a scheduled reminder texts a real person at
@@ -1805,7 +1811,7 @@ stored. Press **Upload Consent Form** and file the scan again.
    **Add to Sales** to put one item in today's draft: the screen says "W10 Toothbrush added to today's
    sales" and the card reads, for example, "16 (2 in cart)".
 2. The panel on the right is **today's sales draft**: each product with its price × quantity, the
-   buttons **Decrease** and **Add**, the **Total** and the button **Add to Daily Report**. Under it
+   buttons **Decrease** (**Remove** when only one is left) and **Add**, the **Total** and the button **Add to Daily Report**. Under it
    the page says that the items are kept on this device only, and that they are saved when the daily
    report is submitted.
 
@@ -1905,7 +1911,10 @@ stored. Press **Upload Consent Form** and file the scan again.
 3. The screen says **Expense created successfully.** The expense is the first row of the list. A
    petty-cash expense also shows **Petty cash review** in **Expense Details**: at or below the limit
    it says **Confirmed** and "Auto-confirmed: at or below the GHS 500 approval limit". An amount above
-   the limit is marked **Over limit** on the Petty Cash page.
+   the limit is marked **Over limit** on the Petty Cash page. It stays **Pending** (the **Pending** card counts
+   such expenses) until it is reviewed, and its row shows **Confirm** and **Flag**. Leave **Confirm** to the
+   administrator: an expense above the limit is reviewed by someone other than the person who spent the
+   money.
 
    ![Expense Details](screenshots/ch02-97-expense-details.png)
 
@@ -2067,7 +2076,7 @@ stored. Press **Upload Consent Form** and file the scan again.
    Here: GH₵1,185.00 received + GH₵30.00 retail − GH₵10.00 refunds − GH₵5.00 expenses =
    GH₵1,200.00. Count the money you hold for each method. Under **Payment Method** choose a method,
    type what you counted in **Balance left (GHS)**, and press **Add Payment Method** for the next
-   method. The amounts must add up to the figure above. Pay any lab bill first (step 7), then count.
+   method. The amounts must add up to the figure above. If you have paid a lab today, press **Record** on its bill first (step 7): the **Balance** falls by that amount. Then count.
 
    ![Lab bills to pay, and the Balance](screenshots/ch02-104-report-lab-bills-and-balance.png)
 
@@ -2231,9 +2240,11 @@ services": the service and its amount, with **Approve** and **Reject**), and dec
    ![The menu as a receptionist sees it](screenshots/ch02-113-side-menu.png)
 
 4. **What is not in your menu:** **Messaging** (the clinic's text and e-mail campaigns), **Settings**,
-   **Specialists**, **Access Management**, **Insurance**, and the **HR app** and the **Team app**.
-   They belong to the administrator or to other staff, so your role does not open them.
-   **Insurance** is hidden for everyone until the clinic uses it (chapter 1, section 18).
+   **Specialists**, **Access Management**, **Insurance**, and the **HR app**. They belong to the
+   administrator or to other staff, so your role does not open them. **Insurance** is hidden for everyone
+   until the clinic uses it (chapter 1, section 18). The **Team app** is a separate app that you sign in to
+   with the same login, for your own payslips, requests and training: the technical contact gives you its
+   address.
 
 ### Check that it worked
 
