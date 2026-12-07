@@ -1912,9 +1912,9 @@ stored. Press **Upload Consent Form** and file the scan again.
    petty-cash expense also shows **Petty cash review** in **Expense Details**: at or below the limit
    it says **Confirmed** and "Auto-confirmed: at or below the GHS 500 approval limit". An amount above
    the limit is marked **Over limit** on the Petty Cash page. It stays **Pending** (the **Pending** card counts
-   such expenses) until it is reviewed, and its row shows **Confirm** and **Flag**. Leave **Confirm** to the
-   administrator: an expense above the limit is reviewed by someone other than the person who spent the
-   money.
+   such expenses) until an administrator confirms it: an expense above the limit is reviewed by someone
+   other than the person who spent the money. Its row shows the words **An administrator confirms** where
+   **Confirm** would be, and **Flag**.
 
    ![Expense Details](screenshots/ch02-97-expense-details.png)
 
@@ -1966,7 +1966,10 @@ stored. Press **Upload Consent Form** and file the scan again.
 - Press **Record replenishment** only for cash that really went into the box, and only after
   counting it.
 - There is no **Delete**. A wrong amount is changed with **Edit**, which opens the same sheet filled
-  in; do not add a second expense to correct the first.
+  in; do not add a second expense to correct the first. If the new amount is above the limit, a
+  **Confirmed** expense goes back to **Pending** for an administrator.
+
+**Hand-off.** An administrator confirms or flags each expense above the limit on **Petty Cash**.
 
 ---
 

@@ -25,11 +25,16 @@ import {
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
 import { getPettyCashBalance } from '../lib/petty-cash-balance'
-import { checkPermission, getCurrentUser } from '../lib/rbac'
+import { pettyApprovalLimit } from '../lib/petty-cash-policy'
+import { checkPermission, getCurrentUser, isAdminUser } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
 export const pettyCashApp = new Hono<HonoEnv>()
 const MODULE = MODULES.EXPENSES
+
+/** What Confirm answers anyone but an Administrator for an expense above the limit (403 `ADMINISTRATOR_ONLY`, P2-288). */
+const CONFIRM_ABOVE_LIMIT_ADMINISTRATOR_ONLY =
+  'Only an administrator can confirm an expense above the petty-cash limit.'
 
 // ── Service providers ──────────────────────────────────────────────────────────
 pettyCashApp.get('/providers', async (c) => {
@@ -258,6 +263,14 @@ async function setConfirmation(
   // call this helper have :id, so this answers only what the router already would.
   if (!id) return c.json({ error: 'Not found' }, 404)
   const db = getDb(process.env.DATABASE_URL!)
+  // P2-288 (the owner's decision of 2026-12-07): an expense above the petty-cash limit is confirmed by an
+  // Administrator only, so the person who spent the money cannot confirm it. The rule is part of the
+  // UPDATE's own WHERE (`amount` at or below the limit), so an amount raised between a read and this write
+  // cannot slip through. Flag stays open to every `expenses:update` holder.
+  const limitGuard =
+    next.status === 'confirmed' && !isAdminUser(user2)
+      ? lte(expenses.amount, await pettyApprovalLimit(db))
+      : undefined
   const [row] = await db
     .update(expenses)
     .set({
@@ -267,10 +280,24 @@ async function setConfirmation(
       confirmedById: user2.id,
       confirmedAt: new Date(),
     })
-    .where(eq(expenses.id, id))
+    .where(limitGuard ? and(eq(expenses.id, id), limitGuard) : eq(expenses.id, id))
     .returning({ id: expenses.id })
-  if (!row) return c.json({ error: 'Not found' }, 404)
-  return c.json({ success: true })
+  if (row) return c.json({ success: true })
+  if (limitGuard) {
+    // Nothing was written: the expense is missing, or it is above the limit.
+    const [found] = await db
+      .select({ id: expenses.id })
+      .from(expenses)
+      .where(eq(expenses.id, id))
+      .limit(1)
+    if (found) {
+      return c.json(
+        { error: CONFIRM_ABOVE_LIMIT_ADMINISTRATOR_ONLY, code: 'ADMINISTRATOR_ONLY' },
+        403
+      )
+    }
+  }
+  return c.json({ error: 'Not found' }, 404)
 }
 
 pettyCashApp.patch('/transactions/:id/confirm', async (c) => {

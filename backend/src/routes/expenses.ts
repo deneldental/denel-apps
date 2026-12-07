@@ -27,7 +27,11 @@ import {
 import { recalculateReportTotals } from '../lib/finance-service'
 import { logError } from '../lib/logger'
 import { ACTIONS, MODULES } from '../lib/modules'
-import { applyPettyCashReviewPolicy, PettyCashPolicyError } from '../lib/petty-cash-policy'
+import {
+  applyPettyCashReviewPolicy,
+  PettyCashPolicyError,
+  pettyApprovalLimit,
+} from '../lib/petty-cash-policy'
 import { checkPermission, getCurrentUser, isAdmin } from '../lib/rbac'
 import type { HonoEnv } from '../lib/types'
 
@@ -725,7 +729,31 @@ expensesApp.patch('/:id', async (c) => {
       data.accountId = await resolveExpenseAccountId(db, data.category)
     }
 
-    const [updated] = await db.update(expenses).set(data).where(eq(expenses.id, id)).returning()
+    // P2-288: only an Administrator confirms a petty-cash expense above the limit. A confirmation was given
+    // for the amount it saw, so an edit that takes a CONFIRMED expense to a new amount above the limit sends
+    // it back to Pending: an auto-confirmation or a front-desk Confirm never covered that amount, and an
+    // administrator's covered the old one. A pending or flagged expense keeps its state.
+    const review: Partial<typeof expenses.$inferInsert> = {}
+    if (
+      data.amount != null &&
+      Number(data.amount) !== Number(existing.amount) &&
+      existing.confirmationStatus === 'confirmed' &&
+      Number(data.amount) > (await pettyApprovalLimit(db))
+    ) {
+      Object.assign(review, {
+        confirmationStatus: 'pending',
+        confirmedById: null,
+        confirmedAt: null,
+        confirmationNote: null,
+        confirmationProofUrl: null,
+      })
+    }
+
+    const [updated] = await db
+      .update(expenses)
+      .set({ ...data, ...review })
+      .where(eq(expenses.id, id))
+      .returning()
 
     if (!updated) return c.json({ error: 'Expense not found' }, 404)
 
@@ -745,7 +773,7 @@ expensesApp.patch('/:id', async (c) => {
       module: 'expenses',
       entityId: id,
       entityName: `${updated.category} - ${(updated.amount / 100).toFixed(2)} GHS`,
-      changes: data,
+      changes: { ...data, ...review },
     })
 
     // M5.6 — admin cascade: if this expense is attached to a daily report, recompute

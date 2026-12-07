@@ -1,6 +1,7 @@
 import { CheckCircle2, Flag, Loader2, Paperclip, PiggyBank, Receipt } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { confirmOffer } from '@/features/petty-cash/lib/confirm-offer'
 import { pettyTotalsWindow } from '@/features/petty-cash/lib/totals-window'
 import {
   confirmPettyTransaction,
@@ -11,6 +12,7 @@ import {
   recordPettyReplenishment,
 } from '@/lib/actions/petty-cash'
 import { uploadExpenseFile } from '@/lib/actions/upload'
+import { useCan, usePermissions } from '@/lib/permissions-context'
 import { useApiMutation, useApiQuery } from '@/lib/query'
 import { Badge } from '@/shared/components/ui/badge'
 import { Button } from '@/shared/components/ui/button'
@@ -93,6 +95,11 @@ export function PettyTransactionsTab() {
   // Box balance under Settings → Finance → Petty Cash Policy (S5-B).
   const balanceQuery = useApiQuery(['petty-cash', 'balance'] as const, getPettyBalance)
   const balance = balanceQuery.data ?? null
+
+  // Confirm and Flag answer only to `expenses:update`; Confirm on an expense above the limit only to an
+  // administrator (P2-288, `confirmOffer`).
+  const canUpdate = useCan('expenses', 'update')
+  const isAdmin = usePermissions()?.isAdmin ?? false
   const [replenishOpen, setReplenishOpen] = useState(false)
   const [replenishAmount, setReplenishAmount] = useState('')
   const [replenishNote, setReplenishNote] = useState('')
@@ -294,6 +301,15 @@ export function PettyTransactionsTab() {
             <tbody>
               {transactions.map((t) => {
                 const badge = STATUS_BADGE[t.confirmationStatus ?? 'pending']
+                const offer =
+                  t.confirmationStatus === 'confirmed'
+                    ? 'none'
+                    : confirmOffer({
+                        isAdmin,
+                        canUpdate,
+                        amount: t.amount,
+                        approvalLimit: balance ? balance.approvalLimit : null,
+                      })
                 return (
                   <tr key={t.id} className="border-t align-top">
                     <td className="whitespace-nowrap px-3 py-2">{fmtDate(t.date)}</td>
@@ -348,7 +364,7 @@ export function PettyTransactionsTab() {
                             <Paperclip className="h-4 w-4" />
                           </a>
                         )}
-                        {t.confirmationStatus !== 'confirmed' && (
+                        {offer === 'confirm' && (
                           <Button
                             size="sm"
                             variant="outline"
@@ -357,7 +373,12 @@ export function PettyTransactionsTab() {
                             <CheckCircle2 className="mr-1 h-3.5 w-3.5" /> Confirm
                           </Button>
                         )}
-                        {t.confirmationStatus !== 'flagged' && (
+                        {offer === 'administrator' && (
+                          <span className="px-2 text-xs text-muted-foreground">
+                            An administrator confirms
+                          </span>
+                        )}
+                        {canUpdate && t.confirmationStatus !== 'flagged' && (
                           <Button
                             size="sm"
                             variant="ghost"

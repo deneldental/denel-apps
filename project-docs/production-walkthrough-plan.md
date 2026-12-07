@@ -2776,6 +2776,11 @@ Verification (controller, 2026-12-03): live checks on the practice copy against 
   folder (`build-chapter-html.mjs`, `restructure-lists.cjs` and its checks, the browser steps,
   `guide-module-check.cjs`; the folder's `README-guide-loading.md` gives the order). **Never press a
   module's Published switch or the Assign tab.**
+  - **2026-12-07, after the load:** the owner decided P2-288 (only an administrator confirms a petty-cash
+    expense above the limit; built the same day), so chapter 2 section 23 changed (step 3, a Mistakes line,
+    a Hand-off line). **The module "Staff guide — Receptionist" must be reloaded once** by the recipe for an
+    EXISTING module (its stored pictures placed by position; the only text differences from the stored copy
+    must be section 23's). Part 5 (admin back office) teaches the administrator to confirm or flag them.
 - [x] **Step 4: Confirm they stay drafts — DONE 2026-12-07** (`guide-module-check.cjs`: three rows, one per
   title, each `published = false`, `publishedAt` null, `assignedTo = []`, 0 progress rows, 0 signed links
   left; the register's Chapter column is filled for 1.17 to 1.20 and every Part 2 and Part 3 flow) — with

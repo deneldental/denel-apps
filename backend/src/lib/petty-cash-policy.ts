@@ -11,6 +11,7 @@
  */
 
 import {
+  cedisToPesewas,
   decidePettyReview,
   iouCapReached,
   type PettyCashPolicy,
@@ -23,6 +24,17 @@ import { getPettyCashPolicy } from './settings-store'
 
 export class PettyCashPolicyError extends Error {
   readonly status = 409
+}
+
+/**
+ * The approval limit in pesewas (Settings → Finance → Petty Cash Policy, "Single Disbursement Approval
+ * Threshold"). An expense above it waits for review, and only an Administrator confirms it (P2-288, the
+ * owner's decision of 2026-12-07): the confirm route and an edit that raises a confirmed expense both ask
+ * this. "Above" is the same boundary as `decidePettyReview`'s and the Petty Cash page's "Over limit" badge
+ * (`getPettyCashBalance().approvalLimit`): at the limit is within it.
+ */
+export async function pettyApprovalLimit(db: DB): Promise<number> {
+  return cedisToPesewas((await getPettyCashPolicy(db)).singleApprovalLimit)
 }
 
 export async function countActiveStaffIous(db: DB, staffId: string): Promise<number> {
