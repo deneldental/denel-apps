@@ -27,6 +27,7 @@ vi.mock('../../src/lib/sms', () => ({
 import type { DB } from '../../src/db'
 import { expenseCategories, expenses } from '../../src/db/schema'
 import { getPettyCashPolicy } from '../../src/lib/settings-store'
+import { waitForBlockedSessions } from './_fixtures'
 import {
   callAs,
   createLoginUser,
@@ -261,6 +262,56 @@ describe.skipIf(skip)(
         expect(await review(id)).toMatchObject({
           confirmationStatus: 'confirmed',
           confirmedById: recepId,
+        })
+      })
+
+      it('sends it back even when a Confirm lands between the edit’s read and its write', async () => {
+        // The race the security review of 2026-12-07 found: the edit read the expense while it was Pending,
+        // a Confirm (at an amount within the limit, so the front desk may) committed, and the edit then
+        // wrote an amount above the limit, leaving it Confirmed above the limit with no administrator. The
+        // Confirm is held open on the expense's row until the edit is provably waiting for that row, so the
+        // edit's read sees Pending and its write meets Confirmed: the reset must be judged by the write.
+        const id = await makeExpense(limit)
+        let release!: () => void
+        const released = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        let held!: () => void
+        const isHeld = new Promise<void>((resolve) => {
+          held = resolve
+        })
+        const confirmMeanwhile = db.transaction(async (tx) => {
+          await tx
+            .update(expenses)
+            .set({
+              confirmationStatus: 'confirmed',
+              confirmedById: recepId,
+              confirmedAt: new Date(),
+              confirmationNote: 'Confirmed while the edit was on its way',
+            })
+            .where(eq(expenses.id, id))
+          held()
+          await released
+        })
+        confirmMeanwhile.catch(() => held())
+        await isHeld
+
+        const edit = as(recepCookie, 'PATCH', `/api/expenses/${id}`, { amount: limit + 1 })
+        try {
+          await waitForBlockedSessions(1)
+        } finally {
+          release()
+          await confirmMeanwhile
+        }
+        const res = await edit
+
+        expect(res.status).toBe(200)
+        expect(await review(id)).toMatchObject({
+          amount: limit + 1,
+          confirmationStatus: 'pending',
+          confirmedById: null,
+          confirmedAt: null,
+          confirmationNote: null,
         })
       })
     })

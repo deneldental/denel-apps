@@ -1,4 +1,4 @@
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, type SQL, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { getDb } from '../db'
@@ -653,6 +653,21 @@ const updateExpenseSchema = z
     message: 'Supply at least one updatable field',
   })
 
+/**
+ * The petty-cash confirmation set back to Pending, cleared of who confirmed it, when, and why, wherever
+ * `condition` holds for the row being written, and left as it is elsewhere. Each column is a CASE that
+ * Postgres evaluates against the row as the UPDATE takes it (P2-288).
+ */
+function confirmationResetWhere(condition: SQL) {
+  return {
+    confirmationStatus: sql`case when ${condition} then 'pending' else ${expenses.confirmationStatus} end`,
+    confirmedById: sql`case when ${condition} then null else ${expenses.confirmedById} end`,
+    confirmedAt: sql`case when ${condition} then null else ${expenses.confirmedAt} end`,
+    confirmationNote: sql`case when ${condition} then null else ${expenses.confirmationNote} end`,
+    confirmationProofUrl: sql`case when ${condition} then null else ${expenses.confirmationProofUrl} end`,
+  }
+}
+
 expensesApp.patch('/:id', async (c) => {
   const user = await getCurrentUser(c)
   if (!user) return c.json({ error: 'Not authenticated' }, 401)
@@ -732,26 +747,21 @@ expensesApp.patch('/:id', async (c) => {
     // P2-288: only an Administrator confirms a petty-cash expense above the limit. A confirmation was given
     // for the amount it saw, so an edit that takes a CONFIRMED expense to a new amount above the limit sends
     // it back to Pending: an auto-confirmation or a front-desk Confirm never covered that amount, and an
-    // administrator's covered the old one. A pending or flagged expense keeps its state.
-    const review: Partial<typeof expenses.$inferInsert> = {}
-    if (
-      data.amount != null &&
-      Number(data.amount) !== Number(existing.amount) &&
-      existing.confirmationStatus === 'confirmed' &&
-      Number(data.amount) > (await pettyApprovalLimit(db))
-    ) {
-      Object.assign(review, {
-        confirmationStatus: 'pending',
-        confirmedById: null,
-        confirmedAt: null,
-        confirmationNote: null,
-        confirmationProofUrl: null,
-      })
-    }
+    // administrator's covered the old one. A pending or flagged expense keeps its state. Whether the expense
+    // is confirmed and its amount changes is judged by the UPDATE itself, against the row as it is when the
+    // write takes it, never from `existing`: a Confirm that commits between this route's read and its write
+    // would otherwise keep its stamp on the new amount (the security review of 2026-12-07).
+    const newAmount = data.amount != null ? Number(data.amount) : null
+    const raisedAboveLimit = newAmount !== null && newAmount > (await pettyApprovalLimit(db))
+    const reviewReset = raisedAboveLimit
+      ? confirmationResetWhere(
+          sql`${expenses.confirmationStatus} = 'confirmed' and ${expenses.amount} is distinct from ${newAmount}`
+        )
+      : {}
 
     const [updated] = await db
       .update(expenses)
-      .set({ ...data, ...review })
+      .set({ ...data, ...reviewReset })
       .where(eq(expenses.id, id))
       .returning()
 
@@ -773,7 +783,10 @@ expensesApp.patch('/:id', async (c) => {
       module: 'expenses',
       entityId: id,
       entityName: `${updated.category} - ${(updated.amount / 100).toFixed(2)} GHS`,
-      changes: { ...data, ...review },
+      // After an edit above the limit, the review status the expense was left with (Pending after a reset).
+      changes: raisedAboveLimit
+        ? { ...data, confirmationStatus: updated.confirmationStatus }
+        : data,
     })
 
     // M5.6 — admin cascade: if this expense is attached to a daily report, recompute
