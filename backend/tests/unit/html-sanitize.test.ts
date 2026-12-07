@@ -155,3 +155,53 @@ describe('sanitizeMemoHtml convenience wrapper', () => {
     expect(sanitizeMemoHtml('<p>x</p><script>y</script>')).toContain('<p>x</p>')
   })
 })
+
+// The HR editor exports a numbered step that holds a picture as two lists: the
+// steps before the picture, the picture, then `<ol start="N">` for the steps
+// after it (BlockNote's lossy HTML). Without the start number every list after
+// a picture reads "1." again in the Team app's reader.
+describe('numbered lists keep their start number', () => {
+  it('keeps a whole-number start on <ol> in a saved training block', () => {
+    const input = [
+      {
+        id: 's',
+        type: 'section',
+        title: 't',
+        content:
+          '<ol><li><p>First</p></li></ol><img src="https://example.com/a.png" /><ol start="2"><li><p>Second</p></li></ol>',
+      },
+    ]
+    const out = sanitizeTrainingBlocks(input) as Array<{ content: string }>
+    expect(out[0].content).toContain('<ol start="2"><li><p>Second</p></li></ol>')
+    expect(sanitizeHtmlString('<ol start="1234"><li>x</li></ol>')).toBe(
+      '<ol start="1234"><li>x</li></ol>'
+    )
+  })
+
+  it('drops a start that is not a plain whole number from 1 to 9999', () => {
+    for (const bad of [
+      'abc',
+      '-2',
+      '4.5',
+      '0',
+      '07',
+      '12345',
+      '',
+      ' 4',
+      '4 ',
+      'javascript:alert(1)',
+    ]) {
+      expect(sanitizeHtmlString(`<ol start="${bad}"><li>x</li></ol>`), `start="${bad}"`).toBe(
+        '<ol><li>x</li></ol>'
+      )
+    }
+  })
+
+  it('allows start on <ol> only', () => {
+    expect(sanitizeHtmlString('<ul start="3"><li>x</li></ul>')).toBe('<ul><li>x</li></ul>')
+    expect(sanitizeHtmlString('<p start="3">x</p>')).toBe('<p>x</p>')
+    expect(sanitizeHtmlString('<ol start="3" onclick="alert(1)" type="a"><li>x</li></ol>')).toBe(
+      '<ol start="3"><li>x</li></ol>'
+    )
+  })
+})

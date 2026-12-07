@@ -75,6 +75,12 @@ const baseOptions: sanitizeHtml.IOptions = {
     th: ['colspan', 'rowspan', 'style'],
     td: ['colspan', 'rowspan', 'style'],
     col: ['span', 'width', 'style'],
+    // A numbered list's first number. The HR editor's HTML export reopens a
+    // numbered list after a picture; the reopened list carries `start` when its
+    // first step stores its number (the staff guide's loading recipe gives each
+    // one), and without the attribute the reader numbers that step "1." again.
+    // Its value is checked in transformTags.ol below.
+    ol: ['start'],
   },
   allowedSchemes: SAFE_SCHEMES,
   allowedSchemesByTag: {
@@ -114,6 +120,14 @@ const baseOptions: sanitizeHtml.IOptions = {
         target: attribs.target === '_blank' ? '_blank' : (attribs.target ?? '_self'),
       },
     }),
+    // Keep `start` only as a plain whole number from 1 to 9999.
+    ol: (tagName, attribs) => {
+      const { start, ...rest } = attribs
+      return {
+        tagName,
+        attribs: start !== undefined && /^[1-9]\d{0,3}$/.test(start) ? { ...rest, start } : rest,
+      }
+    },
   },
 }
 

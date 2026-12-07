@@ -2751,20 +2751,37 @@ Verification (controller, 2026-12-03): live checks on the practice copy against 
 - Produces: two approved chapters and two unpublished modules; the plan for part 4 (HR admin).
 
 - [x] **Step 0: Chapter 1 addendum — DONE 2026-11-24** (written 2026-11-24 as sections 17 to 27 with pictures ch01-48 to ch01-82 and three corrections; the owner approved the chapter the same day; the HR module "Staff guide — Admin setup" was updated by the same recipe the same day: 83 pictures, every one loads, still unpublished and unassigned; sections 8 and 11 now point to section 24) — chapter 1 is approved and loaded as the unpublished module "Staff guide — Admin setup", and the walk found set-up it does not cover. Write the addendum into `project-docs/staff-guide/01-admin-setup.md` (new sections after the last, same format; pictures `ch01-48-….png` onward, light theme, 1440×900) for the register's set-up rows 1.17–1.20 and for what the fix round added: the eight clinical option lists in Settings → Clinical & Charting (and that "Dental Review Items" is the legacy list); X-ray types, and an X-ray service linked to its type (Task 8.4); inventory units, storage locations and items (1.19); a lab base service, a vendor and its "Price to patient" (Task 8.4); the Services form's **"Pays doctor commission"** switch — off for Consultation (Task 8.3); **mapping the `lab_work` expense category to its account before the first lab case is ordered and paying a lab only from "Lab bills to pay"** (Task 8.7); that **Insurance is now hidden from the payment pickers** as well as the menu (section 6 says "leave Insurance and Wallet credit as they are"); the chapter's own go-live tick-list gains lines for registration numbers, Clinic Info's phone and address, Insurance off and the 2150 mapping; and re-read `01-admin-setup.md` ~684-686 ("the front desk may delete only …") against Task 8.10's delete gates; the doctor's **Registration number** (Task 8.16; it is typed in **Edit specialist**, there is no box in Add specialist; correct chapter 1's Module Visibility sentence at `01-admin-setup.md` ~225-226, "a hidden page can still be opened by its address", which is not true of Insurance for anyone but an administrator, and its money doors are closed by the server while the module is off); **Insurance** switched off in Settings → Module Visibility until it is used (Task 8.11); Clinic Info's address and phone; the expense categories and the petty-cash float. The owner approves the addendum *(gate)*; then the HR module "Staff guide — Admin setup" is updated by the same recipe (still unpublished, unassigned; re-run `guide-module-check.cjs`).
-- [ ] **Step 1: Write the two chapters** in the approved format, from flows seen working after the fix
+- [x] **Step 1: Write the two chapters — DONE 2026-12-03** (`02-receptionist.md`: 27 sections, 122 pictures
+  `ch02-01` to `ch02-122`; `03-doctor.md`: 14 sections, 43 pictures `ch03-01` to `ch03-43`; the refresh pass
+  after Task 8.22 and the independent reviews, chapter 2 in three parts and chapter 3 in one, were applied
+  before the owner read them) — in the approved format, from flows seen working after the fix
   round. Each chapter covers its own role's flows in the order of the visit and says, at each hand-off,
   what the other person does at that point in one line (for example "the doctor sees the visit in
   Activity"). Pictures: light theme, 1440×900, no real contact detail, as chapter 1. After Task 8.22, chapters 2 and 3 get a refresh pass (the workaround sentences for the faults it fixed removed, the pictures that changed retaken, new pictures added: the worklist `.superpowers/sdd/production-walkthrough-plan/refresh-pass-worklist.md` counts 21 pictures to retake, 35 to check by eye and up to 15 new ones) and a second independent review before the owner reads them.
-- [ ] **Step 2: Owner approves each chapter** *(gate)*. Changes go back into the file.
-- [ ] **Step 3: Load each into the HR app**, **not published, nobody assigned** (modules
+- [x] **Step 2: Owner approves each chapter — DONE 2026-12-06** (both chapters approved together: "I approve
+  both chapters. If anything should come up later I will bring up and we fix it together"; the owner also
+  asked that the next chapter, part 4, be written in a new session) *(gate)*. Changes go back into the file.
+- [x] **Step 3: Load each into the HR app — DONE 2026-12-07** (`Staff guide — Receptionist`, 122 pictures,
+  and `Staff guide — Doctor`, 43 pictures; every picture loads after a reload and is stored as a
+  `private-file://` reference. Loading found that the guide's numbered steps started again at "1." after
+  every picture in the Team app's reader, chapter 1 included: register P2-291, built the same day. The
+  server's HTML clean-up now keeps `<ol start>`, and each chapter's HTML is restructured before the paste
+  (`restructure-lists.cjs`) and checked against its source, in the editor after the paste and after a
+  reload, and in the stored copy; chapter 1 was reloaded the same way with its own 83 stored pictures, its
+  wording unchanged. A chapter is changed in its Markdown and reloaded by the recipe, never renumbered in
+  the editor: the numbers after a picture are fixed) — **not published, nobody assigned** (modules
   `Staff guide — Receptionist` and `Staff guide — Doctor`), exactly as chapter 1 was (Task 5 Step 3's "How it
   was done": a Markdown-to-HTML step, the pictures uploaded through the app's own upload call, the HTML
-  pasted into the editor, Save content). The two helper scripts are kept in the project memory's `tools`
-  folder (`build-chapter-html.mjs`, `guide-module-check.cjs`). **Never press a module's Published switch or
-  the Assign tab.**
-- [ ] **Step 4: Confirm they stay drafts** with the read-only query (`published = false`,
-  `assignedTo = []`, `publishedAt` null, one row per title); mark the register's Chapter column for the
-  Part 2 and Part 3 flows.
-- [ ] **Step 5: Plan the next part** — part 4 (HR admin: staff records, payroll, leave, attendance, and the
+  pasted into the editor, Save content). The helper scripts are kept in the project memory's `tools`
+  folder (`build-chapter-html.mjs`, `restructure-lists.cjs` and its checks, the browser steps,
+  `guide-module-check.cjs`; the folder's `README-guide-loading.md` gives the order). **Never press a
+  module's Published switch or the Assign tab.**
+- [x] **Step 4: Confirm they stay drafts — DONE 2026-12-07** (`guide-module-check.cjs`: three rows, one per
+  title, each `published = false`, `publishedAt` null, `assignedTo = []`, 0 progress rows, 0 signed links
+  left; the register's Chapter column is filled for 1.17 to 1.20 and every Part 2 and Part 3 flow) — with
+  the read-only query (`published = false`, `assignedTo = []`, `publishedAt` null, one row per title); mark
+  the register's Chapter column for the Part 2 and Part 3 flows.
+- [ ] **Step 5: Plan the next part** (to be done at the START of a new session, the owner's request of
+  2026-12-06; the flow list is shown to the owner first) — part 4 (HR admin: staff records, payroll, leave, attendance, and the
   HR side of training on a throwaway module assigned to one test person; the Team app runs for the input
   only, design §3), appended in the same shape, flow list shown to the owner at the start of that session.
