@@ -2931,7 +2931,7 @@ Draft flow list (D = Dan, A = the administrator, S = Sarah, input only; O = the 
 
 - [x] **Step 2: Walk each flow, in order** *(done 2026-12-08: 4.01–4.33 walked, the flows that need only Dan first while the owner was away; P4-01…P4-88)* — as Task 6 Step 2, under the rules above. Expected per flow: a filled register row (the input made in the Team app named as such), a screenshot of every screen the guide will describe, and a `P4-NN` row for every problem. Chapter pictures only after the fix round (Task 13).
 
-- [ ] **Step 3: Close the session** — rule 11's checks; then as Task 3 Step 3: the session-log line, the problems in plain words (most serious first), the memory note (`denel_uat_and_training_guide.md`). The register alone must be enough for a fresh session to carry on. Task 10 may take two sessions; the second starts from the register's last walked row.
+- [x] **Step 3: Close the session** *(done 2026-12-08, with Task 11's)* — rule 11's checks; then as Task 3 Step 3: the session-log line, the problems in plain words (most serious first), the memory note (`denel_uat_and_training_guide.md`). The register alone must be enough for a fresh session to carry on. Task 10 may take two sessions; the second starts from the register's last walked row.
 
 ---
 
@@ -2956,8 +2956,8 @@ Draft flow list (D = Dan, A = the administrator, S = Sarah, input only; O = the 
 | 4.42 | A | The administrator in the HR app and the portal: what differs (look only) | `hr-admin`: a staff page's Access tab ("What this person can do", "Where they can sign in", bundles, "Offboard staff member": read, not pressed); the administrator's role list in the throwaway's Access → "Edit access" → "System role" (read, then "Cancel"; nothing typed); Tax Configuration → "General Taxes" ("Set rate" opened and cancelled); Settings → "Attendance Device" (no Save, no tests); attendance "Remove" / "Restore" on the throwaway's day only, restored. `portal-admin`: Settings → Finance & Billing → Taxes & Levies → "Payroll Taxes & Brackets" (P1-10's screen; never its "Seed 2024 defaults") | — | the differences only (part 1 walked his set-up); a saved rate closes the old row, and a service that stacks that tax by id silently loses it (OBS-B34; no service does today); for the HR Administrator and External Trainer roles the hint "Signs in to: … Team app" is untrue (OBS-A7); offboarding the throwaway is Task 13 Step 5 |
 
 - [x] **Step 1: Show the owner the list** (with Task 10's, at the start); they add, drop or reorder. Write it into the register. *(done 2026-12-08)*
-- [ ] **Step 2: Walk each flow** as Task 10 Step 2. *(2026-12-08: 4.34–4.41 walked; 4.42, the administrator's look, waits for his sign-in)*
-- [ ] **Step 3: Close the session** as Task 10 Step 3. Then the fix round (Task 12).
+- [x] **Step 2: Walk each flow** as Task 10 Step 2. *(done 2026-12-08: 4.34–4.42 walked; P4-01…P4-91 in all)*
+- [x] **Step 3: Close the session** as Task 10 Step 3. Then the fix round (Task 12). *(done 2026-12-08: rule 11's checks clean, the session-log row, the memory note; the ten policy questions put to the owner)*
 
 ---
 
