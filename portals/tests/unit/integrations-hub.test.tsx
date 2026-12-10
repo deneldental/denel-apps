@@ -1,5 +1,5 @@
 /**
- * The Integrations hub (walk problem P1-05): six tiles, and a status line that tells the truth.
+ * The Integrations hub (walk problem P1-05): seven tiles, and a status line that tells the truth.
  *
  * Before: 17 tiles, most of them integrations the clinic does not use; the Resend tile said "Needs
  * Config" whatever the truth, with a greyed-out Configure button for something that cannot be
@@ -30,6 +30,10 @@ function healthyBackend(): Record<string, unknown> {
     '/api/integrations/r2': {
       success: true,
       data: { bucket: 'denel-public', hasAccessKey: true, hasSecretKey: true },
+    },
+    '/api/integrations/neon-storage': {
+      success: true,
+      data: { bucket: 'db-backups', hasAccessKey: true, hasSecretKey: true },
     },
     '/api/integrations/backup': {
       success: true,
@@ -73,7 +77,7 @@ async function renderHub() {
 }
 
 describe('Integrations hub — which tiles', () => {
-  it('shows six tiles', async () => {
+  it('shows seven tiles', async () => {
     await renderHub()
 
     const names = screen
@@ -84,6 +88,7 @@ describe('Integrations hub — which tiles', () => {
         'Cloudflare R2',
         'Database Backup',
         'Hubtel SMS',
+        'Neon Object Storage',
         'Resend',
         'Scheduled jobs',
         'Storage Routing',
@@ -118,18 +123,20 @@ describe('Integrations hub — which tiles', () => {
       '/api/integrations/backup',
       '/api/integrations/cron-engine',
       '/api/integrations/hubtel',
+      '/api/integrations/neon-storage',
       '/api/integrations/r2',
       '/api/integrations/resend',
       '/api/integrations/storage-routing',
     ])
   })
 
-  it('the five tiles that have a page still lead to it, and those pages are still routed', async () => {
+  it('the six tiles that have a page still lead to it, and those pages are still routed', async () => {
     await renderHub()
 
     const links: Record<string, string> = {
       'hubtel-sms': '/integrations/hubtel',
       'cloudflare-r2': '/integrations/r2',
+      'neon-storage': '/integrations/neon-storage',
       'db-backup': '/integrations/backup',
       'cron-engine': '/integrations/cron-engine',
       'storage-routing': '/integrations/storage-routing',

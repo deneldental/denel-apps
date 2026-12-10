@@ -72,6 +72,33 @@ export const saveDoSpaces = (payload: DoSpacesWritePayload) =>
 export const testDoSpaces = () =>
   api.post<StorageTestResult>('/api/integrations/do-spaces/test', {})
 
+// ── Neon Object Storage (a database-backup target only) ─────────────────────
+
+export type NeonStorageStatus = {
+  endpoint: string
+  bucket: string
+  region: string
+  hasAccessKey: boolean
+  hasSecretKey: boolean
+  accessKeyMasked: string | null
+  secretKeyMasked: string | null
+}
+
+export type NeonStorageWritePayload = {
+  endpoint: string
+  bucket: string
+  region: string
+  accessKeyId: string
+  secretAccessKey: string
+}
+
+export const getNeonStorageStatus = () =>
+  api.get<NeonStorageStatus>('/api/integrations/neon-storage')
+export const saveNeonStorage = (payload: NeonStorageWritePayload) =>
+  api.put('/api/integrations/neon-storage', payload)
+export const testNeonStorage = () =>
+  api.post<StorageTestResult>('/api/integrations/neon-storage/test', {})
+
 // ── Provider usage ──────────────────────────────────────────────────────────
 
 export type ProviderUsage = {
@@ -154,9 +181,12 @@ export const getEmailIntegrationStatus = () =>
 
 export type BackupSchedule = 'daily-6pm' | 'weekly-sunday-6pm'
 
+/** Where a backup can be saved (not the file-routing provider list). */
+export type BackupTarget = 'r2' | 'do_spaces' | 'neon_storage'
+
 export type BackupStatus = {
   schedule: BackupSchedule
-  targetProvider: 'r2' | 'do_spaces'
+  targetProvider: BackupTarget
   enabled: boolean
   lastRunAt: string | null
   lastStatus: string | null
@@ -167,7 +197,7 @@ export type BackupStatus = {
 export type BackupWritePayload = {
   connectionString: string
   schedule: BackupSchedule
-  targetProvider: 'r2' | 'do_spaces'
+  targetProvider: BackupTarget
   enabled: boolean
 }
 

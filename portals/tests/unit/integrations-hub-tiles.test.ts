@@ -24,6 +24,7 @@ const ALL_IN_PAGE_ORDER = [
   'hubtel-sms',
   'resend-email',
   'cloudflare-r2',
+  'neon-storage',
   'do-spaces',
   'cloudinary',
   'db-backup',
@@ -40,23 +41,25 @@ const ALL_IN_PAGE_ORDER = [
 ].map((id) => ({ id }))
 
 describe('visibleTiles', () => {
-  it('keeps exactly the six, in page order', () => {
+  it('keeps exactly the seven, in page order', () => {
     expect(visibleTiles(ALL_IN_PAGE_ORDER).map((t) => t.id)).toEqual([
       'hubtel-sms',
       'resend-email',
       'cloudflare-r2',
+      'neon-storage',
       'db-backup',
       'cron-engine',
       'storage-routing',
     ])
   })
 
-  it('the six are the ones the owner chose', () => {
+  it('the seven are the ones the owner chose', () => {
     expect([...HUB_TILE_IDS].sort()).toEqual(
       [
         'hubtel-sms',
         'resend-email',
         'cloudflare-r2',
+        'neon-storage',
         'storage-routing',
         'db-backup',
         'cron-engine',

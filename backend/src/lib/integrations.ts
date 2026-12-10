@@ -14,6 +14,7 @@ import { decryptJson, encryptJson, isEncryptedBlob } from './crypto'
 export const INTEGRATION_KEYS = {
   R2: 'integration_r2',
   DO_SPACES: 'integration_do_spaces',
+  NEON_STORAGE: 'integration_neon_storage',
   CLOUDINARY: 'integration_cloudinary',
   HUBTEL: 'integration_hubtel',
   BACKUP: 'integration_backup',
@@ -49,6 +50,18 @@ export type DoSpacesConfig = {
   quotaGB?: number | null
 }
 
+/**
+ * Neon Object Storage: a database-backup target only (never file routing, never a
+ * public URL). Its S3 endpoint is addressed by path and signed with the saved region.
+ */
+export type NeonStorageConfig = {
+  endpoint: string
+  bucket: string
+  region: string
+  accessKeyId: string
+  secretAccessKey: string
+}
+
 export type CloudinaryConfig = {
   cloudName: string
   apiKey: string
@@ -65,10 +78,14 @@ export type HubtelConfig = {
 
 export type BackupSchedule = 'daily-6pm' | 'weekly-sunday-6pm'
 
+/** Where a database backup can be saved. Deliberately separate from `StorageProviderId` (file routing). */
+export const BACKUP_TARGETS = ['r2', 'do_spaces', 'neon_storage'] as const
+export type BackupTarget = (typeof BACKUP_TARGETS)[number]
+
 export type BackupConfig = {
   connectionString: string
   schedule: BackupSchedule
-  targetProvider: 'r2' | 'do_spaces'
+  targetProvider: BackupTarget
   enabled: boolean
   lastRunAt?: string | null
   lastStatus?: string | null
@@ -181,6 +198,7 @@ async function writeKv<T>(key: string, value: T, updatedById: string | null): Pr
 
 export const getR2Config = () => readKv<R2Config>(INTEGRATION_KEYS.R2)
 export const getDoSpacesConfig = () => readKv<DoSpacesConfig>(INTEGRATION_KEYS.DO_SPACES)
+export const getNeonStorageConfig = () => readKv<NeonStorageConfig>(INTEGRATION_KEYS.NEON_STORAGE)
 export const getCloudinaryConfig = () => readKv<CloudinaryConfig>(INTEGRATION_KEYS.CLOUDINARY)
 export const getHubtelConfig = () => readKv<HubtelConfig>(INTEGRATION_KEYS.HUBTEL)
 export const getBackupConfig = () => readKv<BackupConfig>(INTEGRATION_KEYS.BACKUP)
@@ -194,6 +212,8 @@ export const getAnvizConfig = () => readKv<AnvizConfig>(INTEGRATION_KEYS.ANVIZ)
 export const setR2Config = (v: R2Config, by: string) => writeKv(INTEGRATION_KEYS.R2, v, by)
 export const setDoSpacesConfig = (v: DoSpacesConfig, by: string) =>
   writeKv(INTEGRATION_KEYS.DO_SPACES, v, by)
+export const setNeonStorageConfig = (v: NeonStorageConfig, by: string) =>
+  writeKv(INTEGRATION_KEYS.NEON_STORAGE, v, by)
 export const setCloudinaryConfig = (v: CloudinaryConfig, by: string) =>
   writeKv(INTEGRATION_KEYS.CLOUDINARY, v, by)
 export const setHubtelConfig = (v: HubtelConfig, by: string) =>

@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import {
   type BackupSchedule,
+  type BackupTarget,
   getBackupStatus,
   SECRET_SENTINEL,
   saveBackup,
@@ -39,7 +40,7 @@ export function BackupConfigCard() {
 
   const [connectionString, setConnectionString] = useState('')
   const [schedule, setSchedule] = useState<BackupSchedule>('daily-6pm')
-  const [targetProvider, setTargetProvider] = useState<'r2' | 'do_spaces'>('r2')
+  const [targetProvider, setTargetProvider] = useState<BackupTarget>('r2')
   const [enabled, setEnabled] = useState(false)
   const [revealConn, setRevealConn] = useState(false)
 
@@ -130,7 +131,7 @@ export function BackupConfigCard() {
             <Label>Storage target</Label>
             <Select
               value={targetProvider}
-              onValueChange={(v) => setTargetProvider(v as 'r2' | 'do_spaces')}
+              onValueChange={(v) => setTargetProvider(v as BackupTarget)}
             >
               <SelectTrigger>
                 <SelectValue />
@@ -138,6 +139,7 @@ export function BackupConfigCard() {
               <SelectContent>
                 <SelectItem value="r2">Cloudflare R2</SelectItem>
                 <SelectItem value="do_spaces">DigitalOcean Spaces</SelectItem>
+                <SelectItem value="neon_storage">Neon Object Storage</SelectItem>
               </SelectContent>
             </Select>
           </div>

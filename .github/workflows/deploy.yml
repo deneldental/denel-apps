@@ -292,7 +292,7 @@ jobs:
   # tooling cannot see it — the drizzle snapshot is the thing that lied — so the
   # only trustworthy comparison is schema-code vs a real `information_schema`.
   #
-  # This job builds that "real database" hermetically: an empty Postgres 17
+  # This job builds that "real database" hermetically: an empty Postgres 18
   # service (same major version as prod and as backend/docker-compose.dev.yml),
   # the FULL migration chain replayed from zero, then `db:drift` against the
   # result. So `DATABASE_URL` here is the throwaway service container, NOT a
@@ -314,7 +314,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: framada
           POSTGRES_PASSWORD: framada

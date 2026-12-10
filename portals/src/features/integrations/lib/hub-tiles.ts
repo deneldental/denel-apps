@@ -1,7 +1,7 @@
 /**
  * Which tiles the Integrations hub shows, and what the e-mail tile says.
  *
- * The page defines a tile for every integration the system can talk to, but the clinic uses six, and
+ * The page defines a tile for every integration the system can talk to, but the clinic uses seven, and
  * a hub of seventeen — most of them "Needs Config" or greyed out — hid the ones that matter. The
  * rest stay defined in the page, with their routes, and come back by adding their id here.
  */
@@ -11,6 +11,7 @@ export const HUB_TILE_IDS = [
   'hubtel-sms',
   'resend-email',
   'cloudflare-r2',
+  'neon-storage',
   'storage-routing',
   'db-backup',
   'cron-engine',
