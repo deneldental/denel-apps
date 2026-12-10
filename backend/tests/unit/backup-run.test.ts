@@ -26,10 +26,12 @@ vi.mock('../../src/lib/storage-router', () => ({
   uploadToCategory: vi.fn(),
   uploadPrivateToProvider: vi.fn(),
 }))
+vi.mock('../../src/lib/neon-storage', () => ({ uploadBackupToNeon: vi.fn() }))
 
 import { spawn } from 'node:child_process'
 import { runBackupNow } from '../../src/lib/backup-scheduler'
 import { getBackupConfig, setBackupConfig } from '../../src/lib/integrations'
+import { uploadBackupToNeon } from '../../src/lib/neon-storage'
 import { uploadPrivateToProvider, uploadToCategory } from '../../src/lib/storage-router'
 
 const CONFIG = {
@@ -116,6 +118,54 @@ describe('runBackupNow', () => {
     expect(contentType).toBe('application/gzip')
     // The category-routing path is not involved at all.
     expect(vi.mocked(uploadToCategory)).not.toHaveBeenCalled()
+  })
+
+  it('uploads to Neon Object Storage when that is the chosen target, and to no other provider', async () => {
+    vi.mocked(spawn).mockImplementation(() => fakePgDump({ stdout: 'x' }) as never)
+    vi.mocked(getBackupConfig).mockResolvedValue({ ...CONFIG, targetProvider: 'neon_storage' })
+    let neonUploaded: Buffer | null = null
+    vi.mocked(uploadBackupToNeon).mockImplementation(async (_key, body) => {
+      neonUploaded = await readAll(body as Readable)
+    })
+
+    const result = await runBackupNow()
+
+    expect(result.status).toBe('ok')
+    expect(vi.mocked(uploadBackupToNeon)).toHaveBeenCalledTimes(1)
+    const [key, , contentType] = vi.mocked(uploadBackupToNeon).mock.calls[0]
+    expect(key).toMatch(/^SYS\/backups\/daily-6pm\//)
+    expect(contentType).toBe('application/gzip')
+    expect(gunzipSync(neonUploaded ?? Buffer.alloc(0)).toString()).toBe('x')
+    expect(vi.mocked(uploadPrivateToProvider)).not.toHaveBeenCalled()
+    expect(vi.mocked(setBackupConfig)).toHaveBeenCalledWith(
+      expect.objectContaining({ lastStatus: 'ok' }),
+      null
+    )
+  })
+
+  it('never uses Neon when the target is R2', async () => {
+    vi.mocked(spawn).mockImplementation(() => fakePgDump({ stdout: 'x' }) as never)
+
+    await runBackupNow()
+
+    expect(vi.mocked(uploadPrivateToProvider)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(uploadBackupToNeon)).not.toHaveBeenCalled()
+  })
+
+  it('records a readable failure, and does not throw, when Neon is chosen but not set up', async () => {
+    vi.mocked(spawn).mockImplementation(() => fakePgDump({ stdout: 'x' }) as never)
+    vi.mocked(getBackupConfig).mockResolvedValue({ ...CONFIG, targetProvider: 'neon_storage' })
+    vi.mocked(uploadBackupToNeon).mockRejectedValue(
+      new Error('Neon Object Storage is not configured')
+    )
+
+    const result = await runBackupNow()
+
+    expect(result).toEqual({ status: 'failed', error: 'Neon Object Storage is not configured' })
+    expect(vi.mocked(setBackupConfig)).toHaveBeenCalledWith(
+      expect.objectContaining({ lastStatus: 'failed: Neon Object Storage is not configured' }),
+      null
+    )
   })
 
   it('records the result as a system action, with no user', async () => {

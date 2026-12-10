@@ -17,6 +17,7 @@ import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
 import { type BackupConfig, getBackupConfig, setBackupConfig } from './integrations'
 import { logger } from './logger'
+import { uploadBackupToNeon } from './neon-storage'
 import { uploadPrivateToProvider } from './storage-router'
 
 export type BackupRunResult =
@@ -49,7 +50,13 @@ export async function runBackupNow(): Promise<BackupRunResult> {
     // To the provider the Backup card chose ("Storage target") — the dropdown
     // used to be saved but never read, and backups silently followed the
     // system_docs routing instead.
-    await uploadPrivateToProvider(cfg.targetProvider, key, upload, 'application/gzip')
+    // Neon Object Storage has its own small module (lib/neon-storage.ts): it is a
+    // backup-only target and stays out of the private-file registry on purpose.
+    if (cfg.targetProvider === 'neon_storage') {
+      await uploadBackupToNeon(key, upload, 'application/gzip')
+    } else {
+      await uploadPrivateToProvider(cfg.targetProvider, key, upload, 'application/gzip')
+    }
     await recordOutcome(cfg, { lastRunAt: startedAt.toISOString(), lastStatus: 'ok' })
     logger.info({ key }, '[backup] complete')
     return { status: 'ok', key }

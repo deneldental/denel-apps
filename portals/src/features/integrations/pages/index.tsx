@@ -37,6 +37,7 @@ import {
   getDoSpacesStatus,
   getEmailIntegrationStatus,
   getHubtelStatus,
+  getNeonStorageStatus,
   getR2Status,
   getStorageRouting,
   getUpstashStatus,
@@ -92,6 +93,13 @@ const STATUS_RESOLVERS: Record<string, () => Promise<StatusKind>> = {
   'resend-email': async () => emailTileStatus(await getEmailIntegrationStatus()),
   'cloudflare-r2': async () => {
     const res = await getR2Status()
+    if (!res.success || !res.data) return 'unknown'
+    return res.data.hasAccessKey && res.data.hasSecretKey && res.data.bucket
+      ? 'connected'
+      : 'needs_config'
+  },
+  'neon-storage': async () => {
+    const res = await getNeonStorageStatus()
     if (!res.success || !res.data) return 'unknown'
     return res.data.hasAccessKey && res.data.hasSecretKey && res.data.bucket
       ? 'connected'
@@ -183,6 +191,14 @@ const INTEGRATIONS: Integration[] = [
     icon: <Cloud className="h-5 w-5" />,
     status: 'connected',
     configHref: '/integrations/r2',
+  },
+  {
+    id: 'neon-storage',
+    name: 'Neon Object Storage',
+    description: "Where the nightly database backup can be saved, in the clinic's Neon project.",
+    icon: <Cloud className="h-5 w-5" />,
+    status: 'needs_config',
+    configHref: '/integrations/neon-storage',
   },
   {
     id: 'do-spaces',

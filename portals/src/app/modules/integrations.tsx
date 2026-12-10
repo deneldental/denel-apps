@@ -8,6 +8,7 @@ import DoSpacesConfigPage from '@/features/integrations/pages/do-spaces'
 import GoogleCalendarConfigPage from '@/features/integrations/pages/google-calendar'
 import HubtelConfigPage from '@/features/integrations/pages/hubtel'
 import IntegrationsHubPage from '@/features/integrations/pages/index'
+import NeonStorageConfigPage from '@/features/integrations/pages/neon-storage'
 import R2ConfigPage from '@/features/integrations/pages/r2'
 import StorageRoutingConfigPage from '@/features/integrations/pages/storage-routing'
 import UpstashConfigPage from '@/features/integrations/pages/upstash'
@@ -26,6 +27,11 @@ export const integrationsModule: Module = {
       key="integrations-do-spaces"
       path="/integrations/do-spaces"
       element={<DoSpacesConfigPage />}
+    />,
+    <Route
+      key="integrations-neon-storage"
+      path="/integrations/neon-storage"
+      element={<NeonStorageConfigPage />}
     />,
     <Route
       key="integrations-cloudinary"

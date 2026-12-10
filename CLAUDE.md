@@ -63,6 +63,7 @@ Framada Dental Clinic management system. Multi-app pnpm monorepo orchestrated by
 - **Render env** — backend staging runtime env vars. Synced from Doppler `stg` via Doppler-Render native integration (configured in Doppler dashboard, not CI). Service config lives in `render.yaml` at the repo root.
 - **Hetzner VPS env** — backend production runtime env vars live in `/opt/framada/.env` on the VPS. Every production deploy merges Doppler `prd` into it (`.github/workflows/deploy.yml`, since 2026-09-04): keys Doppler defines win, keys only on the VPS (e.g. `DATABASE_URL`) are kept and can only be read or changed on the server, and the deploy aborts before touching the container if `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `ALLOWED_ORIGINS`, `PRIVATE_FILE_REF_SECRET`, `PORTAL_URL` or `PATIENT_PORTAL_URL` is empty after the merge. The backend itself also refuses to start in staging or production without `PORTAL_URL` and `PATIENT_PORTAL_URL`, or with either pointing at localhost (`config/env.ts`).
 - **Full inventory** of every secret, third-party credential (Hubtel, Resend, R2, Sentry, Google, …) and setup switch, with where each one goes: `project-docs/secrets-and-integrations.md`.
+- **Database backups can go to Neon Object Storage** (beta, `lib/neon-storage.ts`; bucket `db-backups` in the Neon project "Denel Apps", Frankfurt): its endpoint, region and keys are typed by the owner in Settings → Integrations → Neon Object Storage (stored encrypted in the database like R2's, never in Doppler, the `.env` or CI) and chosen as the Backup card's Storage target. It is a backup-only target: not in file routing, no public URL. R2 and DO Spaces stay available. Design: `project-docs/neon-object-storage-backup-design.md`; the live check (a real dump in the bucket, restored once) waits for the first deploy.
 - **Local dev** — run with `doppler run -- pnpm dev` to inject secrets from the `dev` config.
 - Frontend env strategy:
   - Vars with the **same value across all apps** (backend URL, auth URL, etc.) → stored once in Doppler as `VITE_*` and read directly by Vite
@@ -137,7 +138,7 @@ doppler run -- pnpm dev:pwa          # pwa dev server
 
 # Backend dev — local Postgres is the DEFAULT (a Podman/Docker container, or your own Postgres — see below)
 # Remote Neon costs 1.5-18s per authenticated request (Neon WS driver, not network).
-pnpm --filter backend db:local:up     # start Postgres 17 on :5433, waits for healthy
+pnpm --filter backend db:local:up     # start Postgres 18 on :5433, waits for healthy
 pnpm --filter backend db:local:setup  # first time: migrate + seed RBAC + admin login
 pnpm --filter backend dev:local       # backend on :3000 against the local DB
 pnpm --filter backend db:local:reset  # wipe the volume and redo up + setup

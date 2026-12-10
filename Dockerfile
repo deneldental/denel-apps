@@ -68,9 +68,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxrandr2 \
     && rm -rf /var/lib/apt/lists/*
 
-# PostgreSQL 17 client tools, for the in-app database backup (backup-daily runs
+# PostgreSQL 18 client tools, for the in-app database backup (backup-daily runs
 # `pg_dump`). From the PostgreSQL project's own apt repository: Debian bookworm
-# ships pg_dump 15, which refuses to dump a Postgres 17 server.
+# ships pg_dump 15, which refuses to dump a Postgres 18 server. Keep this major
+# version equal to the database's (production Neon, CI's schema-drift service and
+# backend/docker-compose.dev.yml are all 18): a pg_dump older than the server
+# refuses to run.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && install -d /usr/share/postgresql-common/pgdg \
     && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
@@ -78,7 +81,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && . /etc/os-release \
     && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
          > /etc/apt/sources.list.d/pgdg.list \
-    && apt-get update && apt-get install -y --no-install-recommends postgresql-client-17 \
+    && apt-get update && apt-get install -y --no-install-recommends postgresql-client-18 \
     && apt-get purge -y curl && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*
 

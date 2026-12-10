@@ -22,9 +22,11 @@ export interface S3CompatStatus {
   endpoint: string
   bucket: string
   region: string
-  publicUrl: string
+  /** Not sent by a backup-only provider (Neon Object Storage has no public URL). */
+  publicUrl?: string
   privateBucket?: string
-  quotaGB: number | null
+  /** Not sent by a backup-only provider. */
+  quotaGB?: number | null
   hasAccessKey: boolean
   hasSecretKey: boolean
   accessKeyMasked: string | null
@@ -45,8 +47,13 @@ export interface S3CompatWritePayload {
 export interface S3CompatibleConfigCardProps {
   /** Stable id used to scope DOM ids (e.g. `r2`, `do-spaces`). */
   providerId: string
-  /** Backend usage-endpoint id; matches the `/:provider/usage` route. */
-  usageProviderId: 'r2' | 'do_spaces'
+  /** Backend usage-endpoint id; matches the `/:provider/usage` route. Not needed when `backupOnly`. */
+  usageProviderId?: 'r2' | 'do_spaces'
+  /**
+   * A bucket used only for database backups (Neon Object Storage): no public URL, no plan quota and
+   * no usage probe, and only the five connection fields are saved. Off for R2 and DO Spaces.
+   */
+  backupOnly?: boolean
   /** Display label, shown in the card title. */
   label: string
   /** One-line description of the provider. */
@@ -81,6 +88,7 @@ export function S3CompatibleConfigCard({
   regionPlaceholder,
   publicUrlPlaceholder,
   withPrivateBucket = false,
+  backupOnly = false,
   statusLoader,
   saver,
   tester,
@@ -112,7 +120,7 @@ export function S3CompatibleConfigCard({
     setBucket(status.bucket)
     setPrivateBucket(status.privateBucket ?? '')
     setRegion(status.region || regionPlaceholder || '')
-    setPublicUrl(status.publicUrl)
+    setPublicUrl(status.publicUrl ?? '')
     setQuotaGB(status.quotaGB != null ? String(status.quotaGB) : '')
     setAccessKeyId(status.hasAccessKey ? SECRET_SENTINEL : '')
     setSecretAccessKey(status.hasSecretKey ? SECRET_SENTINEL : '')
@@ -123,18 +131,22 @@ export function S3CompatibleConfigCard({
     const parsedQuota = trimmedQuota === '' ? null : Number(trimmedQuota)
     try {
       await saveMutation.mutateAsync({
-        endpoint,
-        bucket,
-        ...(withPrivateBucket ? { privateBucket } : {}),
-        region,
-        publicUrl,
-        quotaGB:
-          parsedQuota != null && Number.isFinite(parsedQuota) && parsedQuota > 0
-            ? parsedQuota
-            : null,
-        accessKeyId,
-        secretAccessKey,
-      })
+        ...(backupOnly
+          ? { endpoint, bucket, region, accessKeyId, secretAccessKey }
+          : {
+              endpoint,
+              bucket,
+              ...(withPrivateBucket ? { privateBucket } : {}),
+              region,
+              publicUrl,
+              quotaGB:
+                parsedQuota != null && Number.isFinite(parsedQuota) && parsedQuota > 0
+                  ? parsedQuota
+                  : null,
+              accessKeyId,
+              secretAccessKey,
+            }),
+      } as S3CompatWritePayload)
       toast.success(`${label} saved`)
       setTestResult(null)
     } catch (err) {
@@ -208,31 +220,35 @@ export function S3CompatibleConfigCard({
               disabled={loading}
             />
           </div>
-          <div className="space-y-1.5">
-            <Label htmlFor={id('public')}>
-              {withPrivateBucket ? 'Public bucket URL' : 'Public URL prefix'}
-            </Label>
-            <Input
-              id={id('public')}
-              value={publicUrl}
-              onChange={(e) => setPublicUrl(e.target.value)}
-              placeholder={publicUrlPlaceholder ?? 'optional'}
-              disabled={loading}
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor={id('quota')}>Plan quota (GB)</Label>
-            <Input
-              id={id('quota')}
-              type="number"
-              min={0}
-              step="any"
-              value={quotaGB}
-              onChange={(e) => setQuotaGB(e.target.value)}
-              placeholder="e.g. 250 (optional)"
-              disabled={loading}
-            />
-          </div>
+          {!backupOnly && (
+            <>
+              <div className="space-y-1.5">
+                <Label htmlFor={id('public')}>
+                  {withPrivateBucket ? 'Public bucket URL' : 'Public URL prefix'}
+                </Label>
+                <Input
+                  id={id('public')}
+                  value={publicUrl}
+                  onChange={(e) => setPublicUrl(e.target.value)}
+                  placeholder={publicUrlPlaceholder ?? 'optional'}
+                  disabled={loading}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor={id('quota')}>Plan quota (GB)</Label>
+                <Input
+                  id={id('quota')}
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={quotaGB}
+                  onChange={(e) => setQuotaGB(e.target.value)}
+                  placeholder="e.g. 250 (optional)"
+                  disabled={loading}
+                />
+              </div>
+            </>
+          )}
           <div className="space-y-1.5">
             <Label htmlFor={id('access')}>Access key ID</Label>
             <Input
@@ -303,10 +319,12 @@ export function S3CompatibleConfigCard({
           </ul>
         )}
 
-        <StorageUsagePanel
-          providerId={usageProviderId}
-          enabled={!loading && !!status?.hasAccessKey && !!status?.hasSecretKey}
-        />
+        {!backupOnly && usageProviderId && (
+          <StorageUsagePanel
+            providerId={usageProviderId}
+            enabled={!loading && !!status?.hasAccessKey && !!status?.hasSecretKey}
+          />
+        )}
       </CardContent>
     </Card>
   )

@@ -19,6 +19,7 @@ import { CRON_JOBS } from '../lib/cron/registry'
 import { cronRunReply } from '../lib/cron/run-reply'
 import {
   type AnvizConfig,
+  BACKUP_TARGETS,
   type BackupConfig,
   type CloudinaryConfig,
   type CronEngineConfig,
@@ -29,12 +30,14 @@ import {
   getCronEngineConfig,
   getDoSpacesConfig,
   getHubtelConfig,
+  getNeonStorageConfig,
   getR2Config,
   getStorageRouting,
   getUpstashConfig,
   type HubtelConfig,
   maskTail,
   mergeSecrets,
+  type NeonStorageConfig,
   type R2Config,
   SECRET_SENTINEL,
   type StorageRouting,
@@ -44,12 +47,14 @@ import {
   setCronEngineConfig,
   setDoSpacesConfig,
   setHubtelConfig,
+  setNeonStorageConfig,
   setR2Config,
   setStorageRouting,
   setUpstashConfig,
   type UpstashConfig,
 } from '../lib/integrations'
 import { logError, logger } from '../lib/logger'
+import { normalizeNeonConfig, testNeonStorage } from '../lib/neon-storage'
 import { getHubtelCredentials, sendSMS } from '../lib/sms'
 import {
   buildS3CompatRuntime,
@@ -165,6 +170,68 @@ integrationsApp.put('/r2', verifySession(), checkPermission(MODULE, UPDATE), asy
 integrationsApp.post('/r2/test', verifySession(), checkPermission(MODULE, READ), async (c) => {
   return testS3Compat('r2', c)
 })
+
+// ── Neon Object Storage (a database-backup target only) ──────────────────────
+
+integrationsApp.get('/neon-storage', verifySession(), checkPermission(MODULE, READ), async (c) => {
+  const cfg = await getNeonStorageConfig()
+  return c.json({
+    success: true,
+    data: {
+      endpoint: cfg?.endpoint ?? '',
+      bucket: cfg?.bucket ?? '',
+      region: cfg?.region ?? '',
+      hasAccessKey: !!cfg?.accessKeyId,
+      hasSecretKey: !!cfg?.secretAccessKey,
+      accessKeyMasked: maskTail(cfg?.accessKeyId),
+      secretKeyMasked: maskTail(cfg?.secretAccessKey),
+    },
+  })
+})
+
+integrationsApp.put(
+  '/neon-storage',
+  verifySession(),
+  checkPermission(MODULE, UPDATE),
+  async (c) => {
+    const user = c.var.user
+    const body = (await c.req.json()) as Partial<NeonStorageConfig>
+    const existing = await getNeonStorageConfig()
+    const merged = mergeSecrets<NeonStorageConfig>(body, existing, [
+      'accessKeyId',
+      'secretAccessKey',
+    ])
+    const cfg = normalizeNeonConfig({
+      endpoint: merged.endpoint ?? '',
+      bucket: merged.bucket ?? '',
+      region: merged.region ?? '',
+      accessKeyId: merged.accessKeyId ?? '',
+      secretAccessKey: merged.secretAccessKey ?? '',
+    })
+    if (!cfg.endpoint.startsWith('https://')) {
+      return c.json({ error: 'The endpoint must be an https:// address.' }, 400)
+    }
+    if (!cfg.bucket) return c.json({ error: 'Enter the bucket name.' }, 400)
+    if (!cfg.region) return c.json({ error: 'Enter the region.' }, 400)
+    await setNeonStorageConfig(cfg, user.id)
+    return c.json({ success: true })
+  }
+)
+
+integrationsApp.post(
+  '/neon-storage/test',
+  verifySession(),
+  checkPermission(MODULE, READ),
+  async (c) => {
+    const result = await testNeonStorage()
+    return c.json({
+      success: true,
+      data: result.ok
+        ? { ok: true, buckets: [{ role: 'private', bucket: result.bucket, ok: true }] }
+        : { ok: false, error: result.error, buckets: [] },
+    })
+  }
+)
 
 // ── DigitalOcean Spaces ──────────────────────────────────────────────────────
 
@@ -393,6 +460,9 @@ integrationsApp.get('/backup', verifySession(), checkPermission(MODULE, READ), a
 integrationsApp.put('/backup', verifySession(), checkPermission(MODULE, UPDATE), async (c) => {
   const user = c.var.user
   const body = (await c.req.json()) as Partial<BackupConfig>
+  if (body.targetProvider !== undefined && !BACKUP_TARGETS.includes(body.targetProvider)) {
+    return c.json({ error: 'Unknown storage target.' }, 400)
+  }
   const existing = await getBackupConfig()
   const merged = mergeSecrets<BackupConfig>(body, existing, ['connectionString'])
   // Defaults for any fields neither side provided

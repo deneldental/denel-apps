@@ -5,13 +5,13 @@ How the backend gets a database on a developer's machine. Written 2026-10-30 fro
 page and they ever differ.
 
 **Why a local database.** The remote Neon dev branch costs 1.5–18 s per authenticated request (the Neon WebSocket driver, not the
-network). A local Postgres answers in a few milliseconds, so it is the default for backend work. Production runs Postgres 17.
+network). A local Postgres answers in a few milliseconds, so it is the default for backend work. Production runs Postgres 18 (Neon, Frankfurt; moved from 17 on 2026-12-10, before the first production deploy).
 
 ## Two ways to have one
 
 | | Container | A Postgres you run yourself |
 |---|---|---|
-| What it is | `backend/docker-compose.dev.yml`: `postgres:17-alpine`, container `framada-dev-db`, volume `denel-local_framada-dev-db`, port **5433**, user / password / database `framada` | Any Postgres on this machine (for example a Windows service), with its own role and database |
+| What it is | `backend/docker-compose.dev.yml`: `postgres:18-alpine`, container `framada-dev-db`, volume `denel-local_framada-dev-db`, port **5433**, user / password / database `framada` | Any Postgres on this machine (for example a Windows service), with its own role and database |
 | Needs | Podman or Docker (`FRAMADA_CONTAINER_ENGINE=podman\|docker` forces one; otherwise Podman is used if installed, else Docker) | Nothing else. No container engine |
 | How the scripts find it | By default | Put its **whole URL** in `backend/.db-local-url` (gitignored; one line; blank lines and `#` comments allowed) **or** in the `LOCAL_DATABASE_URL` environment variable. The variable wins. Prefer the file: every terminal reads it at once, whereas a Windows user variable only reaches programs started after it was set |
 
