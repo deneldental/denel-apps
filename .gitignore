@@ -119,3 +119,6 @@ id_ed25519
 # OS / misc
 Thumbs.db
 Desktop.ini
+
+# OpenNext (Cloudflare) build output; contains generated preview-mode keys, never commit
+.open-next/

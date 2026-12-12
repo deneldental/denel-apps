@@ -1,0 +1,35 @@
+name: Deploy website (manual)
+
+# Builds the marketing website on Linux and deploys it as the Cloudflare Worker "website".
+# Why a separate workflow: OpenNext's Cloudflare build produces a broken Worker on Windows
+# ("Dynamic require of middleware-manifest.json is not supported"), and WSL is not available on the
+# owner's PC. Run it by hand: Actions -> Deploy website (manual) -> Run workflow.
+# Needs two repository secrets: CLOUDFLARE_API_TOKEN (the "Edit Cloudflare Workers" template) and
+# CLOUDFLARE_ACCOUNT_ID.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  website:
+    name: Website · Cloudflare Workers
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build website
+        run: pnpm --filter website run build:cf
+      - name: Deploy to Cloudflare Workers
+        working-directory: website
+        run: pnpm exec wrangler deploy --env=""
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
