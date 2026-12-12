@@ -3,6 +3,7 @@ import { Loader2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AuthLayout } from '@/features/auth/components/auth-layout'
+import { forgetSignedIn } from '@/features/auth/signed-in-hint'
 import { authClient } from '@/lib/auth-client'
 import { Button } from '@/shared/components/ui/button'
 import { Label } from '@/shared/components/ui/label'
@@ -31,8 +32,11 @@ export default function ChangePasswordPage() {
       .getSession()
       .then(({ data }) => {
         if (cancelled) return
-        if (!data?.user) navigate('/auth/login', { replace: true })
-        else {
+        if (!data?.user) {
+          // The server has no session here: nobody is signed in on this browser any more.
+          forgetSignedIn()
+          navigate('/auth/login', { replace: true })
+        } else {
           setEmail(data.user.email ?? null)
           setChecking(false)
         }
@@ -61,6 +65,7 @@ export default function ChangePasswordPage() {
 
   async function handleSignOut() {
     await authClient.signOut().catch(() => {})
+    forgetSignedIn()
     navigate('/auth/login', { replace: true })
   }
 

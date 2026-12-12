@@ -1,4 +1,5 @@
 import { clearAlertedAppointments } from '@/features/appointments/alerted-appointments'
+import { forgetSignedIn } from '@/features/auth/signed-in-hint'
 import { lockKiosk } from '@/lib/actions/kiosk'
 
 /**
@@ -17,6 +18,8 @@ export async function lockStation(): Promise<void> {
   }
   sessionStorage.removeItem('kiosk_mode')
   sessionStorage.removeItem('kiosk_operator')
+  // The operator's portal session ended with the lock: nobody is signed in on this browser now.
+  forgetSignedIn()
   // The next operator is another person who reaches the portal without passing the sign-in page.
   clearAlertedAppointments()
   window.location.href = '/kiosk'

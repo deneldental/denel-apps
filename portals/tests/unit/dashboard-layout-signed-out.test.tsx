@@ -1,12 +1,13 @@
 /**
  * A signed-out visit asks only what a signed-out visitor may read (walk problem P1-01).
  *
- * Entering through a protected address (`/`, `/dashboard`) draws the shell while the session is
- * still being checked. The real Sidebar then asked `/api/settings/kv/module_visibility` before
- * `getSession()` had answered, and the branding provider asked `/api/integrations/branding` on
- * every route: two red 401s in the console of the sign-in page. Neither request may be made until
- * the session is known to belong to someone; a signed-in visit still gets both (the sidebar's
- * short name comes from the full branding, and its hidden modules from the module visibility).
+ * Entering through a protected address (`/`, `/dashboard`) used to draw the shell while the session
+ * was still being checked (it no longer does: `dashboard-layout-checking.test.tsx`). The real
+ * Sidebar then asked `/api/settings/kv/module_visibility` before `getSession()` had answered, and
+ * the branding provider asked `/api/integrations/branding` on every route: two red 401s in the
+ * console of the sign-in page. Neither request may be made until the session is known to belong
+ * to someone; a signed-in visit still gets both (the sidebar's short name comes from the full
+ * branding, and its hidden modules from the module visibility).
  */
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'

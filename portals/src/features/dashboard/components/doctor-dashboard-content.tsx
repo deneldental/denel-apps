@@ -1,12 +1,11 @@
 import { formatDistanceToNow } from 'date-fns'
 import { Calendar, CheckCircle2, FileText, Stethoscope, Users } from 'lucide-react'
-import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { NotAvailable } from '@/features/dashboard/components/not-available'
 import { UpcomingAppointmentsCard } from '@/features/dashboard/components/upcoming-appointments-card'
 import type { AppointmentRow, DoctorStats, RecentMedicalRecord } from '@/features/dashboard/types'
 import { stageLabel } from '@/features/patient-cases/stage-labels'
-import { authClient } from '@/lib/auth-client'
+import { greetingNameOf, useSessionUser } from '@/lib/session-user-context'
 import { Avatar, AvatarFallback, AvatarImage } from '@/shared/components/ui/avatar'
 import {
   Card,
@@ -49,19 +48,9 @@ export function DoctorDashboardContent({
   upcomingAppointments,
   recentMedicalRecords,
 }: DoctorDashboardContentProps) {
-  const [firstName, setFirstName] = useState('')
-
-  useEffect(() => {
-    let cancelled = false
-    authClient.getSession().then(({ data }) => {
-      if (cancelled) return
-      const u = data?.user as { name?: string } | undefined
-      setFirstName(u?.name?.split(' ')[0] ?? '')
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [])
+  // Who is signed in, from what the layout already read: no read of the session of our own, and the greeting is
+  // whole on the first render.
+  const firstName = greetingNameOf(useSessionUser())
 
   return (
     <div className="flex flex-col gap-6 p-6">

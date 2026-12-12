@@ -284,6 +284,15 @@ async function linkResetOwner(c: Context<HonoEnv>) {
 
 export const app = new Hono<HonoEnv>()
 
+// How long a browser may remember an answer to a CORS preflight. Every call a frontend makes is
+// cross-origin and carries `X-App-Id`, so the browser sends an OPTIONS preflight first and waits for it.
+// A preflight answer with no Max-Age is kept for 5 seconds (Chrome, Firefox), which made nearly every
+// call pay a second round trip. Two hours is the longest Chrome honours (it caps larger values; Firefox
+// allows a day, Safari ten minutes), and remembering it is safe: the cache is per origin and call shape,
+// every real response still has to carry Access-Control-Allow-Origin, and a header the frontend starts
+// sending that the cached answer did not list is simply preflighted afresh.
+const CORS_PREFLIGHT_MAX_AGE_SECONDS = 7200
+
 // Enable CORS for all API routes
 app.use(
   '/api/*',
@@ -304,6 +313,7 @@ app.use(
       'X-App-Id',
     ],
     credentials: true,
+    maxAge: CORS_PREFLIGHT_MAX_AGE_SECONDS,
   })
 )
 
@@ -398,6 +408,8 @@ app.get('/api/csrf', (c) => {
 // headers before anything else runs. Some Better Auth builds don't answer
 // OPTIONS, and the outer cors() middleware can miss when a same-path GET
 // handler sits above the OPTIONS check. Handle it manually to be safe.
+// (In practice cors() above answers every OPTIONS request first, so this is a
+// backstop: it carries the same Max-Age, so the two cannot disagree.)
 app.options('/api/auth/*', (c) => {
   const origin = c.req.header('Origin')
   const allowed = getAllowedOrigins()
@@ -411,7 +423,7 @@ app.options('/api/auth/*', (c) => {
       c.req.header('Access-Control-Request-Headers') ??
         'Content-Type, Authorization, Accept, Origin, X-Requested-With, X-CSRF-Token'
     )
-    headers.set('Access-Control-Max-Age', '600')
+    headers.set('Access-Control-Max-Age', String(CORS_PREFLIGHT_MAX_AGE_SECONDS))
     headers.set('Vary', 'Origin')
   }
   return new Response(null, { status: 204, headers })

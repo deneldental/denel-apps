@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { clearAlertedAppointments } from '@/features/appointments/alerted-appointments'
+import { forgetSignedIn } from '@/features/auth/signed-in-hint'
 import { lockStation } from '@/features/kiosk/lock-station'
 import { clearTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
 import { authClient } from '@/lib/auth-client'
@@ -63,6 +64,8 @@ export function UserMenu({ user, className }: { user: UserMenuUser | null; class
         fetchOptions: {
           onSuccess: () => {
             toast.success('Signed out successfully', { id: 'logout' })
+            // Nobody is signed in on this browser now: the next visit goes straight to sign-in.
+            forgetSignedIn()
             // The reload clears the page's memory but not today's sales draft, which is kept in this browser's
             // storage: remove it, so it is not the next person's.
             clearTodaySalesCart()

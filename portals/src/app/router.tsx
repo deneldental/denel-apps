@@ -4,6 +4,7 @@ import { getAllRoutes } from '@/app/modules/registry'
 import AnalyticsPrintPage from '@/features/analytics/pages/print'
 import AppointmentConfirmPage from '@/features/appointment-confirmation/pages/index'
 import DashboardLayout from '@/features/auth/guards/DashboardLayout'
+import SignedOutFastPath from '@/features/auth/guards/signed-out-fast-path'
 import ChangePasswordPage from '@/features/auth/pages/change-password/index'
 import ForgotPasswordPage from '@/features/auth/pages/forgot-password/index'
 import LoginPage from '@/features/auth/pages/login/index'
@@ -114,12 +115,16 @@ export function AppRouter() {
         }
       />
 
-      {/* Protected routes — all modules registered via the module registry */}
+      {/* Protected routes — all modules registered via the module registry. SignedOutFastPath sends a
+          visitor nobody has signed in as straight to sign-in, without waiting on the server; the
+          guard behind it is still the authority for everyone else. */}
       <Route
         element={
-          <DashboardLayout>
-            <Outlet />
-          </DashboardLayout>
+          <SignedOutFastPath>
+            <DashboardLayout>
+              <Outlet />
+            </DashboardLayout>
+          </SignedOutFastPath>
         }
       >
         {getAllRoutes()}

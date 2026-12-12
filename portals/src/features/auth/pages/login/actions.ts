@@ -1,6 +1,7 @@
 import { SUSPENDED_SIGN_IN_MESSAGE } from '@denel/rbac'
 import { z } from 'zod'
 import { checkPortalAccess, NO_PORTAL_ACCESS_MESSAGE } from '@/features/auth/portal-access'
+import { forgetSignedIn, rememberSignedIn } from '@/features/auth/signed-in-hint'
 import { authClient } from '@/lib/auth-client'
 
 const loginSchema = z.object({
@@ -57,6 +58,7 @@ export async function login(
     if (access !== 'granted') {
       // Don't leave a session behind for an account that can't use the portal.
       await authClient.signOut().catch(() => {})
+      forgetSignedIn()
       return {
         error:
           access === 'denied'
@@ -64,6 +66,11 @@ export async function login(
             : "Signed in, but we couldn't confirm your portal access. Please try again.",
       }
     }
+
+    // A session exists now, and whichever page comes next, the route guard behind it asks the server to confirm
+    // it: remember on this browser that someone has signed in, so that guard is not skipped (see
+    // `signed-in-hint.ts`).
+    rememberSignedIn()
 
     // An administrator set this password, so the person replaces it before anything
     // else (F20 / D8). The backend refuses every other call until they do.
@@ -75,5 +82,26 @@ export async function login(
   } catch (error) {
     console.error('Login error:', error)
     return { error: 'Unable to sign in right now. Please try again.' }
+  }
+}
+
+/**
+ * Is somebody already signed in on this browser? Asked by the sign-in page when the route guard sent the visitor
+ * here WITHOUT asking the server (nobody was known to have signed in on this browser: `SignedOutFastPath`). A
+ * brand-new visitor has none, and nothing changes for them. A person whose session the browser did not know
+ * about (signed in before the hint existed, or by a door other than this page) has one, and is forwarded to
+ * where they were going, not made to sign in again.
+ *
+ * Never throws and never signs anyone in or out: a failed or unreadable answer is "no session found", and the
+ * form already on screen stays what it is.
+ */
+export async function findExistingSession(): Promise<{ mustChangePassword: boolean } | null> {
+  try {
+    const { data, error } = await authClient.getSession()
+    if (error || !data?.user) return null
+    rememberSignedIn()
+    return { mustChangePassword: data.user.mustChangePassword === true }
+  } catch {
+    return null
   }
 }

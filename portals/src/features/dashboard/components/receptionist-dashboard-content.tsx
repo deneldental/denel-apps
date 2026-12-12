@@ -34,8 +34,8 @@ import { ReceiveStockSheet } from '@/features/inventory/components/receive-stock
 import { AddPatientSheet } from '@/features/patients/components/add-patient-sheet'
 import { AcceptPaymentSheet } from '@/features/payments/components/accept-payment-sheet'
 import { AddReportSheet } from '@/features/reports/components/add-report-sheet'
-import { authClient } from '@/lib/auth-client'
 import { useCan } from '@/lib/permissions-context'
+import { greetingNameOf, reportAuthorOf, useSessionUser } from '@/lib/session-user-context'
 import { Badge } from '@/shared/components/ui/badge'
 import {
   Card,
@@ -86,8 +86,11 @@ export function ReceptionistDashboardContent({
     if (typeof window === 'undefined') return false
     return window.localStorage.getItem(SHOW_MONEY_STORAGE_KEY) === '1'
   })
-  const [firstName, setFirstName] = useState('')
-  const [submittedBy, setSubmittedBy] = useState('Unknown User')
+  // Who is signed in, from what the layout already read: no read of the session of our own, and the greeting is
+  // whole on the first render.
+  const sessionUser = useSessionUser()
+  const firstName = greetingNameOf(sessionUser)
+  const submittedBy = reportAuthorOf(sessionUser)
 
   // Quick-action gating — each mirrors the permission its API call requires, so
   // a shortcut is never offered for something the backend would reject.
@@ -110,19 +113,6 @@ export function ReceptionistDashboardContent({
     if (typeof window === 'undefined') return
     window.localStorage.setItem(SHOW_MONEY_STORAGE_KEY, showMoney ? '1' : '0')
   }, [showMoney])
-
-  useEffect(() => {
-    let cancelled = false
-    authClient.getSession().then(({ data }) => {
-      if (cancelled) return
-      const u = data?.user as { name?: string; email?: string } | undefined
-      setFirstName(u?.name?.split(' ')[0] ?? '')
-      setSubmittedBy(u?.name || u?.email || 'Unknown User')
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [])
 
   return (
     <div className="flex flex-col gap-6 p-6">

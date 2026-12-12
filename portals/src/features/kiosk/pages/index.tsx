@@ -2,6 +2,7 @@ import { Camera, ClipboardList, Delete, Lock, PenLine, Search, ShieldCheck, X } 
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { clearAlertedAppointments } from '@/features/appointments/alerted-appointments'
+import { forgetSignedIn, rememberSignedIn } from '@/features/auth/signed-in-hint'
 import { specialtyLabel } from '@/features/specialists/specialty-label'
 import {
   captureKioskXray,
@@ -169,6 +170,8 @@ export default function KioskApp() {
     await lockKiosk().catch(() => {})
     sessionStorage.removeItem('kiosk_mode')
     sessionStorage.removeItem('kiosk_operator')
+    // The unlock's portal session ended with the lock.
+    forgetSignedIn()
     setCaps([])
     setPhase('locked')
   }, [])
@@ -218,6 +221,9 @@ export default function KioskApp() {
             if (session?.operator) {
               sessionStorage.setItem('kiosk_mode', 'true')
               sessionStorage.setItem('kiosk_operator', JSON.stringify(session.operator))
+              // The unlock made this operator's portal session, and the hand-off to the dashboard below
+              // does not pass the sign-in page: say so, or the dashboard's guard would send them to it.
+              rememberSignedIn()
             }
             if (
               me.device.surface === 'clinical' ||

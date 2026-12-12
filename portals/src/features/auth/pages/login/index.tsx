@@ -1,22 +1,47 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { clearAlertedAppointments } from '@/features/appointments/alerted-appointments'
 import { AuthLayout } from '@/features/auth/components/auth-layout'
+import { skippedSessionCheckOf } from '@/features/auth/signed-in-hint'
 import { clearTodaySalesCart } from '@/features/products/hooks/use-today-sales-cart'
 import { Button } from '@/shared/components/ui/button'
 import { Input } from '@/shared/components/ui/input'
 import { Label } from '@/shared/components/ui/label'
 import { PasswordInput } from '@/shared/components/ui/password-input'
 import { useSubmitGuard } from '@/shared/hooks/use-submit-guard'
-import { login } from './actions'
+import { findExistingSession, login } from './actions'
 
 export default function LoginPage() {
   const navigate = useNavigate()
+  const location = useLocation()
   const queryClient = useQueryClient()
   const { isSubmitting, submit } = useSubmitGuard()
   const [error, setError] = useState<string | undefined>()
+
+  // Reached because the route guard did NOT ask the server whether a session exists (nobody is known to have
+  // signed in on this browser, so it saved the visitor the wait: `SignedOutFastPath`). The form is already on
+  // screen, which is all a brand-new visitor needs. This finishes the check the guard skipped, in the
+  // background: a person whose session the browser did not know about is forwarded to where they were going,
+  // not made to sign in again. A direct visit, and the guard's own redirect (it asked the server and got its
+  // answer), carry no such state and are left exactly as they were.
+  const skipped = skippedSessionCheckOf(location.state)
+  const checkSkipped = skipped !== null
+  const forwardTo = skipped?.from ?? null
+  useEffect(() => {
+    if (!checkSkipped) return
+    let cancelled = false
+    void findExistingSession().then((found) => {
+      if (cancelled || found === null) return
+      navigate(found.mustChangePassword ? '/auth/change-password' : (forwardTo ?? '/dashboard'), {
+        replace: true,
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [checkSkipped, forwardTo, navigate])
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()

@@ -25,9 +25,10 @@ export function DashboardShell({
   permissions,
 }: DashboardShellProps) {
   const [isCollapsed, setIsCollapsed] = useState(true)
-  // The shell is drawn while the session is still being checked. `user` is set once
-  // `getSession()` has returned someone; until then the nav must not make the
-  // session-guarded reads (module visibility) — a signed-out visitor would get a 401.
+  // `user` is set once `getSession()` has returned someone. The route guard no longer draws the
+  // shell before that (it shows its own status screen while it checks), but a shell with nobody in
+  // it must still not make the session-guarded reads (module visibility): a signed-out visitor
+  // would get a 401.
   const signedIn = user !== null
 
   return (
